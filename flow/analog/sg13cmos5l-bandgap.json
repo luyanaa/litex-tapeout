@@ -10,9 +10,7 @@
   "schematic_spice": "design/sg13cmos5l/netlist/bandgap_top.spice",
   "pex_spice": "sim/pex-bandgap-top/extracted/20261123T211655Z-3e72491.spice",
   "gds": "layout/sg13cmos5l-bandgap_top/sg13cmos5l-bandgap_top.gds",
-  "required_missing": [
-    "lef",
-    "liberty"
-  ],
-  "pex_gap": "The recorded extraction omits all pnpMPA devices."
+  "pex_gap": "The recorded extraction omits all pnpMPA devices.",
+  "cell": "sg13cmos5l_bandgap_top",
+  "source_root": "deps/sg13cmos5l-bandgap"
 }

@@ -10,17 +10,20 @@ CONTRACT = ROOT / "flow/analog/sg13cmos5l-bandgap.json"
 
 
 class BandgapContractTest(unittest.TestCase):
-    def test_contract_records_the_known_gaps(self):
+    def test_contract_requires_only_spice_and_gds(self):
         contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
         self.assertEqual(contract["pins"], ["vdd", "vss", "vref"])
-        self.assertEqual(contract["required_missing"], ["lef", "liberty"])
-        self.assertIn("pnpMPA", contract["pex_gap"])
+        self.assertIn("schematic_spice", contract)
+        self.assertIn("gds", contract)
+        self.assertNotIn("required_missing", contract)
 
-    def test_checker_blocks_incomplete_analog_macro(self):
+    def test_checker_generates_views_and_reports_pex_gap(self):
         result = subprocess.run(
             [sys.executable, "-m", "litex_tapeout.flow.analog", str(CONTRACT)],
             cwd=ROOT, text=True, capture_output=True, check=False,
         )
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("digital-testbench: blocked", result.stdout)
+        self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("analog-testbench: blocked", result.stdout)
+        output = ROOT / "build/analog/sg13cmos5l-bandgap"
+        self.assertTrue((output / "sg13cmos5l_bandgap_top.lef").is_file())
+        self.assertTrue((output / "sg13cmos5l_bandgap_top.lib").is_file())

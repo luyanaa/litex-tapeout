@@ -6,21 +6,20 @@ import argparse
 import json
 from pathlib import Path
 
-
-ROOT = Path(__file__).resolve().parents[2]
+from litex_tapeout.flow.views import prepare_views
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Check an analog hard-macro integration contract.")
+    parser = argparse.ArgumentParser(description="Prepare analog hard-macro views.")
     parser.add_argument("contract", type=Path)
     args = parser.parse_args()
     contract = json.loads(args.contract.read_text(encoding="utf-8"))
-    missing = list(contract.get("required_missing", []))
+    views = prepare_views(contract, Path.cwd(), Path("build/analog") / contract["name"])
     print(f"macro: {contract['name']}")
-    print(f"commit: {contract['commit']}")
-    print("digital-testbench: blocked; LEF and Liberty are absent")
-    print(f"analog-testbench: blocked; {contract['pex_gap']}")
-    if missing or contract.get("pex_gap"):
+    print(f"lef: {views['lef']}")
+    print(f"liberty: {views['liberty']}")
+    if contract.get("pex_gap"):
+        print(f"analog-testbench: blocked; {contract['pex_gap']}")
         print("status: blocked")
         raise SystemExit(2)
     print("status: ready")
