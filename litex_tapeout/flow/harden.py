@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 IHP_PDK_HASH = "c4b8b4e5e7a05f375cca3815d51b3a37721fbf5c"
-PROFILES = ("core", "macro", "chip", "tinytapeout")
+PROFILES = ("core", "macro", "analog", "chip", "tinytapeout")
 
 
 def main():
@@ -19,8 +19,7 @@ def main():
     parser.add_argument("profile", choices=PROFILES)
     parser.add_argument("--run", action="store_true", help="Invoke LibreLane. Default is plan only.")
     args = parser.parse_args()
-    plan = plan_for(args.profile)
-    print(plan)
+    print(plan_for(args.profile))
     if args.profile != "core":
         raise SystemExit(2)
     if args.run:
@@ -28,35 +27,43 @@ def main():
 
 
 def plan_for(profile):
-    if profile == "core":
-        return "\n".join([
+    plans = {
+        "core": [
             "profile: core",
             "target: IHP SG13G2 standard-cell CSR peripheral",
             "command: nix-shell deps/librelane --run librelane flow/ihp130/config.yaml",
             "status: implemented",
-        ])
-    if profile == "macro":
-        return "\n".join([
+        ],
+        "macro": [
             "profile: macro",
-            "required: RTL blackbox, LEF, GDS, Liberty, and a placement constraint for every hard macro",
-            "flow: harden digital core first, then place macros with EXTRA_LEFS and EXTRA_GDS",
-            "status: blocked; no SRAM or pad macro views are selected",
-        ])
-    if profile == "chip":
-        return "\n".join([
+            "required: RTL blackbox, LEF, GDS, Liberty, and placement for every digital hard macro",
+            "testbench: Verilog or gate-level simulation against Liberty timing arcs",
+            "status: blocked; no digital hard-macro views are selected",
+        ],
+        "analog": [
+            "profile: analog",
+            "required: schematic SPICE, PEX SPICE, LEF, GDS, pin map, and power domains",
+            "digital-testbench: Verilog blackbox plus Liberty timing arcs",
+            "analog-testbench: schematic and PEX SPICE with identical pins and stimuli",
+            "status: blocked; no analog macro has both SPICE and physical views",
+        ],
+        "chip": [
             "profile: chip",
             "required: hardened core LEF/GDS, padring LEF/GDS, power domains, package RLC, and bond map",
             "reference: /grid/ddr-phy/flow/chiptop_build/gen_chiptop_openroad.py",
             "status: blocked; core and padring remain separate physical objects",
-        ])
-    if profile == "tinytapeout":
-        return "\n".join([
+        ],
+        "tinytapeout": [
             "profile: tinytapeout",
             "required: tt_um_* top, fixed ui/uo/uio/ena/clk/rst_n contract, mux, and tile config",
             "reference: /grid/z80x/src/tt_um_rejunity_z80.v",
             "status: blocked; current CSR peripheral is not a Tiny Tapeout top",
-        ])
-    raise ValueError(profile)
+        ],
+    }
+    try:
+        return "\n".join(plans[profile])
+    except KeyError:
+        raise ValueError(profile) from None
 
 
 def _run_core():
