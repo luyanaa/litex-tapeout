@@ -6,3 +6,6 @@
 	path = deps/librelane
 	url = git@github.com:librelane/librelane.git
 
+[submodule "deps/sg13cmos5l-bandgap"]
+	path = deps/sg13cmos5l-bandgap
+	url = https://github.com/2AMLogic/sg13cmos5l-bandgap.git
