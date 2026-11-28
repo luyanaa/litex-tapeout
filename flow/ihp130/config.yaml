@@ -1,0 +1,15 @@
+DESIGN_NAME: min_soc
+VERILOG_FILES:
+  - dir::../../build/ihp130/min_soc/min_soc.v
+CLOCK_PORT: sys_clk
+CLOCK_PERIOD: 20
+PNR_SDC_FILE: dir::../../build/ihp130/min_soc/min_soc.sdc
+SIGNOFF_SDC_FILE: dir::../../build/ihp130/min_soc/min_soc.sdc
+FP_SIZING: absolute
+DIE_AREA: [0, 0, 300, 300]
+FP_CORE_UTIL: 30
+PL_TARGET_DENSITY_PCT: 40
+RUN_CTS: true
+RUN_HEURISTIC_DIODE_INSERTION: false
+MAX_FANOUT_CONSTRAINT: 16
+STD_CELL_LIBRARY: sg13g2_stdcell
