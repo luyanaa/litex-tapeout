@@ -5,6 +5,8 @@
 import json
 from pathlib import Path
 
+from litex_tapeout.ip.views.verilog import emit_blackbox
+
 
 ROOT = Path(__file__).resolve().parents[2]
 MACRO = ROOT / "deps/sg13cmos5l-bandgap"
@@ -14,9 +16,13 @@ CONTRACT = json.loads((ROOT / "flow/analog/sg13cmos5l-bandgap.json").read_text(e
 def write_wrappers(output):
     output.mkdir(parents=True, exist_ok=True)
     _require_sources()
-    pins = CONTRACT["pins"]
-    (output / "bandgap_blackbox.v").write_text(_verilog(pins), encoding="utf-8")
-    (output / "bandgap_analog_tb.spice").write_text(_spice(pins), encoding="utf-8")
+    views = CONTRACT["views"]
+    (output / "bandgap_blackbox.v").write_text(
+        emit_blackbox(views["verilog"]["cell"], views["verilog"]["pins"], CONTRACT["pin_class"]),
+        encoding="utf-8",
+    )
+    (output / "bandgap_schematic_tb.spice").write_text(_schematic_bench(), encoding="utf-8")
+    (output / "bandgap_pex_tb.spice").write_text(_pex_bench(), encoding="utf-8")
     return output
 
 
@@ -27,20 +33,30 @@ def _require_sources():
             raise FileNotFoundError(path)
 
 
-def _verilog(pins):
-    ports = ", ".join(pins)
-    body = "\n".join(f"  input {pin};" if pin != "vref" else f"  output {pin};" for pin in pins)
-    return f"module bandgap_top({ports});\n{body}\nendmodule\n"
-
-
-def _spice(pins):
-    joined = " ".join(pins)
+def _schematic_bench():
     return "\n".join([
-        "* Schematic and PEX testbenches share this pin order.",
+        "* Flat schematic deck. The commented .subckt bandgap_top line is not instantiable.",
         f".include {MACRO / CONTRACT['schematic_spice']}",
-        f"Xschematic {joined} bandgap_top",
+        "VDD vdd 0 DC 3.3",
+        "VSS vss 0 DC 0",
+        "RLOAD vref 0 1e6",
+        ".op",
+        ".end",
+        "",
+    ])
+
+
+def _pex_bench():
+    pins = " ".join(CONTRACT["views"]["pex"]["pins"])
+    cell = CONTRACT["views"]["pex"]["cell"]
+    return "\n".join([
+        "* Separate PEX bench. Positional order follows the extracted subcircuit, not the canonical list.",
         f".include {MACRO / CONTRACT['pex_spice']}",
-        f"Xpex {joined} sg13cmos5l_bandgap_top",
+        f"Xpex {pins} {cell}",
+        "VDD vdd 0 DC 3.3",
+        "VSS vss 0 DC 0",
+        "RLOAD vref 0 1e6",
+        ".op",
         ".end",
         "",
     ])

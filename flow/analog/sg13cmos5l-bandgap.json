@@ -1,16 +1,40 @@
 {
   "name": "sg13cmos5l-bandgap",
+  "pdk": "ihp-sg13cmos5l",
   "repository": "https://github.com/2AMLogic/sg13cmos5l-bandgap.git",
   "commit": "562e26b60f7667e02a587cfa08cde7b8f18ff2e0",
-  "pins": [
-    "vdd",
-    "vss",
-    "vref"
-  ],
+  "pins": ["vdd", "vss", "vref"],
+  "pin_class": {
+    "vdd": "power",
+    "vss": "ground",
+    "vref": "vref"
+  },
+  "views": {
+    "schematic": {
+      "cell": "bandgap_top",
+      "pins": ["vdd", "vss", "vref"],
+      "normalize_flat_top": true
+    },
+    "pex": {
+      "cell": "sg13cmos5l_bandgap_top",
+      "pins": ["vdd", "vref", "vss"]
+    },
+    "layout": {
+      "cell": "sg13cmos5l_bandgap_top"
+    },
+    "verilog": {
+      "cell": "bandgap_top",
+      "pins": ["vdd", "vss", "vref"]
+    }
+  },
+  "electrical": {"vdd": 3.3},
   "schematic_spice": "design/sg13cmos5l/netlist/bandgap_top.spice",
   "pex_spice": "sim/pex-bandgap-top/extracted/20261123T211655Z-3e72491.spice",
   "gds": "layout/sg13cmos5l-bandgap_top/sg13cmos5l-bandgap_top.gds",
+  "gds_sha256": "7222dd7e542cda16e0c62de1feef16a551aba3da01fe1244f4fb5aad8b29fc99",
   "pex_gap": "The recorded extraction omits all pnpMPA devices.",
-  "cell": "sg13cmos5l_bandgap_top",
-  "source_root": "deps/sg13cmos5l-bandgap"
+  "cell": "bandgap_top",
+  "gds_cell": "sg13cmos5l_bandgap_top",
+  "source_root": "deps/sg13cmos5l-bandgap",
+  "liberty_class": "interface_only"
 }

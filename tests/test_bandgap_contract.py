@@ -24,6 +24,10 @@ class BandgapContractTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("analog-testbench: blocked", result.stdout)
+        contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
         output = ROOT / "build/analog/sg13cmos5l-bandgap"
-        self.assertTrue((output / "sg13cmos5l_bandgap_top.lef").is_file())
-        self.assertTrue((output / "sg13cmos5l_bandgap_top.lib").is_file())
+        lef = (output / f"{contract['cell']}.lef").read_text(encoding="utf-8")
+        self.assertIn("USE POWER", lef)
+        self.assertIn("USE GROUND", lef)
+        self.assertIn("USE ANALOG", lef)
+        self.assertTrue((output / f"{contract['cell']}.lib").is_file())

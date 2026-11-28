@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a CPU-less CSR peripheral for the IHP SG13G2 harden."""
+"""Generate a CPU-less CSR peripheral. The cell library comes from the selected PDK."""
 
 import os
 import sys
