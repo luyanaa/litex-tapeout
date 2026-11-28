@@ -1,0 +1,10 @@
+[project]
+name = "litex-tapeout"
+version = "0.1.0"
+description = "ASIC-oriented build integration for LiteX SoCs."
+requires-python = ">=3.11"
+dependencies = ["migen"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
