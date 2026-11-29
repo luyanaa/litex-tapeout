@@ -83,9 +83,11 @@ and DEF back into LibreLane State, locks macro placement, applies keepout
 blockages and protects the bound nets before digital optimization. Guarded
 stages check the actual topology before and after mutation; an unexpected
 buffer/tie connection or wrong non-null binding is an error, not a repair.
-Explicit fixed routes use real technology vias and persistent routing
-obstructions. The analog supplies use isolated fixed feeds rather than the
-digital VDD/VSS grid; connectivity checks do not establish EM/IR adequacy.
+Explicit fixed routes use technology vias and persistent routing obstructions.
+The demo uses isolated AVDD/AVSS feeds rather than the digital VDD/VSS grid.
+For supplies without a fixed route, the checker requires an actual PDN metal
+component connecting the correctly typed top-level terminal to every bound
+macro supply pin. Connectivity does not establish EM/IR adequacy.
 
 After OpenRCX, signal-boundary reports retain the full State SPEF and select
 the measured analog networks with their units, R/C and actual ODB terminals.
@@ -111,8 +113,12 @@ Bandgap device PEX omits all three schematic `pnpMPA` devices. Generated
 interface-only Liberty is not analog characterization. Threshold percentages
 are parser conventions, not measured delay, slew or analog performance; no
 timing arcs are invented. Boundary routing RC does not replace macro device
-PEX, DRC/LVS, pin-access DRC, EM/IR, or analog
-simulation evidence.
+PEX, DRC/LVS, pin-access DRC, EM/IR, or analog simulation.
+
+With LibreLane `64ef808`, the pinned Magic 8.3.623 is older than the
+SG13CMOS5L deck's required 8.3.657. If the run stops at Magic after writing
+the analog reports, the KLayout GDS is an integration artifact, not a
+DRC/LVS result. Native signoff requires a compatible PDK/tool pairing.
 
 ## VexRiscv RTL2GDS
 
