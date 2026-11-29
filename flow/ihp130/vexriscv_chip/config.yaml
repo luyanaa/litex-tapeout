@@ -1,0 +1,102 @@
+meta:
+  version: 3
+  flow: Chip
+  substituting_steps:
+    # Magic sees only the SRAM LEF abstract; KLayout is the DRC signoff.
+    Checker.IllegalOverlap: null
+
+DESIGN_NAME: chip_top
+VERILOG_FILES:
+  - dir::chip_top.v
+  - dir::../../../build/ihp130/vexriscv/vexriscv.v
+  - dir::../../../build/ihp130/vexriscv/VexRiscv_Min.v
+  - dir::../../../build/ihp130/vexriscv/sram_bb.v
+
+
+CLOCK_PORT: clk_PAD
+CLOCK_NET: clk_pad/p2c
+CLOCK_PERIOD: 20
+
+PNR_SDC_FILE: dir::chip_top.sdc
+SIGNOFF_SDC_FILE: dir::chip_top.sdc
+FALLBACK_SDC: dir::chip_top.sdc
+
+VDD_NETS:
+  - VDD
+GND_NETS:
+  - VSS
+
+FP_SIZING: absolute
+DIE_AREA: [0, 0, 1800, 1600]
+CORE_AREA: [365, 365, 1435, 1235]
+PL_TARGET_DENSITY_PCT: 35
+GRT_ALLOW_CONGESTION: true
+RUN_CTS: true
+RUN_HEURISTIC_DIODE_INSERTION: false
+MAX_FANOUT_CONSTRAINT: 16
+
+# Pad ring
+PAD_SOUTH: [clk_pad, rst_n_pad]
+PAD_EAST:  [uart_rx_pad, uart_tx_pad]
+PAD_NORTH: [iovdd_pad, iovss_pad]
+PAD_WEST:  [vdd_pad, vss_pad]
+
+PAD_BONDPAD_NAME: bondpad_70x70_novias
+EXTRA_GDS:
+  - dir::../../../ip/bondpad_70x70_novias/gds/bondpad_70x70_novias.gds
+EXTRA_LEFS:
+  - dir::../../../ip/bondpad_70x70_novias/lef/bondpad_70x70_novias.lef
+IGNORE_DISCONNECTED_MODULES:
+  - bondpad_70x70_novias
+
+# Core ring and PDN
+PDN_CORE_RING: true
+PDN_CORE_RING_VWIDTH: 15
+PDN_CORE_RING_HWIDTH: 15
+PDN_CORE_RING_VSPACING: 5
+PDN_CORE_RING_HSPACING: 5
+PDN_CORE_RING_CONNECT_TO_PADS: true
+PDN_ENABLE_PINS: false
+
+MACROS:
+  RM_IHPSG13_1P_1024x32_c2_bm_bist:
+    gds:
+      - pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_1024x32_c2_bm_bist.gds
+    lef:
+      - pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_1024x32_c2_bm_bist.lef
+    vh:
+      - dir::../../../build/ihp130/vexriscv/sram_bb.v
+    spice:
+      - pdk_dir::libs.ref/sg13cmos5l_sram/cdl/RM_IHPSG13_1P_1024x32_c2_bm_bist.cdl
+    lib:
+      "*_fast_1p32V_*":
+        - pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_fast_1p32V_m55C.lib
+      "*_slow_1p08V_*":
+        - pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_slow_1p08V_125C.lib
+      "*_typ_1p20V_*":
+        - pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_typ_1p20V_25C.lib
+    instances:
+      i_chip_core.u_rom:
+        location: [390, 390]
+        orientation: N
+      i_chip_core.u_ram:
+        location: [840, 390]
+        orientation: N
+
+PDN_MACRO_CONNECTIONS:
+  - "i_chip_core.u_rom VDD VSS VDD! VSS!"
+  - "i_chip_core.u_rom VDD VSS VDDARRAY! VSS!"
+  - "i_chip_core.u_ram VDD VSS VDD! VSS!"
+  - "i_chip_core.u_ram VDD VSS VDDARRAY! VSS!"
+
+# Signoff
+RUN_MAGIC_STREAMOUT: false
+RUN_MAGIC_WRITE_LEF: false
+RUN_MAGIC_DRC: false
+RUN_KLAYOUT_STREAMOUT: true
+RUN_KLAYOUT_DRC: true
+RUN_KLAYOUT_XOR: false
+ERROR_ON_ILLEGAL_OVERLAPS: false
+MAGIC_EXT_USE_GDS: false
+MAGIC_DEF_LABELS: false
+MAGIC_EXT_UNIQUE: notopports

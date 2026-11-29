@@ -5,3 +5,7 @@ __pycache__/
 
 /build/
 /results/
+.slim/deepwork/
+/.ignore
+/flow/ihp130/*/runs/
+/flow/ihp130/runs/

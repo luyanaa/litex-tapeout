@@ -1,0 +1,70 @@
+DESIGN_NAME: vexriscv
+VERILOG_FILES:
+  - dir::../../../build/ihp130/vexriscv/vexriscv.v
+  - dir::../../../build/ihp130/vexriscv/VexRiscv_Min.v
+CLOCK_PORT: sys_clk
+CLOCK_PERIOD: 20
+PNR_SDC_FILE: dir::../../../build/ihp130/vexriscv/vexriscv.sdc
+SIGNOFF_SDC_FILE: dir::../../../build/ihp130/vexriscv/vexriscv.sdc
+FP_SIZING: absolute
+DIE_AREA: [0, 0, 1200, 1000]
+FP_CORE_UTIL: 25
+PL_TARGET_DENSITY_PCT: 40
+RUN_CTS: true
+RUN_HEURISTIC_DIODE_INSERTION: false
+MAX_FANOUT_CONSTRAINT: 16
+VDD_NETS:
+  - VDD
+GND_NETS:
+  - VSS
+MACROS:
+  RM_IHPSG13_1P_1024x32_c2_bm_bist:
+    gds:
+      - pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_1024x32_c2_bm_bist.gds
+    lef:
+      - pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_1024x32_c2_bm_bist.lef
+    vh:
+      - dir::../../../build/ihp130/vexriscv/sram_bb.v
+    spice:
+      - pdk_dir::libs.ref/sg13cmos5l_sram/cdl/RM_IHPSG13_1P_1024x32_c2_bm_bist.cdl
+    lib:
+      "*_fast_1p32V_*":
+        - pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_fast_1p32V_m55C.lib
+      "*_slow_1p08V_*":
+        - pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_slow_1p08V_125C.lib
+      "*_typ_1p20V_*":
+        - pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_1024x32_c2_bm_bist_typ_1p20V_25C.lib
+    instances:
+      u_rom:
+        location: [50, 50]
+        orientation: N
+      u_ram:
+        location: [50, 440]
+        orientation: N
+PDN_MACRO_CONNECTIONS:
+  - "u_rom VDD VSS VDD! VSS!"
+  - "u_rom VDD VSS VDDARRAY! VSS!"
+  - "u_ram VDD VSS VDD! VSS!"
+  - "u_ram VDD VSS VDDARRAY! VSS!"
+# The SRAM GDS has no PR boundary, so Magic cannot derive its bbox.
+RUN_MAGIC_STREAMOUT: false
+RUN_MAGIC_WRITE_LEF: false
+RUN_MAGIC_DRC: false
+RUN_KLAYOUT_STREAMOUT: true
+RUN_KLAYOUT_DRC: true
+RUN_KLAYOUT_XOR: false
+# Magic sees the LEF abstract, not the SRAM GDS; the power stripes crossing
+# the Metal4 obstruction are a known false positive.
+ERROR_ON_ILLEGAL_OVERLAPS: false
+MAGIC_EXT_USE_GDS: false
+MAGIC_DEF_LABELS: false
+# Odb.CheckDesignAntennaProperties does not terminate on this macro.  The
+# runner skips it; OpenROAD repair-antenna still runs before detailed routing.
+# Transistor-level extraction of the full 14k-cell netlist did not converge in
+# 35 minutes.  Abstract LVS blackboxes the standard cells and the SRAM macro
+# from their LEF views; it checks top-level connectivity, not transistor-level
+# equivalence.
+MAGIC_EXT_ABSTRACT: true
+# Phase 1 does not claim LVS.  The runner also skips Magic.SpiceExtraction,
+# Netgen.LVS, and their checkers.
+RUN_LVS: false

@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 import argparse
-import json
 from pathlib import Path
 
 from litex_tapeout.flow.views import prepare_views
+from litex_tapeout.ip.macro import load_macro_definition, resolve_view_path
 from litex_tapeout.verify import check_macro
 
 
@@ -14,37 +14,38 @@ def main():
     parser = argparse.ArgumentParser(description="Prepare analog hard-macro views.")
     parser.add_argument("contract", type=Path)
     args = parser.parse_args()
-    contract = json.loads(args.contract.read_text(encoding="utf-8"))
-    source = Path(contract.get("source_root", "."))
-    views = prepare_views(contract, Path.cwd(), Path("build/analog") / contract["name"])
-    print(f"macro: {contract['name']}")
+    macro = load_macro_definition(args.contract)
+    source_root = macro.source_root or Path.cwd()
+    views = prepare_views(macro, source_root, Path("build/analog") / macro.name)
+    print(f"macro: {macro.name}")
     print(f"lef: {views['lef']}")
     print(f"liberty: {views['liberty']}")
     errors = check_macro(
-        contract,
-        Path.cwd(),
-        contract.get("pdk"),
-        views["geometry"],
-        views["lef"].read_text(encoding="utf-8"),
-        _text(contract, source, "schematic_spice"),
-        _text(contract, source, "pex_spice"),
-        views["liberty"].read_text(encoding="utf-8"),
+        macro,
+        stage="integrate",
+        source_root=source_root,
+        target_pdk=macro.pdk,
+        geometry=views["geometry"],
+        lef=views["lef"].read_text(encoding="utf-8"),
+        schematic=resolve_view_path(macro, "schematic_spice", source_root).read_text(encoding="utf-8"),
+        pex=resolve_view_path(macro, "pex_spice", source_root).read_text(encoding="utf-8"),
+        liberty=views["liberty"].read_text(encoding="utf-8"),
     )
-    for error in errors:
+    pex_errors = [error for error in errors if error.startswith("PEX-")]
+    integration_errors = [error for error in errors if not error.startswith("PEX-")]
+    for error in integration_errors:
         print(error)
-    if contract.get("pex_gap"):
-        print(f"analog-testbench: blocked; {contract['pex_gap']}")
-    if errors or contract.get("pex_gap"):
+    if integration_errors:
+        print("physical integration: blocked")
+    else:
+        print("physical integration: ready")
+    for error in pex_errors:
+        print(error)
+    print(f"device PEX: {'failed' if pex_errors else 'ready'}")
+    if errors:
         print("status: blocked")
         raise SystemExit(2)
     print("status: ready")
-
-
-def _text(contract, source, key):
-    path = Path(contract[key])
-    if not path.is_file():
-        path = source / path
-    return path.read_text(encoding="utf-8")
 
 
 if __name__ == "__main__":

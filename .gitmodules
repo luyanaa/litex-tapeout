@@ -9,3 +9,6 @@
 [submodule "deps/sg13cmos5l-bandgap"]
 	path = deps/sg13cmos5l-bandgap
 	url = https://github.com/2AMLogic/sg13cmos5l-bandgap.git
+[submodule "deps/difetto"]
+	path = deps/difetto
+	url = https://github.com/donn/difetto.git

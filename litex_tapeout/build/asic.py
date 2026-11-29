@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 import os
+import re
 import subprocess
 
 from litex.build.generic_platform import GenericPlatform
@@ -21,6 +22,7 @@ class ASICToolchain(GenericToolchain):
             raise ValueError("memory_init must be 'external' or 'readmemh'.")
         self.memory_init = memory_init
         self.memory_manifest = []
+        self.generated_clocks = []
 
     def build_io_constraints(self):
         lines = [
@@ -60,8 +62,14 @@ class ASICToolchain(GenericToolchain):
                 f"-from [get_clocks {{{constraint_name(source)}}}] "
                 f"-to [get_clocks {{{constraint_name(destination)}}}]"
             )
-        for filename, _word_count in self.memory_manifest:
-            lines.append(f"# memory-init {filename}")
+        for name, source, target, divide_by in self.generated_clocks:
+            lines.append(
+                f"create_generated_clock -name {name} -source [get_clocks {{{source}}}] "
+                f"-divide_by {divide_by} [get_nets {{{target}}}]"
+            )
+        lines.append("# set_false_path is a timing exception, not CDC or RDC evidence.")
+        for filename, _content, word_count, memory_name in self.memory_manifest:
+            lines.append(f"# memory-init {filename} memory={memory_name} words={word_count}")
         write_to_file(f"{self._build_name}.sdc", "\n".join(lines) + "\n")
         return (f"{self._build_name}.sdc", "SDC")
 
@@ -84,14 +92,24 @@ class ASICPlatform(GenericPlatform):
     """Platform wrapper that emits reset-accurate Verilog for ASIC tools."""
 
     def __init__(self, device="GENERIC_ASIC", io=(), connectors=(), name="asic",
-                 regs_init=False, memory_init="external"):
+                 regs_init=False, memory_init="external", memories=None):
         super().__init__(device, list(io), list(connectors), name)
         self.toolchain = ASICToolchain(memory_init=memory_init)
         self.regs_init = regs_init
+        self.memories = {} if memories is None else dict(memories)
 
     def add_false_path_constraint(self, from_, to):
         self.toolchain.add_false_path_constraint(self, from_, to)
 
+    def add_generated_clock(self, name, source, target, divide_by):
+        self.toolchain.generated_clocks.append((name, source, target, divide_by))
+
+    def legalize_memories(self):
+        from litex_tapeout.legal.rtl import check_memory_plan
+
+        if self.toolchain.memory_init != "external":
+            return ["$readmemh retention is not a tapeout memory implementation"]
+        return check_memory_plan(self.toolchain.memory_manifest, self.memories)
     def get_verilog(self, fragment, **kwargs):
         litex_verilog = _load_litex_verilog()
         kwargs.setdefault("regs_init", self.regs_init)
@@ -104,30 +122,56 @@ class ASICPlatform(GenericPlatform):
         return output
 
     def build(self, fragment, **kwargs):
-        return self.toolchain.build(self, fragment, **kwargs)
+        result = self.toolchain.build(self, fragment, **kwargs)
+        errors = self.legalize_memories()
+        if errors:
+            raise RuntimeError("\n".join(errors))
+        return result
 
 
 def _externalize_memory_init(output):
-    """Remove simulation-only $readmemh blocks while retaining their data files."""
+    """Remove $readmemh blocks without dropping the following statement or the image."""
     lines = output.main_source.splitlines()
     verilog = []
     manifest = []
     index = 0
     while index < len(lines):
-        stripped = lines[index].strip()
-        if stripped == "initial begin" and index + 2 < len(lines) and "$readmemh(" in lines[index + 1]:
-            call = lines[index + 1].strip()
-            filename = call.split('"', 2)[1]
-            content = output.data_files.pop(filename)
-            word_count = sum(bool(line.strip()) for line in content.splitlines())
-            manifest.append((filename, content, word_count))
-            verilog.append(f"// ASIC_MEMORY_INIT file={filename} words={word_count}")
-            verilog.append("// Synthesis ignores this memory image. Load it through the ASIC ROM/SRAM flow.")
-            index += 4
+        if lines[index].strip() == "initial begin":
+            end = index + 1
+            while end < len(lines) and lines[end].strip() != "end":
+                end += 1
+            if end < len(lines):
+                body = lines[index + 1:end]
+                matches = [_READMEM.search(line) for line in body]
+                if body and any(matches) and all(not line.strip() or match for line, match in zip(body, matches)):
+                    for match in matches:
+                        if match is None:
+                            continue
+                        filename, memory_name = match.group(1), match.group(2)
+                        content = output.data_files[filename]
+                        words = sum(bool(item.strip()) for item in content.splitlines())
+                        manifest.append((filename, content, words, memory_name))
+                        verilog.append(
+                            f"// ASIC_MEMORY_INIT file={filename} memory={memory_name} words={words}"
+                        )
+                    verilog.append("// Synthesis ignores this memory image. Load it through the ASIC ROM/SRAM flow.")
+                    index = end + 1
+                    continue
+        match = _READMEM.search(lines[index])
+        if match and lines[index].strip().startswith("initial"):
+            filename, memory_name = match.group(1), match.group(2)
+            content = output.data_files[filename]
+            words = sum(bool(item.strip()) for item in content.splitlines())
+            manifest.append((filename, content, words, memory_name))
+            verilog.append(f"// ASIC_MEMORY_INIT file={filename} memory={memory_name} words={words}")
+            index += 1
             continue
         verilog.append(lines[index])
         index += 1
     return "\n".join(verilog) + "\n", manifest
+
+
+_READMEM = re.compile(r'\$readmemh\(\s*"([^"]+)"\s*,\s*([A-Za-z_][A-Za-z0-9_]*)')
 
 
 def _load_litex_verilog():

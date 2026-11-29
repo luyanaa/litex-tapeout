@@ -5,59 +5,62 @@
 from pathlib import Path
 
 
-ANALOG = {"vref", "analog_io", "differential", "phy", "power", "ground"}
-
-
-def liberty_class(pin_class, timing_paths):
-    if timing_paths:
-        return "boundary_timing"
-    if pin_class and any(kind not in ANALOG for kind in pin_class.values()):
+def liberty_class(pins, timing_paths):
+    if timing_paths or any(pin.electrical_type == "digital" for pin in pins):
         return "boundary_timing"
     return "interface_only"
 
 
-def emit_liberty(cell, pins, geometry, provided=None, pin_class=None, timing_paths=False):
+def emit_liberty(cell, pins: tuple, geometry, provided=None, timing_paths=False):
     if provided:
         return Path(provided).read_text(encoding="utf-8")
-    pin_class = {} if pin_class is None else pin_class
-    kind = liberty_class(pin_class, timing_paths)
+    kind = liberty_class(pins, timing_paths)
     area = 1.0 if geometry is None else geometry["width"] * geometry["height"]
     lines = [
         f"library({kind}) {{",
-        "  /* liberty_class: " + kind + "; not timing signoff evidence */" if kind == "interface_only"
-        else f"  /* liberty_class: {kind} */",
+        "  /* liberty_class: " + kind + "; not timing signoff evidence */"
+        if kind == "interface_only" else f"  /* liberty_class: {kind} */",
         "  delay_model : table_lookup;",
         '  time_unit : "1ns";',
         '  voltage_unit : "1V";',
+        "  /* Parser conventions only; no characterized timing arcs. */",
+        "  input_threshold_pct_rise : 50;",
+        "  input_threshold_pct_fall : 50;",
+        "  output_threshold_pct_rise : 50;",
+        "  output_threshold_pct_fall : 50;",
+        "  slew_lower_threshold_pct_rise : 20;",
+        "  slew_lower_threshold_pct_fall : 20;",
+        "  slew_upper_threshold_pct_rise : 80;",
+        "  slew_upper_threshold_pct_fall : 80;",
         f"  cell({cell}) {{",
         f"    area : {area:.3f};",
     ]
     for pin in pins:
-        pin_kind = pin_class.get(pin)
-        if pin_kind == "power":
+        name = pin.view_names.get("liberty", pin.name)
+        if pin.electrical_type == "supply":
             lines.extend([
-                f"    pg_pin({pin}) {{",
+                f"    pg_pin({name}) {{",
                 "      pg_type : primary_power;",
-                "      voltage_name : VDD;",
+                f"      voltage_name : {pin.supply_domain.upper()}_VDD;",
                 "    }",
             ])
-        elif pin_kind == "ground":
+        elif pin.electrical_type == "ground":
             lines.extend([
-                f"    pg_pin({pin}) {{",
+                f"    pg_pin({name}) {{",
                 "      pg_type : primary_ground;",
-                "      voltage_name : VSS;",
-                "    }",
-            ])
-        elif pin_kind in ANALOG:
-            lines.extend([
-                f"    pin({pin}) {{",
-                "      direction : output;" if pin_kind == "vref" else "      direction : input;",
-                "      is_analog : true;",
-                "      /* digital optimization forbidden */",
+                f"      voltage_name : {pin.supply_domain.upper()}_VSS;",
                 "    }",
             ])
         else:
-            direction = "output" if pin == "vref" else "input"
-            lines.extend([f"    pin({pin}) {{", f"      direction : {direction};", "    }"])
+            lines.extend([
+                f"    pin({name}) {{",
+                f"      direction : {pin.direction};",
+            ])
+            if pin.electrical_type == "analog":
+                lines.append("      is_analog : true;")
+            if pin.role or pin.policies:
+                policies = ",".join(sorted(pin.policies))
+                lines.append(f"      /* role: {pin.role}; policies: {policies} */")
+            lines.append("    }")
     lines.extend(["  }", "}", ""])
     return "\n".join(lines)

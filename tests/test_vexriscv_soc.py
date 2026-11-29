@@ -1,0 +1,93 @@
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class VexRiscvSoCTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._temporary = tempfile.TemporaryDirectory()
+        cls.build_dir = Path(cls._temporary.name) / "vexriscv"
+        env = os.environ.copy()
+        env["LITEX_TAPEOUT_VEXRISCV_DIR"] = str(cls.build_dir)
+        result = subprocess.run(
+            [sys.executable, "examples/gen_vexriscv_soc.py"],
+            cwd=ROOT, text=True, capture_output=True, check=False, env=env,
+        )
+        if result.returncode != 0:
+            cls._temporary.cleanup()
+            raise AssertionError(result.stdout + result.stderr)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._temporary.cleanup()
+
+    def test_generated_soc_has_cpu_bridge_and_two_macros(self):
+        verilog = (self.build_dir / "vexriscv.v").read_text(encoding="utf-8")
+        self.assertIn("VexRiscv VexRiscv(", verilog)
+        self.assertIn("RM_IHPSG13_1P_1024x32_c2_bm_bist u_rom(", verilog)
+        self.assertIn("RM_IHPSG13_1P_1024x32_c2_bm_bist u_ram(", verilog)
+        self.assertIn(".externalResetVector    (32'd0)", verilog)
+        self.assertIn("serial_tx", verilog)
+        self.assertNotIn("$readmemh", verilog)
+
+    def test_generated_netlist_and_blackbox_are_present(self):
+        cpu = (self.build_dir / "VexRiscv_Min.v").read_text(encoding="utf-8")
+        self.assertIn(
+            "wire                IBusSimplePlugin_rspJoin_fetchRsp_isRvc = 1'b0;",
+            cpu,
+        )
+        blackbox = (self.build_dir / "sram_bb.v").read_text(encoding="utf-8")
+        self.assertIn("(* blackbox *)", blackbox)
+        self.assertIn("module RM_IHPSG13_1P_1024x32_c2_bm_bist", blackbox)
+        self.assertIn("output wire [31:0] A_DOUT", blackbox)
+
+    def test_yosys_maps_the_soc_and_keeps_both_macros(self):
+        result = subprocess.run(
+            [
+                "yosys", "-p",
+                "read_verilog -sv sram_bb.v; "
+                "read_verilog VexRiscv_Min.v; "
+                "read_verilog -sv vexriscv.v; "
+                "synth -top vexriscv; stat",
+            ],
+            cwd=self.build_dir, text=True, capture_output=True, check=False,
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output[-4000:])
+        self.assertRegex(output, r"RM_IHPSG13_1P_1024x32_c2_bm_bist\s+2")
+        self.assertNotIn("Warning: Wire", output)
+
+
+class VexRiscvFlowTest(unittest.TestCase):
+    def test_plan_targets_cmos5l_without_claiming_software_boot(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "litex_tapeout.flow.harden", "vexriscv"],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pdk: ihp-sg13cmos5l", result.stdout)
+        self.assertIn("no SiGe HBT", result.stdout)
+        self.assertIn("two 1024x32 SRAM macros", result.stdout)
+        self.assertIn("no BIOS or Linux image", result.stdout)
+        self.assertIn("status: implemented", result.stdout)
+
+    def test_chip_plan_includes_padring(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "litex_tapeout.flow.harden", "vexriscv_chip"],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pad ring", result.stdout)
+        self.assertIn("IO cells", result.stdout)
+        self.assertIn("status: implemented", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

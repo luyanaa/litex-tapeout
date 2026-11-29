@@ -3,57 +3,99 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 import hashlib
-from pathlib import Path
 
+from litex_tapeout.ip.macro import MacroDefinition, _resolve_view_paths, resolve_view_path
 from litex_tapeout.ip.registry import PROCESSES, compatible
-from litex_tapeout.ip.views.liberty import liberty_class
+from litex_tapeout.verify.liberty import liberty_content_errors
 
 
-def evidence_errors(contract, source_root, target_pdk, liberty_text):
+def validate_macro_stage(macro, stage="integrate", source_root=None, *, liberty=None):
+    """Check that the selected stage has real source artifacts to inspect."""
+    if not isinstance(macro, MacroDefinition):
+        raise TypeError("validate_macro_stage requires a MacroDefinition")
+    if stage not in {"integrate", "signoff"}:
+        return [f"{macro.name}: unknown validation stage {stage!r}"]
+
+    required = ["gds", "schematic_spice"]
+    if stage == "signoff" and not liberty:
+        required.append("liberty")
     errors = []
-    macro_pdk = contract.get("pdk")
-    if not compatible(macro_pdk, target_pdk):
-        errors.append(f"IP-001: macro PDK {macro_pdk} is not compatible with target {target_pdk}")
-    for key in ("schematic_spice", "pex_spice", "gds"):
-        if not _exists(contract, source_root, key):
-            errors.append(f"IP-002: missing {key}")
-    layout_cell = contract.get("views", {}).get("layout", {}).get("cell", contract.get("gds_cell"))
-    if layout_cell and contract.get("gds_cell") and layout_cell != contract["gds_cell"]:
-        errors.append(f"IP-003: layout cell {layout_cell} does not match GDS cell {contract['gds_cell']}")
-    voltage = contract.get("electrical", {}).get("vdd")
-    limits = PROCESSES.get(macro_pdk, {}).get("vdd")
-    if voltage is not None and limits and not limits[0] <= voltage <= limits[1]:
-        errors.append(f"PWR-002: VDD {voltage} V is outside {limits}")
-    kind = liberty_class(contract.get("pin_class", {}), contract.get("timing_paths", False))
-    if kind == "interface_only" and "timing (" in liberty_text:
-        errors.append("TIM-001: interface_only Liberty contains a timing arc")
-    if contract.get("timing_paths") and "timing (" not in liberty_text:
-        errors.append("TIM-001: digital timing path has no Liberty timing arc")
-    expected = contract.get("gds_sha256")
-    if not expected:
-        errors.append("EVD-001: no GDS hash is recorded")
+    for view in required:
+        if view not in macro.views:
+            errors.append(f"IP-002: missing {view}")
+            continue
+        try:
+            paths = _resolve_view_paths(macro, view, source_root)
+        except (KeyError, TypeError, ValueError) as error:
+            errors.append(f"IP-002: invalid {view} path: {error}")
+            continue
+        if not paths:
+            errors.append(f"IP-002: {view} has no source paths")
+        for path in paths:
+            if not path.is_file():
+                errors.append(f"IP-002: missing {view} file {path}")
+
+    if "pex_spice" not in macro.views:
+        errors.append("PEX-002: missing pex_spice")
     else:
-        actual = hashlib.sha256(_path(contract, source_root, "gds").read_bytes()).hexdigest()
-        if actual != expected:
-            errors.append("EVD-001: recorded GDS hash does not match the layout file")
+        try:
+            paths = _resolve_view_paths(macro, "pex_spice", source_root)
+        except (KeyError, TypeError, ValueError) as error:
+            errors.append(f"PEX-002: invalid pex_spice path: {error}")
+        else:
+            if not paths:
+                errors.append("PEX-002: pex_spice has no source paths")
+            for path in paths:
+                if not path.is_file():
+                    errors.append(f"PEX-002: missing pex_spice file {path}")
+
+    if macro.timing_paths and "liberty" not in macro.views and not liberty:
+        errors.append(f"{macro.name}: timing paths require a Liberty view")
+    if stage == "signoff" and not macro.characterization:
+        errors.append(f"{macro.name}: signoff requires characterization separate from Liberty")
     return errors
 
 
-def _exists(contract, source_root, key):
-    try:
-        return _path(contract, source_root, key).is_file()
-    except (KeyError, FileNotFoundError):
-        return False
+def evidence_errors(macro, source_root=None, target_pdk=None, liberty_text=None):
+    """Validate declared evidence against independently measured source artifacts."""
+    if not isinstance(macro, MacroDefinition):
+        raise TypeError("evidence_errors requires a MacroDefinition")
+    errors = []
+    target_pdk = macro.pdk if target_pdk is None else target_pdk
+    if not compatible(macro.pdk, target_pdk):
+        errors.append(f"IP-001: macro PDK {macro.pdk} is not compatible with target {target_pdk}")
 
+    voltage = macro.electrical.get("vdd")
+    limits = PROCESSES.get(macro.pdk, {}).get("vdd")
+    if voltage is not None and limits and not limits[0] <= voltage <= limits[1]:
+        errors.append(f"PWR-002: VDD {voltage} V is outside {limits}")
 
-def _path(contract, source_root, key):
-    path = Path(contract[key])
-    if path.is_file():
-        return path
-    rooted = Path(contract.get("source_root", source_root)) / path
-    if rooted.is_file():
-        return rooted
-    candidate = Path(source_root) / path
-    if candidate.is_file():
-        return candidate
-    raise FileNotFoundError(path)
+    if liberty_text is None and "liberty" in macro.views:
+        try:
+            liberty_text = "\n".join(
+                path.read_text(encoding="utf-8")
+                for path in _resolve_view_paths(macro, "liberty", source_root)
+            )
+        except (OSError, KeyError, TypeError, ValueError):
+            liberty_text = None
+    errors.extend(liberty_content_errors(macro, liberty_text))
+
+    gds_records = [
+        record for record in macro.evidence
+        if record.artifact_view == "gds" and "sha256" in record.expected
+    ]
+    if len(gds_records) != 1:
+        errors.append("EVD-001: exactly one measured GDS SHA-256 evidence record is required")
+    elif "gds" in macro.views:
+        record = gds_records[0]
+        if record.status not in {"measured", "passed"}:
+            errors.append(f"EVD-001: GDS hash evidence status is {record.status!r}, not measured")
+        try:
+            actual = hashlib.sha256(resolve_view_path(macro, "gds", source_root).read_bytes()).hexdigest()
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            errors.append(f"EVD-001: could not measure GDS hash: {error}")
+        else:
+            expected = record.expected["sha256"]
+            if actual != expected:
+                errors.append("EVD-001: recorded GDS hash does not match the layout file")
+    return errors

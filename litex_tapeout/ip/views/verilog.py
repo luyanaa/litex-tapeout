@@ -3,17 +3,8 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 
-def emit_blackbox(cell, pins, pin_class=None):
-    pin_class = {} if pin_class is None else pin_class
-    ports = []
-    for pin in pins:
-        kind = pin_class.get(pin)
-        if kind == "vref":
-            direction = "output"
-        elif kind in {"power", "ground"}:
-            direction = "inout"
-        else:
-            direction = "input" if pin != "vref" else "output"
-        ports.append(f"  {direction} {pin}")
+def emit_blackbox(cell, pins: tuple):
+    ports = [f"  {pin.direction} {pin.name}" for pin in pins]
     body = ";\n".join(ports) + ";"
-    return f"module {cell}({', '.join(pins)});\n{body}\nendmodule\n"
+    names = ", ".join(pin.name for pin in pins)
+    return f"module {cell}({names});\n{body}\nendmodule\n"

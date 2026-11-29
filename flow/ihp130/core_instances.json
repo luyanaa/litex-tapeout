@@ -1,0 +1,63 @@
+{
+  "definitions": {
+    "bandgap": "../analog/sg13cmos5l-bandgap.json"
+  },
+  "instances": [
+    {
+      "macro": "bandgap",
+      "name": "u_bandgap",
+      "location": [50, 60],
+      "orientation": "R0",
+      "connections": {
+        "vdd": {
+          "name": "AVDD",
+          "electrical_type": "supply",
+          "role": "analog-supply",
+          "policies": ["fixed", "no_buffer", "no_tie"],
+          "routing": {
+            "segments": [
+              {"layer": "Metal1", "width": 0.16, "points": [[148, 128.21], [150, 128.21]]},
+              {"layer": "Metal2", "width": 0.20, "points": [[150, 128.21], [150, 270], [399.5, 270]]}
+            ],
+            "vias": [{"name": "Via1_s", "at": [150, 128.21]}],
+            "ports": {
+              "AVDD": {"layer": "Metal2", "rect": [399, 269.8, 400, 270.2]}
+            }
+          }
+        },
+        "vss": {
+          "name": "AVSS",
+          "electrical_type": "ground",
+          "role": "analog-ground",
+          "policies": ["fixed", "no_buffer", "no_tie"],
+          "routing": {
+            "segments": [
+              {"layer": "Metal1", "width": 0.16, "points": [[98, 130.71], [100, 130.71]]},
+              {"layer": "Metal2", "width": 0.20, "points": [[100, 130.71], [10, 130.71], [10, 220], [0.5, 220]]}
+            ],
+            "vias": [{"name": "Via1_s", "at": [100, 130.71]}],
+            "ports": {
+              "AVSS": {"layer": "Metal2", "rect": [0, 219.8, 1, 220.2]}
+            }
+          }
+        },
+        "vref": {
+          "name": "vref",
+          "electrical_type": "analog",
+          "role": "reference",
+          "policies": ["fixed", "no_buffer", "no_tie"],
+          "routing": {
+            "segments": [
+              {"layer": "Metal1", "width": 0.16, "points": [[293.5, 140.96], [293.5, 141.21]]},
+              {"layer": "Metal2", "width": 0.20, "points": [[293.5, 141.21], [340.5, 141.21]]}
+            ],
+            "vias": [{"name": "Via1_s", "at": [293.5, 141.21]}],
+            "ports": {
+              "vref": {"layer": "Metal2", "rect": [340, 141.01, 341, 141.41]}
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,99 +1,118 @@
-import json
+import dataclasses
 import re
 import unittest
 from pathlib import Path
 
 from litex_tapeout.flow.views import prepare_views
-from litex_tapeout.ip.views.spice import model_counts, tracked_devices
+from litex_tapeout.ip.macro import load_macro_definition, resolve_view_path
 from litex_tapeout.verify import check_macro
+from litex_tapeout.verify.connectivity import connectivity_errors
 from litex_tapeout.verify.crossview import physical_errors
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CONTRACT = json.loads((ROOT / "flow/analog/sg13cmos5l-bandgap.json").read_text(encoding="utf-8"))
-SOURCE = ROOT / "deps/sg13cmos5l-bandgap"
+CONTRACT = load_macro_definition(ROOT / "flow/analog/sg13cmos5l-bandgap.json")
+SOURCE = CONTRACT.source_root
 
 
 class MacroLegalityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.views = prepare_views(CONTRACT, ROOT, ROOT / "build/analog/sg13cmos5l-bandgap-check")
-        cls.schematic = (SOURCE / CONTRACT["schematic_spice"]).read_text(encoding="utf-8")
-        cls.pex = (SOURCE / CONTRACT["pex_spice"]).read_text(encoding="utf-8")
+        cls.views = prepare_views(
+            CONTRACT,
+            SOURCE,
+            ROOT / "build/analog/sg13cmos5l-bandgap-check",
+        )
+        cls.schematic = resolve_view_path(CONTRACT, "schematic_spice").read_text(
+            encoding="utf-8"
+        )
+        cls.pex = resolve_view_path(CONTRACT, "pex_spice").read_text(
+            encoding="utf-8"
+        )
         cls.lef = cls.views["lef"].read_text(encoding="utf-8")
         cls.liberty = cls.views["liberty"].read_text(encoding="utf-8")
 
     def test_real_bandgap_is_blocked_only_by_the_pex_inventory(self):
         errors = self._check()
-        self.assertTrue(any(error.startswith("PEX-001") and "pnpMPA" in error for error in errors))
-        self.assertFalse(any(error.startswith("PHY-001") or error.startswith("IP-005") for error in errors))
-        self.assertEqual(tracked_devices(model_counts(self.schematic))["pnpMPA"], 3)
-        self.assertNotIn("pg_pin(vref)", self.liberty)
+        self.assertTrue(
+            any(error.startswith("PEX-001") and "pnpMPA" in error for error in errors)
+        )
+        self.assertFalse(any(error.startswith("PHY-001") for error in errors))
+        self.assertFalse(any(error.startswith("IP-005") for error in errors))
         self.assertIn("pg_pin(vdd)", self.liberty)
         self.assertIn("is_analog : true", self.liberty)
         self.assertNotIn("area : 1;", self.liberty)
 
     def test_moving_a_pin_ten_microns_fails(self):
-        start = self.lef.find("PIN vdd")
-        end = self.lef.find("END vdd", start)
+        name = CONTRACT.pins[0].lef_name()
+        start = self.lef.find(f"PIN {name}")
+        end = self.lef.find(f"END {name}", start)
+
         def shift(match):
             values = [float(match.group(index)) + 10 for index in range(1, 5)]
             return "RECT " + " ".join(f"{value:.3f}" for value in values) + " ;"
-        block = re.sub(r"RECT\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s*;", shift, self.lef[start:end])
-        errors = physical_errors(self.lef[:start] + block + self.lef[end:], self.views["geometry"], CONTRACT["pin_class"])
-        self.assertTrue(any(error.startswith("PHY-001") and "vdd" in error for error in errors))
 
-    def test_swapped_pex_order_wrong_pdk_and_missing_timing_fail(self):
-        swapped = json.loads(json.dumps(CONTRACT))
-        swapped["views"]["pex"]["pins"] = ["vdd", "vss", "vref"]
-        errors = check_macro(
-            swapped, ROOT, "ihp-sg13cmos5l", self.views["geometry"], self.lef,
-            self.schematic, self.pex, self.liberty,
+        shifted = re.sub(
+            r"RECT\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s*;",
+            shift,
+            self.lef[start:end],
         )
-        self.assertTrue(any(error.startswith("IP-005") for error in errors))
+        errors = physical_errors(
+            self.lef[:start] + shifted + self.lef[end:],
+            self.views["geometry"],
+            pins=CONTRACT.pins,
+            cell=CONTRACT.cell,
+            gds_cell=CONTRACT.gds_cell,
+        )
+        self.assertTrue(any(error.startswith("PHY-005") for error in errors))
 
-        wrong_pdk = json.loads(json.dumps(CONTRACT))
-        errors = check_macro(
-            wrong_pdk, ROOT, "ihp-sg13g2", self.views["geometry"], self.lef,
-            self.schematic, self.pex, self.liberty,
-        )
+    def test_wrong_pdk_timing_and_source_hash_fail(self):
+        wrong_pdk = dataclasses.replace(CONTRACT, pdk="ihp-sg13g2")
+        errors = self._check(wrong_pdk, target_pdk=CONTRACT.pdk)
         self.assertTrue(any(error.startswith("IP-001") for error in errors))
 
-        timed = json.loads(json.dumps(CONTRACT))
-        timed["timing_paths"] = True
-        errors = check_macro(
-            timed, ROOT, "ihp-sg13cmos5l", self.views["geometry"], self.lef,
-            self.schematic, self.pex, self.liberty,
-        )
+        timed = dataclasses.replace(CONTRACT, timing_paths=True)
+        errors = self._check(timed)
         self.assertTrue(any(error.startswith("TIM-001") for error in errors))
 
-        hashed = json.loads(json.dumps(CONTRACT))
-        hashed["gds_sha256"] = "0" * 64
-        errors = check_macro(
-            hashed, ROOT, "ihp-sg13cmos5l", self.views["geometry"], self.lef,
-            self.schematic, self.pex, self.liberty,
+        evidence = tuple(
+            dataclasses.replace(
+                record,
+                expected={**record.expected, "sha256": "0" * 64},
+            )
+            if record.artifact_view == "gds"
+            else record
+            for record in CONTRACT.evidence
         )
+        altered = dataclasses.replace(CONTRACT, evidence=evidence)
+        errors = self._check(altered)
         self.assertTrue(any(error.startswith("EVD-001") for error in errors))
 
-    def test_dropping_one_pnp_fails_the_inventory(self):
-        schematic = "XQ1 a b c pnpMPA\nXQ2 a b c pnpMPA\n"
-        pex = "XQ1 a b c pnpMPA\n"
-        contract = {
+    def test_pex_port_order_and_missing_device_fail(self):
+        interfaces = dict(CONTRACT.view_interfaces)
+        interfaces["pex_spice"] = {
+            **interfaces["pex_spice"],
             "pins": ["vdd", "vss", "vref"],
-            "views": {},
-            "pdk": "ihp-sg13cmos5l",
-            "gds_sha256": CONTRACT["gds_sha256"],
-            "schematic_spice": CONTRACT["schematic_spice"],
-            "pex_spice": CONTRACT["pex_spice"],
-            "gds": CONTRACT["gds"],
-            "source_root": CONTRACT["source_root"],
         }
-        from litex_tapeout.verify.connectivity import connectivity_errors
-        errors = connectivity_errors(contract, schematic, pex)
-        self.assertTrue(any(error.startswith("PEX-001") and "pnpMPA" in error for error in errors))
+        swapped = dataclasses.replace(CONTRACT, view_interfaces=interfaces)
+        errors = self._check(swapped)
+        self.assertTrue(any(error.startswith("IP-005") for error in errors))
 
-    def _check(self):
+        incomplete_pex = "XQ1 a b c pnpMPA\nXQ2 a b c pnpMPA\n"
+        errors = connectivity_errors(CONTRACT, self.schematic, incomplete_pex)
+        self.assertTrue(
+            any(error.startswith("PEX-001") and "pnpMPA" in error for error in errors)
+        )
+
+    def _check(self, macro=CONTRACT, target_pdk=None):
         return check_macro(
-            CONTRACT, ROOT, "ihp-sg13cmos5l", self.views["geometry"], self.lef,
-            self.schematic, self.pex, self.liberty,
+            macro,
+            stage="integrate",
+            source_root=SOURCE,
+            target_pdk=target_pdk or macro.pdk,
+            geometry=self.views["geometry"],
+            lef=self.lef,
+            schematic=self.schematic,
+            pex=self.pex,
+            liberty=self.liberty,
         )

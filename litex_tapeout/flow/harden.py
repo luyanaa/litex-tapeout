@@ -6,13 +6,14 @@ import argparse
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from litex_tapeout.pdk import DEFAULT_PROCESS, resolve
 
 
 ROOT = Path(__file__).resolve().parents[2]
-TARGETS = ("core", "chip", "tinytapeout")
+TARGETS = ("core", "vexriscv", "vexriscv_chip", "chip", "tinytapeout")
 IP_KINDS = ("macro", "analog")
 PROFILES = TARGETS
 
@@ -24,18 +25,23 @@ def main():
     parser.add_argument("--scl", default=None, help="Standard-cell variant inside the selected PDK.")
     parser.add_argument("--run", action="store_true", help="Invoke LibreLane. Default is plan only.")
     args = parser.parse_args()
+    run_tag = _new_core_run_tag(args.pdk) if args.profile == "core" else None
     try:
-        print(plan_for(args.profile, process=args.pdk, scl=args.scl))
+        print(plan_for(args.profile, process=args.pdk, scl=args.scl, run_tag=run_tag))
     except ValueError as error:
         print(error)
         raise SystemExit(2) from None
-    if args.profile != "core":
+    if args.profile not in ("core", "vexriscv", "vexriscv_chip"):
         raise SystemExit(2)
     if args.run:
-        _run_core(process=args.pdk, scl=args.scl)
+        if args.profile == "core":
+            _run_core(process=args.pdk, scl=args.scl, run_tag=run_tag)
+        elif args.profile == "vexriscv_chip":
+            _run_vexriscv_chip(process=args.pdk, scl=args.scl)
+        else:
+            _run_vexriscv(process=args.pdk, scl=args.scl)
 
-
-def plan_for(profile, process=None, scl=None):
+def plan_for(profile, process=None, scl=None, run_tag=None):
     if profile in IP_KINDS:
         raise ValueError(
             f"{profile} is an IP kind, not an integration target. "
@@ -43,17 +49,76 @@ def plan_for(profile, process=None, scl=None):
         )
     chosen = resolve(DEFAULT_PROCESS if process is None else process, scl=scl)
     hbt = "SiGe HBT enabled" if chosen.hbt else "no SiGe HBT"
-    plans = {
-        "core": [
+    if profile == "core":
+        analog = chosen.process == DEFAULT_PROCESS
+        run_tag = run_tag or _new_core_run_tag(chosen.process)
+        config = "flow/ihp130/config.yaml"
+        design = "standard-cell CSR peripheral"
+        flow = "Classic"
+        status = "implemented"
+        if analog:
+            config += f" + {(_core_output_dir() / 'analog-config.json').as_posix()}"
+            design = (
+                "mixed_top: LiteX CSR peripheral plus bandgap_top u_bandgap "
+                "fixed at (50, 60) R0"
+            )
+            flow = "LitexAnalog"
+            status = "integration experiment; device PEX signoff failed"
+        lines = [
             "profile: core",
             f"pdk: {chosen.process}",
             f"scl: {chosen.scl}",
             f"process: {chosen.label}",
             f"devices: {hbt}",
-            "target: standard-cell CSR peripheral",
+            f"flow: {flow}",
+            f"config: {config}",
+            f"target: {design}",
+        ]
+        if analog:
+            lines.extend(
+                [
+                    "analog domains: AVDD/AVSS separate from digital VDD/VSS; vref is a routed analog output",
+                    "device PEX: FAILED (recorded pnpMPA omission; this is not tapeout signoff)",
+                ]
+            )
+        command = _core_librelane_command(chosen, run_tag, analog)
+        lines.extend(
+            [
+                f"command: nix-shell deps/librelane --run \"{command}\"",
+                f"run tag: {run_tag}",
+                f"status: {status}",
+            ]
+        )
+        return "\n".join(lines)
+
+    plans = {
+        "vexriscv": [
+            "profile: vexriscv",
+            f"pdk: {chosen.process}",
+            f"scl: {chosen.scl}",
+            f"process: {chosen.label}",
+            f"devices: {hbt}",
+            "target: VexRiscv minimal core with UART, timer, CSR bridge, and two 1024x32 SRAM macros",
+            "software: no BIOS or Linux image; RTL2GDS only",
+            "signoff: KLayout DRC and timing; LVS is not part of this phase",
             (
                 "command: nix-shell deps/librelane --run "
-                f"librelane flow/ihp130/config.yaml --pdk {chosen.process} --scl {chosen.scl}"
+                f"librelane flow/ihp130/vexriscv/config.yaml --pdk {chosen.process} --scl {chosen.scl}"
+            ),
+            "status: implemented",
+        ],
+        "vexriscv_chip": [
+            "profile: vexriscv_chip",
+            f"pdk: {chosen.process}",
+            f"scl: {chosen.scl}",
+            f"process: {chosen.label}",
+            f"devices: {hbt}",
+            "target: VexRiscv core inside an SG13CMOS5L pad ring with IO cells and bondpads",
+            "software: no BIOS or Linux image; RTL2GDS only",
+            "signoff: KLayout DRC and timing; LVS uses KLayout extraction + Netgen",
+            (
+                "command: nix-shell deps/librelane --run "
+                f"librelane flow/ihp130/vexriscv_chip/config.yaml --pdk {chosen.process} --scl {chosen.scl}"
             ),
             "status: implemented",
         ],
@@ -75,22 +140,82 @@ def plan_for(profile, process=None, scl=None):
     except KeyError:
         raise ValueError(profile) from None
 
+def _core_output_dir():
+    return Path(os.environ.get("LITEX_TAPEOUT_IHP_DIR", "build/ihp130/core_analog"))
 
-def _run_core(process=None, scl=None):
-    chosen = resolve(DEFAULT_PROCESS if process is None else process, scl=scl)
-    env = os.environ.copy()
-    env["PDK_ROOT"] = str(chosen.root)
-    subprocess.check_call([sys.executable, "examples/gen_ihp_csr.py"], cwd=ROOT)
-    command = (
-        "librelane flow/ihp130/config.yaml "
+
+def _new_core_run_tag(process=None):
+    mode = "analog" if process in (None, DEFAULT_PROCESS) else "digital"
+    return f"core-{mode}-{time.time_ns()}"
+
+
+def _core_librelane_command(chosen, run_tag, analog):
+    config = "flow/ihp130/config.yaml"
+    if analog:
+        config += f" {_core_output_dir() / 'analog-config.json'}"
+    return (
+        f"librelane {config} "
+        "--design-dir flow/ihp130 "
         "--manual-pdk "
         f"--pdk-root {chosen.root} "
         f"--pdk {chosen.process} --scl {chosen.scl} "
-        "--design-dir flow/ihp130 --run-tag ihp130 --overwrite "
-        "--save-views-to results/ihp130/min_soc"
+        f"--run-tag {run_tag} "
+        f"--save-views-to results/ihp130/core/{run_tag}"
+    )
+
+def _run_vexriscv(process=None, scl=None):
+    chosen = resolve(DEFAULT_PROCESS if process is None else process, scl=scl)
+    env = os.environ.copy()
+    env["PDK_ROOT"] = str(chosen.root)
+    subprocess.check_call([sys.executable, "examples/gen_vexriscv_soc.py"], cwd=ROOT)
+    command = (
+        "librelane flow/ihp130/vexriscv/config.yaml "
+        "--manual-pdk "
+        f"--pdk-root {chosen.root} "
+        f"--pdk {chosen.process} --scl {chosen.scl} "
+        "--design-dir flow/ihp130/vexriscv --run-tag vexriscv --overwrite "
+        "--skip Odb.CheckDesignAntennaProperties --skip KLayout.XOR "
+        "--skip Magic.SpiceExtraction --skip Netgen.LVS "
+        "--skip Checker.LVS --skip Checker.IllegalOverlap "
+        "--save-views-to results/ihp130/vexriscv"
     )
     subprocess.check_call(["nix-shell", "deps/librelane", "--run", command], cwd=ROOT, env=env)
 
+
+def _run_vexriscv_chip(process=None, scl=None):
+    chosen = resolve(DEFAULT_PROCESS if process is None else process, scl=scl)
+    env = os.environ.copy()
+    env["PDK_ROOT"] = str(chosen.root)
+    subprocess.check_call([sys.executable, "examples/gen_vexriscv_soc.py"], cwd=ROOT)
+    command = (
+        "librelane flow/ihp130/vexriscv_chip/config.yaml "
+        "--manual-pdk "
+        f"--pdk-root {chosen.root} "
+        f"--pdk {chosen.process} --scl {chosen.scl} "
+        "--design-dir flow/ihp130/vexriscv_chip --run-tag vexriscv_chip --overwrite "
+        "--skip KLayout.XOR --skip KLayout.Filler --skip KLayout.Density "
+        "--skip Checker.KLayoutDensity --skip Magic.SpiceExtraction "
+        "--skip Netgen.LVS --skip Checker.LVS "
+        "--save-views-to results/ihp130/vexriscv_chip"
+    )
+    subprocess.check_call(["nix-shell", "deps/librelane", "--run", command], cwd=ROOT, env=env)
+
+
+def _run_core(process=None, scl=None, run_tag=None):
+    chosen = resolve(DEFAULT_PROCESS if process is None else process, scl=scl)
+    env = os.environ.copy()
+    env["PDK_ROOT"] = str(chosen.root)
+    analog = chosen.process == DEFAULT_PROCESS
+    if analog:
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT), env.get("PYTHONPATH"))))
+        env["LITEX_TAPEOUT_IHP_DIR"] = str(_core_output_dir())
+    run_tag = run_tag or _new_core_run_tag(chosen.process)
+    generator = [sys.executable, "examples/gen_ihp_csr.py"]
+    if analog:
+        generator.append("--analog")
+    subprocess.check_call(generator, cwd=ROOT, env=env)
+    command = _core_librelane_command(chosen, run_tag, analog)
+    subprocess.check_call(["nix-shell", "deps/librelane", "--run", command], cwd=ROOT, env=env)
 
 if __name__ == "__main__":
     main()

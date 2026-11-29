@@ -12,3 +12,8 @@ PL_TARGET_DENSITY_PCT: 40
 RUN_CTS: true
 RUN_HEURISTIC_DIODE_INSERTION: false
 MAX_FANOUT_CONSTRAINT: 16
+# Digital standard-cell domains only; the mixed core adds isolated AVDD/AVSS.
+VDD_NETS:
+  - VDD
+GND_NETS:
+  - VSS

@@ -1,40 +1,90 @@
 {
   "name": "sg13cmos5l-bandgap",
+  "kind": "analog",
+  "cell": "bandgap_top",
+  "gds_cell": "sg13cmos5l_bandgap_top",
   "pdk": "ihp-sg13cmos5l",
-  "repository": "https://github.com/2AMLogic/sg13cmos5l-bandgap.git",
-  "commit": "562e26b60f7667e02a587cfa08cde7b8f18ff2e0",
-  "pins": ["vdd", "vss", "vref"],
-  "pin_class": {
-    "vdd": "power",
-    "vss": "ground",
-    "vref": "vref"
-  },
+  "pins": [
+    {
+      "name": "vdd",
+      "direction": "inout",
+      "electrical_type": "supply",
+      "role": "power",
+      "policies": ["no_buffer", "no_tie"],
+      "supply_domain": "analog"
+    },
+    {
+      "name": "vss",
+      "direction": "inout",
+      "electrical_type": "ground",
+      "role": "ground",
+      "policies": ["no_buffer", "no_tie"],
+      "supply_domain": "analog"
+    },
+    {
+      "name": "vref",
+      "direction": "output",
+      "electrical_type": "analog",
+      "role": "reference",
+      "policies": ["no_buffer", "no_tie"]
+    }
+  ],
   "views": {
-    "schematic": {
+    "schematic_spice": "design/sg13cmos5l/netlist/bandgap_top.spice",
+    "pex_spice": "sim/pex-bandgap-top/extracted/20261123T211655Z-3e72491.spice",
+    "gds": "layout/sg13cmos5l-bandgap_top/sg13cmos5l-bandgap_top.gds"
+  },
+  "view_interfaces": {
+    "schematic_spice": {
       "cell": "bandgap_top",
       "pins": ["vdd", "vss", "vref"],
       "normalize_flat_top": true
     },
-    "pex": {
+    "pex_spice": {
       "cell": "sg13cmos5l_bandgap_top",
       "pins": ["vdd", "vref", "vss"]
     },
-    "layout": {
-      "cell": "sg13cmos5l_bandgap_top"
-    },
-    "verilog": {
+    "verilog_blackbox": {
       "cell": "bandgap_top",
       "pins": ["vdd", "vss", "vref"]
     }
   },
-  "electrical": {"vdd": 3.3},
-  "schematic_spice": "design/sg13cmos5l/netlist/bandgap_top.spice",
-  "pex_spice": "sim/pex-bandgap-top/extracted/20261123T211655Z-3e72491.spice",
-  "gds": "layout/sg13cmos5l-bandgap_top/sg13cmos5l-bandgap_top.gds",
-  "gds_sha256": "7222dd7e542cda16e0c62de1feef16a551aba3da01fe1244f4fb5aad8b29fc99",
-  "pex_gap": "The recorded extraction omits all pnpMPA devices.",
-  "cell": "bandgap_top",
-  "gds_cell": "sg13cmos5l_bandgap_top",
-  "source_root": "deps/sg13cmos5l-bandgap",
-  "liberty_class": "interface_only"
+  "source_root": "../../deps/sg13cmos5l-bandgap",
+  "electrical": {
+    "vdd": 3.3,
+    "testbench_domain": "analog"
+  },
+  "provenance": {
+    "repository": "https://github.com/2AMLogic/sg13cmos5l-bandgap.git",
+    "commit": "562e26b60f7667e02a587cfa08cde7b8f18ff2e0"
+  },
+  "evidence": [
+    {
+      "id": "GDS-001",
+      "status": "measured",
+      "scope": "artifact_integrity",
+      "summary": "SHA-256 measured from the source layout GDS.",
+      "artifact_view": "gds",
+      "expected": {
+        "sha256": "7222dd7e542cda16e0c62de1feef16a551aba3da01fe1244f4fb5aad8b29fc99"
+      }
+    },
+    {
+      "id": "PEX-001",
+      "status": "failed",
+      "scope": "device_pex",
+      "summary": "The recorded extraction omits all pnpMPA devices.",
+      "artifact_view": "pex_spice",
+      "expected": {
+        "device_counts": {
+          "pnpMPA": 3
+        }
+      },
+      "observed": {
+        "device_counts": {
+          "pnpMPA": 0
+        }
+      }
+    }
+  ]
 }

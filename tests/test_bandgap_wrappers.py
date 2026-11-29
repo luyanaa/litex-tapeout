@@ -1,13 +1,20 @@
 import unittest
 from pathlib import Path
 
-from litex_tapeout.flow.bandgap import write_wrappers
+from litex_tapeout.flow.bandgap import CONTRACT, write_wrappers
 from litex_tapeout.ip.views.spice import statements, subckt
 
 
 class BandgapWrapperTest(unittest.TestCase):
     def test_pex_pin_order_is_not_the_canonical_order(self):
         output = Path("build/analog/bandgap")
+        vref = next(pin for pin in CONTRACT.pins if pin.name == "vref")
+        self.assertEqual((vref.electrical_type, vref.role), ("analog", "reference"))
+        self.assertEqual(vref.policies, {"no_buffer", "no_tie"})
+        self.assertEqual(
+            CONTRACT.view_interfaces["pex_spice"]["pins"],
+            ["vdd", "vref", "vss"],
+        )
         write_wrappers(output)
         schematic = (output / "bandgap_schematic_tb.spice").read_text(encoding="utf-8")
         pex = (output / "bandgap_pex_tb.spice").read_text(encoding="utf-8")

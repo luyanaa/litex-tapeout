@@ -50,18 +50,73 @@ class ASICPlatformTest(unittest.TestCase):
         self.assertIn("o <= 1'd1;", verilog)
 
     def test_memory_image_is_externalized(self):
-        platform = ASICPlatform()
+        platform = ASICPlatform(memories={
+            "rom": {
+                "kind": "rom",
+                "implementation": "synthesized_rom",
+                "image": "memory_top_rom.init",
+            },
+        })
         dut = _InitializedMemory()
         output = platform.get_verilog(dut, name="memory_top")
 
         self.assertNotIn("$readmemh", output.main_source)
+        self.assertIn("rom_dat0", output.main_source)
         self.assertIn("ASIC_MEMORY_INIT", output.main_source)
-        filename, content, words = output.memory_init[0]
+        filename, content, words, memory = output.memory_init[0]
+        self.assertEqual(memory, "rom")
         self.assertTrue(filename.endswith(".init"))
         self.assertEqual(words, 4)
         self.assertEqual(["00000010", "00000020", "00000030", "00000040"],
                          [line.strip() for line in content.splitlines() if line.strip()])
-        self.assertNotIn(filename, output.data_files)
+        self.assertIn(filename, output.data_files)
+        self.assertEqual(platform.legalize_memories(), [])
+        with tempfile.TemporaryDirectory() as build_dir:
+            built = ASICPlatform(memories=platform.memories)
+            built.build(_InitializedMemory(), build_dir=build_dir, build_name="memory_top", run=False)
+            image = os.path.join(build_dir, filename)
+            with open(image, encoding="utf-8") as source:
+                self.assertIn("00000010", source.read())
+
+    def test_memory_block_does_not_eat_the_next_statement(self):
+        from litex_tapeout.build.asic import _externalize_memory_init
+
+        class Output:
+            main_source = "initial begin\n\t$readmemh(\"a.init\", rom);\nend\nreg [31:0] rom_dat0;\ninitial begin\n\tkeep = 1;\nend\n"
+            data_files = {"a.init": "00000010\n"}
+
+        output = Output()
+        verilog, manifest = _externalize_memory_init(output)
+        self.assertIn("reg [31:0] rom_dat0;", verilog)
+        self.assertIn("keep = 1;", verilog)
+        self.assertNotIn("$readmemh", verilog)
+        self.assertIn("a.init", output.data_files)
+        self.assertEqual(manifest[0][3], "rom")
+
+    def test_rom_without_an_implementation_is_illegal(self):
+        platform = ASICPlatform()
+        platform.get_verilog(_InitializedMemory(), name="memory_top")
+        errors = platform.legalize_memories()
+        self.assertTrue(any("no ASIC memory implementation" in error for error in errors))
+        with tempfile.TemporaryDirectory() as build_dir:
+            with self.assertRaises(RuntimeError):
+                ASICPlatform().build(_InitializedMemory(), build_dir=build_dir, build_name="memory_top", run=False)
+
+    def test_generated_clock_is_emitted(self):
+        io = [("sys_clk", 0, Pins(1))]
+        platform = ASICPlatform(io=io)
+        sys_clk = platform.request("sys_clk")
+        platform.add_period_constraint(sys_clk, 10, name="sys")
+        platform.add_generated_clock("clk_div", "sys", "clk_div", 2)
+        dut = Module()
+        dut.clock_domains.cd_sys = ClockDomain()
+        dut.comb += dut.cd_sys.clk.eq(sys_clk)
+        with tempfile.TemporaryDirectory() as build_dir:
+            platform.build(dut, build_dir=build_dir, build_name="clocks", run=False)
+            with open(os.path.join(build_dir, "clocks.sdc"), encoding="utf-8") as source:
+                sdc = source.read()
+        self.assertIn("create_generated_clock -name clk_div -source [get_clocks {sys}] -divide_by 2 [get_nets {clk_div}]", sdc)
+        self.assertIn("set_false_path is a timing exception, not CDC or RDC evidence", sdc)
 
     def test_sdc_uses_ports_and_false_paths(self):
         io = [("sys_clk", 0, Pins(1)), ("aux_clk", 0, Pins(1))]
