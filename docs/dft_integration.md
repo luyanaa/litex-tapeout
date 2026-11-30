@@ -136,6 +136,37 @@ devShell，而是把每一项作为 overlay 输入，避免与我们已锁定的
 序列与判据仍以本仓库的 `march.py` + 官方 behavioral model 为准，不以 generator
 的输出为准——generator 产生的 March 时序尚未对过宏的真实时序。
 
+### 6.2 RTL controller（`litex_tapeout/ip/mbist.py`）
+
+上一轮只有 Python 侧的序列；芯片上需要有东西真的产生序列、比较和记录错误，
+所以加了 `MarchCController`：`BistPorts` 由它驱动，`A_DOUT` 接进比较器，
+`start/busy/done/failed/errors/first_fail_{addr,phase}` 是它的接口。
+
+时序是被宏决定的，不是随意选的：
+
+| 环节 | 周期 | 原因 |
+|---|---|---|
+| 读一个字 | 1 | `MEN&&REN` 在边沿采样，`A_DOUT` 下一周期才有效 |
+| 比较 + 同一地址的写 | 1 | 比较看到的是上一拍的 `A_DOUT`，而写在边沿才生效，两者不冲突 |
+| 只写的 phase（M0） | 每字 1 | 没有比较 |
+| 整轮 1024 字 | **11N+2 = 11,266** | 1 + 4×2 + 2 周期/字；对应 10N = 10,240 次 word 操作 |
+
+验证方式（`sim/sram/test_sram_mbist.py`，`run_sram_tb.py --only mbist`，3 passed）：
+
+1. 完整跑完，`errors == 0`，周期数锁在 11,266；
+2. **比较器真的会报错**：内建测试钩子 `mbist_fault_enable/mbist_fault_addr` 把某个地址
+   的期望值取反，运行结果是 `failed=1`、`fail_addr=777`、`fail_phase=1`、`errors=5`
+   （五个读 phase 各报一次）。这个钩子必须在上片时接 0；
+3. 阵列交回：运行前 Wishbone 能写读，运行后 `r0` 收尾使全阵列读回 0，
+   证明 phase 0 的 `w0` 真的写了——第一版漏掉这一点时，全部地址都是 X，
+   比较结果全是 X 而"通过"，属于假通过，现在被这条测试挡住。
+
+`tests/test_mbist_controller.py` 把 RTL 的 phase 表与 `sim/sram/march.py` 的参考序列
+逐项对齐（read/write 值、方向、phase 数），两份实现不允许悄悄漂移。
+
+尚未做：把 controller 接进 `gen_vexriscv_soc.py`（需要 CSR 控制、BIST 时钟选择，
+以及与 CPU reset 的 boot 顺序约定）。
+
 ### 6.1 `deps/autoMBIST` submodule 的现状与边界
 
 已作为 submodule 引入（`https://github.com/ranaumarnadeem/autoMBIST`，

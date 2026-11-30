@@ -149,6 +149,9 @@ class WishboneSRAM(Module):
         self.comb += self.bus.dat_r.eq(dout)
 
         self.bist = bist
+        # The macro's read data register (``A_DOUT``), exposed so a BIST
+        # comparator can watch the array without touching the bus path.
+        self.dout = dout
         self.specials += Instance(
             MACRO,
             name=instance,
