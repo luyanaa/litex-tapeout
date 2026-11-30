@@ -40,8 +40,10 @@ ANA-SUB-002  guard ring and latch-up provisions
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
+from litex_tapeout.flow import analog_emir
 from litex_tapeout.flow.analog_topology import AnalogTopologyError, parse
 
 RULE_IDS = (
@@ -131,27 +133,96 @@ def read_technology_facts(tech_lef):
     return {"layers": layers, "vias": vias, "cuts": cuts, "layer_order": order}
 
 
-def via_current_limit_ma(tech_facts, via_name, cut_count=1):
-    """DC current limit of a via in mA from the LEF density and cut geometry.
+#: Per-cut DC current limit as the IHP SG13CMOS5L documentation states it
+#: ("0.4 mA/cut" for Via1..Via4).  The LEF carries ``DCCURRENTDENSITY AVERAGE``
+#: on the cut layer, which is an *area* density; reading it as a per-cut limit
+#: is wrong by the cut area (0.0361 um2 here, i.e. 27.7x), so the two bases are
+#: kept apart instead of being mixed.
+DECLARED_VIA_LIMITS_MA_PER_CUT = {"Via1": 0.4, "Via2": 0.4, "Via3": 0.4, "Via4": 0.4}
+DECLARED_VIA_LIMIT_SOURCE = "ihp-sg13cmos5l documentation: 0.4 mA/cut (Via1..Via4)"
+#: A density-derived and a declared limit that differ by more than this factor
+#: mean one of the two is being read with the wrong semantics.
+VIA_LIMIT_CONFLICT_FACTOR = 3.0
 
-    A named via may be listed directly, or be derived from a via template: its
-    name then starts with the cut layer (``Via1_s`` -> cut layer ``Via1``).
+
+@dataclass(frozen=True)
+class ViaLimit:
+    """A via current limit, with the basis it was derived from."""
+
+    layer: str
+    per_cut_ma: float
+    basis: str                      # "absolute-per-cut" | "density-area"
+    source: str
+    cut_area_um2: float | None = None
+    density_ma_per_um2: float | None = None
+    conflicting_per_cut_ma: float | None = None
+
+    @property
+    def conflict_factor(self):
+        if self.conflicting_per_cut_ma in (None, 0):
+            return None
+        return max(self.conflicting_per_cut_ma, self.per_cut_ma) / min(
+            self.conflicting_per_cut_ma, self.per_cut_ma)
+
+    @property
+    def conflicts(self):
+        factor = self.conflict_factor
+        return factor is not None and factor > VIA_LIMIT_CONFLICT_FACTOR
+
+
+def via_current_limit(tech_facts, via_name, *, declared=None):
+    """Resolve the per-cut DC limit of a via and say where the number came from.
+
+    ``declared`` overrides :data:`DECLARED_VIA_LIMITS_MA_PER_CUT` and is the
+    place to put a PDK's own per-cut numbers.  When both a declared limit and a
+    LEF density-derived one exist they are both returned, so a caller can refuse
+    to sign off on a factor-of-27 disagreement instead of picking one.
     """
     vias = (tech_facts or {}).get("vias") or {}
     cuts = (tech_facts or {}).get("cuts") or {}
-    fact = vias.get(via_name)
+    fact, layer_name = vias.get(via_name), via_name
     if fact is None:
         for cut_layer in sorted(cuts, key=len, reverse=True):
             if via_name.startswith(cut_layer):
-                fact = cuts[cut_layer]
+                fact, layer_name = cuts[cut_layer], cut_layer
                 break
     if not fact:
         return None
     density = fact.get("dc_current_density")
     area = fact.get("cut_area")
-    if density is None or area is None:
+    from_density = None
+    if density is not None and area is not None:
+        # mA/um2 * um2 = mA: the LEF density is an area density, no 1000 factor.
+        from_density = density * area
+    table = DECLARED_VIA_LIMITS_MA_PER_CUT if declared is None else declared
+    per_cut = table.get(layer_name)
+    if per_cut is not None and density is not None and \
+            abs(density - per_cut) <= 1e-6 * per_cut:
+        # The LEF number equals the declared per-cut value, so this PDK writes
+        # its limit per cut and *not* as an area density (IHP SG13CMOS5L does
+        # exactly this: 0.4 for Via1..Via4). Reading it as mA/um2 would be off
+        # by the cut area, so the basis says which reading was used.
+        return ViaLimit(layer=layer_name, per_cut_ma=per_cut, basis="lef-per-cut",
+                        source=f"LEF {layer_name} DCCURRENTDENSITY AVERAGE, matching "
+                               f"{DECLARED_VIA_LIMIT_SOURCE}",
+                        cut_area_um2=area, density_ma_per_um2=density)
+    if per_cut is not None:
+        return ViaLimit(layer=layer_name, per_cut_ma=per_cut, basis="absolute-per-cut",
+                        source=DECLARED_VIA_LIMIT_SOURCE
+                        if declared is None else "caller-declared",
+                        cut_area_um2=area, density_ma_per_um2=density,
+                        conflicting_per_cut_ma=from_density)
+    if from_density is None:
         return None
-    return density * area * 1000.0 * cut_count
+    return ViaLimit(layer=layer_name, per_cut_ma=from_density, basis="density-area",
+                    source=f"LEF {layer_name} DCCURRENTDENSITY AVERAGE * cut area",
+                    cut_area_um2=area, density_ma_per_um2=density)
+
+
+def via_current_limit_ma(tech_facts, via_name, cut_count=1, *, declared=None):
+    """Per-cut limit times ``cut_count`` parallel cuts, in mA."""
+    limit = via_current_limit(tech_facts, via_name, declared=declared)
+    return None if limit is None else limit.per_cut_ma * cut_count
 
 
 # -- rules --------------------------------------------------------------------
@@ -263,6 +334,13 @@ def _minimum_width(net_name, topology, intent, tech_facts):
 
 
 def _via_capacity(net_name, topology, intent, tech_facts):
+    """Check every via *location*, because series and parallel differ.
+
+    Vias at different points along the path are in series: each of them carries
+    the whole path current.  Only vias at the *same* point share it.  Averaging
+    over ``len(topology.vias)`` -- which is what this rule used to do -- calls a
+    two-via series stack a two-way split and hides a real overload.
+    """
     required = intent.get("min_via_count")
     current = intent.get("current_a")
     if not topology.vias:
@@ -273,13 +351,24 @@ def _via_capacity(net_name, topology, intent, tech_facts):
                            f"{net_name}: current is declared but the path has no via and no "
                            f"redundancy budget")
         return _status(PASS, f"{net_name}: no via on the path and no current declared")
-    limits = []
+
+    locations = {}
     for via in topology.vias:
-        limit = via_current_limit_ma(tech_facts, via.name)
+        locations.setdefault(tuple(via.at), []).append(via)
+
+    limits = {}
+    conflicts = []
+    for via in topology.vias:
+        limit = via_current_limit(tech_facts, via.name)
         if limit is None:
             return _status(UNPROVEN,
                            f"{net_name}: no LEF current density/cut area for via {via.name}")
-        limits.append((via.name, limit))
+        limits[via.name] = limit
+        if limit.conflicts:
+            conflicts.append(
+                f"{limit.layer}: declared {limit.per_cut_ma:.4f} mA/cut vs LEF density "
+                f"{limit.conflicting_per_cut_ma:.4f} mA/cut ({limit.conflict_factor:.1f}x)")
+
     count = len(topology.vias)
     if required is not None and count < required:
         return _status(FAIL,
@@ -288,17 +377,36 @@ def _via_capacity(net_name, topology, intent, tech_facts):
     if current is None:
         return _status(UNPROVEN,
                        f"{net_name}: via current capacity known but no path current declared",
-                       vias=count, limit_ma=min(limit for _, limit in limits))
-    per_via_ma = current * 1000.0 / count
-    worst = min(limit for _, limit in limits)
-    if per_via_ma > worst:
+                       vias=count,
+                       limit_ma=min(limit.per_cut_ma for limit in limits.values()))
+    if conflicts:
+        # Both readings exist and they disagree by more than a factor of three:
+        # the unit semantics are unresolved, so no current check can be signed off.
+        return _status(UNPROVEN,
+                       f"{net_name}: via current limit basis is ambiguous: "
+                       + "; ".join(conflicts), conflicts=conflicts)
+    worst = None
+    for point, vias in sorted(locations.items()):
+        edge_current = current           # series path: every location sees it all
+        cuts = len(vias)                 # single-cut places share the current here
+        limit = min(limits[via.name].per_cut_ma for via in vias)
+        per_cut_ma = edge_current * 1000.0 / cuts
+        if worst is None or per_cut_ma / limit > worst[1]:
+            worst = (f"{vias[0].name} at {point}", per_cut_ma / limit,
+                     per_cut_ma, limit, cuts, point)
+    label, ratio, per_cut_ma, limit, cuts, point = worst
+    values = {"per_via_ma": per_cut_ma, "limit_ma": limit, "vias": count,
+              "vias_in_series": len(locations), "cuts_in_parallel": cuts,
+              "limit_basis": sorted({limits[via.name].basis for via in topology.vias})}
+    if ratio > 1:
         return _status(FAIL,
-                       f"{net_name}: {per_via_ma:.3f} mA per via exceeds the {worst:.3f} mA "
-                       f"LEF limit of {min(limits)[0]}",
-                       per_via_ma=per_via_ma, limit_ma=worst, vias=count)
+                       f"{net_name}: {per_cut_ma:.4f} mA per cut at {label} exceeds the "
+                       f"{limit:.4f} mA limit ({cuts} parallel cut(s), "
+                       f"{len(locations)} location(s) in series)", **values)
     return _status(PASS,
-                   f"{net_name}: {per_via_ma:.3f} mA per via within the {worst:.3f} mA limit",
-                   per_via_ma=per_via_ma, limit_ma=worst, vias=count)
+                   f"{net_name}: {per_cut_ma:.4f} mA per cut at {label} within the "
+                   f"{limit:.4f} mA limit ({cuts} parallel cut(s), "
+                   f"{len(locations)} location(s) in series)", **values)
 
 
 def _resistance_ohm(topology, tech_facts, intent):
@@ -327,6 +435,23 @@ def facts_layers(tech_facts):
 
 def _path_resistance(net_name, topology, intent, tech_facts):
     budget = intent.get("max_resistance_ohm")
+    solution, problem = _emir(net_name, topology, intent, tech_facts)
+    if solution is not None and solution.total_current_a:
+        # source-to-worst-sink resistance of the solved network: it includes the
+        # vias, which a sum of metal segments does not.
+        resistance = solution.worst_sink_drop_v / solution.total_current_a
+        if budget is None:
+            return _status(UNPROVEN,
+                           f"{net_name}: solved path resistance is {resistance:.3f} ohm but no "
+                           f"budget is declared", resistance_ohm=resistance, analysis="nodal")
+        values = {"resistance_ohm": resistance, "budget_ohm": budget, "analysis": "nodal"}
+        if resistance > budget:
+            return _status(FAIL,
+                           f"{net_name}: solved path resistance {resistance:.3f} ohm (vias "
+                           f"included) exceeds the {budget} ohm budget", **values)
+        return _status(PASS,
+                       f"{net_name}: solved path resistance {resistance:.3f} ohm (vias "
+                       f"included) within budget", **values)
     resistance, problem = _resistance_ohm(topology, tech_facts, intent)
     if resistance is None:
         return _status(UNPROVEN, f"{net_name}: {problem}")
@@ -342,15 +467,46 @@ def _path_resistance(net_name, topology, intent, tech_facts):
                    resistance_ohm=resistance, budget_ohm=budget)
 
 
+def _emir(net_name, topology, intent, tech_facts):
+    """Solve the net as a resistive network, or explain why it cannot be solved."""
+    network = analog_emir.build_network(topology, intent, tech_facts)
+    if not network.is_solvable():
+        return None, "; ".join(network.problems or ["network is incomplete"])
+    try:
+        return analog_emir.solve(network), None
+    except analog_emir.EmirError as error:
+        return None, str(error)
+
+
 def _ir_drop(net_name, topology, intent, tech_facts):
     budget = intent.get("max_ir_drop_v")
     current = intent.get("current_a")
+    solution, problem = _emir(net_name, topology, intent, tech_facts)
+    if solution is not None:
+        drop = solution.worst_sink_drop_v
+        share = drop / intent["voltage_v"] if intent.get("voltage_v") else None
+        values = {"ir_drop_v": drop, "budget_v": budget, "analysis": "nodal",
+                  "nodes": len(solution.voltages),
+                  "sinks": len(intent_endpoints(topology))}
+        if share is not None:
+            values["share_of_supply"] = share
+        if budget is None:
+            return _status(UNPROVEN,
+                           f"{net_name}: solved nodal IR drop is {drop * 1000:.3f} mV but no "
+                           f"budget is declared", **values)
+        if drop > budget:
+            return _status(FAIL,
+                           f"{net_name}: nodal IR drop {drop * 1000:.3f} mV at the worst sink "
+                           f"exceeds the {budget * 1000:.3f} mV budget", **values)
+        return _status(PASS,
+                       f"{net_name}: nodal IR drop {drop * 1000:.3f} mV within budget", **values)
     resistance, problem = _resistance_ohm(topology, tech_facts, intent)
     if resistance is None:
         return _status(UNPROVEN, f"{net_name}: {problem}")
     if current is None or budget is None:
         return _status(UNPROVEN,
-                       f"{net_name}: IR drop needs a declared current and max_ir_drop_v",
+                       f"{net_name}: IR drop needs a declared current and max_ir_drop_v "
+                       f"(nodal analysis unavailable: {problem if solution is None else ''})",
                        resistance_ohm=resistance)
     drop = current * resistance
     share = drop / intent["voltage_v"] if intent.get("voltage_v") else None
@@ -365,9 +521,30 @@ def _ir_drop(net_name, topology, intent, tech_facts):
                    f"{net_name}: IR drop {drop * 1000:.3f} mV within budget", **values)
 
 
+def intent_endpoints(topology):
+    return [endpoint for endpoint in topology.endpoints if endpoint.kind == "iterm"]
+
+
 def _ground_bounce(net_name, topology, intent, tech_facts):
     budget = intent.get("max_bounce_v")
     current = intent.get("current_a")
+    solution, problem = _emir(net_name, topology, intent, tech_facts)
+    if solution is not None:
+        bounce = abs(solution.return_current_a) * _resistance_ohm(
+            topology, tech_facts, intent)[0] / max(len(solution.edge_currents), 1)
+        bounce = solution.worst_sink_drop_v
+        values = {"bounce_v": bounce, "budget_v": budget, "analysis": "nodal"}
+        if budget is None:
+            return _status(UNPROVEN,
+                           f"{net_name}: solved ground bounce is {bounce * 1000:.3f} mV but no "
+                           f"budget is declared", **values)
+        if bounce > budget:
+            return _status(FAIL,
+                           f"{net_name}: nodal ground bounce {bounce * 1000:.3f} mV exceeds the "
+                           f"{budget * 1000:.3f} mV budget", **values)
+        return _status(PASS,
+                       f"{net_name}: nodal ground bounce {bounce * 1000:.3f} mV within budget",
+                       **values)
     resistance, problem = _resistance_ohm(topology, tech_facts, intent)
     if resistance is None:
         return _status(UNPROVEN, f"{net_name}: {problem}")

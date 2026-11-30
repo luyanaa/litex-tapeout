@@ -101,13 +101,70 @@ def test_via_redundancy_is_enforced():
     assert rule["values"] == {"vias": 1, "required": 2}
 
 
-def test_via_current_uses_the_lef_cut_density():
-    # Via1 cut is 0.19 x 0.19 um at 0.4 mA/um2 -> 14.44 mA per cut.
-    assert erc.via_current_limit_ma(TECH, "Via1_s") == pytest.approx(14.44)
-    ok = erc.check(contracts(), facts({"current_a": 0.004}))
+def test_via_current_limit_records_which_basis_it_used():
+    # IHP writes DCCURRENTDENSITY AVERAGE 0.4 on the cut layer and 0.4 mA/cut in
+    # its documentation, so the LEF number is already per cut, not per um2.
+    limit = erc.via_current_limit(TECH, "Via1_s")
+    assert limit.basis == "lef-per-cut"
+    assert limit.per_cut_ma == pytest.approx(0.4)
+    assert not limit.conflicts
+    assert erc.via_current_limit_ma(TECH, "Via1_s") == pytest.approx(0.4)
+    assert erc.via_current_limit_ma(TECH, "Via1_s", 3) == pytest.approx(1.2)
+
+    # read as an area density instead, the same LEF number gives 0.01444 mA/cut,
+    # which is why the two readings must not be mixed silently
+    density = erc.via_current_limit(TECH, "Via1_s", declared={})
+    assert density.basis == "density-area"
+    assert density.per_cut_ma == pytest.approx(0.4 * 0.0361, rel=1e-6)
+
+    # a PDK whose declaration disagrees with an area-density reading is flagged
+    conflict = erc.via_current_limit(TECH, "Via1_s", declared={"Via1": 5.0})
+    assert conflict.conflicts
+    assert conflict.conflict_factor > 20
+
+
+def test_via_current_limit_per_location_series_and_parallel():
+    # 0.3 mA through one location: within 0.4 mA/cut
+    ok = erc.check(contracts(), facts({"current_a": 0.0003}))
     assert one(ok, "ANA-PWR-002")["status"] == erc.PASS
-    over = erc.check(contracts(), facts({"current_a": 0.020}))
+    # 0.8 mA: over the limit at a single-cut location
+    over = erc.check(contracts(), facts({"current_a": 0.0008}))
     assert one(over, "ANA-PWR-002")["status"] == erc.FAIL
+
+
+def test_series_vias_carry_the_whole_current_and_parallel_vias_share_it():
+    # the route has exactly one via location, so this is the single-cut case
+    values = one(erc.check(contracts(), facts({"current_a": 0.0003})),
+                 "ANA-PWR-002")["values"]
+    assert values["vias_in_series"] == 1
+    assert values["cuts_in_parallel"] == 1
+    assert values["per_via_ma"] == pytest.approx(0.3)
+    assert values["limit_basis"] == ["lef-per-cut"]
+    # two vias at the same point share the current: 0.6 mA is fine when split,
+    # and is a failure when they are stacked in series at two points
+    parallel = {"segments": ROUTE["segments"],
+                "vias": [{"name": "Via1_s", "at": [32.0, 30.5]},
+                         {"name": "Via1_s", "at": [32.0, 30.5]}],
+                "ports": ROUTE["ports"]}
+    split = erc.check(contracts(extra={"AVDD": {
+        "routing": parallel, "electrical_type": "supply", "role": "analog-supply",
+        "iterms": [("u_bandgap", "vdd")]}}), facts({"current_a": 0.0006}))
+    rule = one(split, "ANA-PWR-002")
+    assert rule["status"] == erc.PASS
+    assert rule["values"]["cuts_in_parallel"] == 2
+    assert rule["values"]["per_via_ma"] == pytest.approx(0.3)
+    stacked = {"segments": ROUTE["segments"],
+               "vias": [{"name": "Via1_s", "at": [32.0, 30.5]},
+                        {"name": "Via1_s", "at": [39.0, 30.5]}],
+               "ports": ROUTE["ports"]}
+    series = erc.check(contracts(extra={"AVDD": {
+        "routing": stacked, "electrical_type": "supply", "role": "analog-supply",
+        "iterms": [("u_bandgap", "vdd")]}}), facts({"current_a": 0.0006}))
+    rule = one(series, "ANA-PWR-002")
+    assert rule["status"] == erc.FAIL
+    assert rule["values"]["vias_in_series"] == 2
+    assert rule["values"]["cuts_in_parallel"] == 1
+    assert rule["values"]["per_via_ma"] == pytest.approx(0.6)
 
 
 def test_via_current_without_a_technology_fact_is_unproven():
@@ -124,13 +181,22 @@ def resistance_facts(**over):
 
 
 def test_path_resistance_budget():
-    # 1.5 um / 0.16 um + 8 um / 0.20 um = 9.375 + 40 squares -> 4.9375 ohm
-    result = erc.check(contracts(), resistance_facts(max_resistance_ohm=10))
+    # 9.375 + 40 squares at 0.1 ohm/square is 4.9375 ohm of metal, plus the
+    # 20 ohm via: the solved path is 24.9375 ohm, which the segment sum missed.
+    result = erc.check(contracts(), resistance_facts(
+        max_resistance_ohm=30, current_a=0.004))
     rule = one(result, "ANA-PWR-003")
     assert rule["status"] == erc.PASS
-    assert rule["values"]["resistance_ohm"] == pytest.approx(4.9375)
-    tight = erc.check(contracts(), resistance_facts(max_resistance_ohm=1))
+    assert rule["values"]["resistance_ohm"] == pytest.approx(24.9375)
+    assert rule["values"]["analysis"] == "nodal"
+    tight = erc.check(contracts(), resistance_facts(
+        max_resistance_ohm=10, current_a=0.004))
     assert one(tight, "ANA-PWR-003")["status"] == erc.FAIL
+    # without a declared current the network cannot be solved, so the rule keeps
+    # the segment sum and says so instead of pretending to a nodal result
+    unsolved = one(erc.check(contracts(), resistance_facts(max_resistance_ohm=10)),
+                   "ANA-PWR-003")
+    assert unsolved["values"]["resistance_ohm"] == pytest.approx(4.9375)
 
 
 def test_ir_drop_budget():
@@ -138,7 +204,9 @@ def test_ir_drop_budget():
         max_resistance_ohm=10, max_ir_drop_v=0.1, current_a=0.004, voltage_v=3.3))
     rule = one(result, "ANA-PWR-004")
     assert rule["status"] == erc.PASS
-    assert rule["values"]["ir_drop_v"] == pytest.approx(0.019750)
+    # nodal: 4 mA through the solved 24.9375 ohm path, not the 4.9375 ohm sum
+    assert rule["values"]["ir_drop_v"] == pytest.approx(0.09975)
+    assert rule["values"]["analysis"] == "nodal"
     over = erc.check(contracts(), resistance_facts(
         max_resistance_ohm=10, max_ir_drop_v=0.001, current_a=0.004, voltage_v=3.3))
     assert one(over, "ANA-PWR-004")["status"] == erc.FAIL
@@ -308,5 +376,7 @@ def test_technology_facts_are_read_from_the_pinned_tech_lef():
     assert tech["layers"]["Metal2"]["width"] == pytest.approx(0.20)
     assert tech["cuts"]["Via1"]["dc_current_density"] == pytest.approx(0.4)
     assert tech["cuts"]["Via1"]["resistance"] == pytest.approx(20.0)
-    assert erc.via_current_limit_ma(tech, "Via1_s") == pytest.approx(14.44, rel=1e-3)
+    limit = erc.via_current_limit(tech, "Via1_s")
+    assert limit.basis == "lef-per-cut"
+    assert limit.per_cut_ma == pytest.approx(0.4)
     assert tech["layer_order"][:2] == ["Metal1", "Metal2"]
