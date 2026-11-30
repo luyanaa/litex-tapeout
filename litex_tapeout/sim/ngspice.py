@@ -233,6 +233,37 @@ class NgSpice:
             raise NgSpiceError(f"ngspice command {command!r} failed with status {status}")
         return status
 
+    def vector_names(self):
+        """Every vector of the current plot, read through the documented export."""
+        if not hasattr(self._lib, "ngSpice_AllVecs"):
+            raise NgSpiceError("this libngspice build has no ngSpice_AllVecs")
+        self._lib.ngSpice_AllVecs.restype = ctypes.POINTER(ctypes.c_char_p)
+        self._lib.ngSpice_AllVecs.argtypes = [ctypes.c_char_p]
+        plot = self.plot
+        if not plot:
+            raise NgSpiceError("no plot is current; nothing to enumerate")
+        array = self._lib.ngSpice_AllVecs(plot.encode())
+        if not array:
+            raise NgSpiceError(f"plot {plot!r} reports no vectors")
+        names, index = [], 0
+        while array[index]:
+            names.append(array[index].decode())
+            index += 1
+        return names
+
+    def read_vectors(self, vectors, *, workdir=None):
+        """Read several vectors with a single wrdata pass (branch/width aware)."""
+        vectors = list(vectors)
+        if not vectors:
+            raise NgSpiceError("no vector was requested")
+        tables = Path(workdir) if workdir else _scratch_directory()
+        tables.mkdir(parents=True, exist_ok=True)
+        target = tables / "vectors.txt"
+        if target.exists():
+            target.unlink()
+        self.command(f"wrdata {target} " + " ".join(vectors))
+        return _read_wrdata_table(target, vectors)
+
     @property
     def plot(self):
         raw = self._lib.ngSpice_CurPlot()
@@ -287,8 +318,7 @@ class NgSpice:
         if not getattr(self, "netlist", None):
             raise NgSpiceError("no deck is loaded")
         if tables is None:
-            import tempfile
-            tables = Path(tempfile.mkdtemp(prefix="ngspice-"))
+            tables = _scratch_directory()
         tables.mkdir(parents=True, exist_ok=True)
         self.run_directory = tables
         with _LOCK:
@@ -330,6 +360,43 @@ class NgSpice:
     def __exit__(self, *exc_info):
         self.close()
         return False
+
+
+def _scratch_directory():
+    import tempfile
+    return Path(tempfile.mkdtemp(prefix="ngspice-"))
+
+
+def _read_wrdata_table(path, vectors):
+    """One wrdata table -> {vector: (times, values)}.
+
+    wrdata writes a scale column plus one column per value column for *each*
+    requested vector, so the columns of vector i are 2i and 2i+1.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise NgSpiceError(f"ngspice wrote no data for {vectors}")
+    columns = {vector: ([], []) for vector in vectors}
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        fields = line.split()
+        if not fields:
+            continue
+        if len(fields) < 2 * len(vectors):
+            raise NgSpiceError(
+                f"{path}:{number}: expected {2 * len(vectors)} wrdata columns, got {len(fields)}")
+        try:
+            values = [float(field) for field in fields]
+        except ValueError:
+            raise NgSpiceError(f"{path}:{number}: non-numeric wrdata row {line!r}") from None
+        for index, vector in enumerate(vectors):
+            scale, value = values[2 * index], values[2 * index + 1]
+            columns[vector][0].append(scale)
+            columns[vector][1].append(value)
+    for vector, (times, _) in columns.items():
+        if not times:
+            raise NgSpiceError(f"{path}: vector {vector!r} is empty")
+        del times
+    return {vector: (times, values) for vector, (times, values) in columns.items()}
 
 
 def _read_wrdata(path, vector):
