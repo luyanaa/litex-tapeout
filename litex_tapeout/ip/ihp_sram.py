@@ -8,6 +8,16 @@ The macro is a hard block; ``blackbox_verilog`` is the synthesis stub and the
 macro itself is bound through the LibreLane ``MACROS`` configuration.  The
 Wishbone bridge is deliberately small: one outstanding request, one-cycle
 synchronous read latency, and byte writes through the macro bit mask.
+
+Functional contract (verified against the IHP behavioral model in
+``sim/sram``): the macro samples a request at one rising edge (A_DLY tied
+high) and the bridge returns ACK two cycles later, when ``A_DOUT`` is
+stable.  If the master drops CYC before ACK, the transaction is dropped
+without a response.  With ``rst`` connected, reset clears the bridge FSM
+and blocks new requests, so the macro sees no access while the SoC is in
+reset.  A ``read_only`` instance never asserts ``A_WEN``; a write
+transaction is terminated with ERR instead of ACK, per the Wishbone
+protocol (the SoC region should also be declared read-only).
 """
 
 from migen import Cat, ClockSignal, If, Instance, Module, Replicate, Signal
@@ -42,39 +52,63 @@ _SIGNAL_PORTS = (
 
 
 class WishboneSRAM(Module):
-    """One 1024x32 macro behind a word-addressed Wishbone slave."""
+    """One 1024x32 macro behind a word-addressed Wishbone slave.
 
-    def __init__(self, instance, read_only=False):
+    ``adr`` is a 32-bit word address; only ``adr[:10]`` reaches the macro,
+    so word addresses wrap modulo 1024 (the SoC region decoder is
+    responsible for keeping accesses inside the mapped window).
+    """
+
+    def __init__(self, instance, read_only=False, rst=None):
         self.bus = wishbone.Interface(data_width=WIDTH, address_width=32, addressing="word")
         self.instance = instance
+        self.read_only = read_only
 
         pending = Signal()
+        pending_we = Signal()
         ack = Signal()
         request = Signal()
         dout = Signal(WIDTH)
         bit_mask = Signal(WIDTH)
 
-        self.comb += request.eq(self.bus.cyc & self.bus.stb & ~ack & ~pending)
-        self.sync += [
+        accepted = self.bus.cyc & self.bus.stb & ~ack & ~pending
+        if rst is not None:
+            accepted = accepted & ~rst
+        self.comb += request.eq(accepted)
+        fsm = [
             If(request,
                 pending.eq(1),
+                pending_we.eq(self.bus.we),
             ).Elif(pending,
                 pending.eq(0),
-                ack.eq(1),
+                # Abort: if the master dropped CYC, finish without ACK.
+                If(self.bus.cyc, ack.eq(1)),
             ).Else(
                 ack.eq(0),
             ),
         ]
+        if rst is None:
+            self.sync += fsm
+        else:
+            self.sync += If(rst, pending.eq(0), ack.eq(0)).Else(*fsm)
+
         if read_only:
             self.comb += bit_mask.eq(0)
         else:
             self.comb += bit_mask.eq(Cat(*[Replicate(self.bus.sel[index], 8)
                                            for index in range(WIDTH // 8)]))
-        self.comb += [
-            self.bus.ack.eq(ack),
-            self.bus.err.eq(0),
-            self.bus.dat_r.eq(dout),
-        ]
+        if read_only:
+            # A write to a read-only macro is a bus error, not an ACK.
+            self.comb += [
+                self.bus.ack.eq(ack & ~pending_we),
+                self.bus.err.eq(ack & pending_we),
+            ]
+        else:
+            self.comb += [
+                self.bus.ack.eq(ack),
+                self.bus.err.eq(0),
+            ]
+        self.comb += self.bus.dat_r.eq(dout)
 
         self.specials += Instance(
             MACRO,

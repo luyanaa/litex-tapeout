@@ -168,3 +168,33 @@ macro ignored as a hard IP.  The current core comparison matches uniquely:
 `results/ihp130/vexriscv/lvs/core_netgen.rpt`.  A full chip-level LVS that
 includes the pad cells is still open; the PDK pad CDL currently has a pin-count
 inconsistency and the pad cells are treated as verified hard IP.
+
+## SRAM adapter functional verification
+
+`sim/sram` verifies `litex_tapeout.ip.ihp_sram.WishboneSRAM` functionally
+against the **official IHP behavioral model**
+(`RM_IHPSG13_1P_1024x32_c2_bm_bist` compiled with `FUNCTIONAL`, from the
+pinned PDK) using cocotb + Icarus Verilog:
+
+```sh
+.venv/bin/python sim/sram/run_sram_tb.py          # rw + read-only modes, 2000 random txns each
+python -m pytest tests/test_sram_functional.py
+```
+
+A scoreboard keeps a reference memory, applies each accepted write at the
+cycle the macro samples it, and checks every ACK/ERR: response exactly two
+rising edges after CYC/STB with stable `A_DOUT`, all 16 SEL byte-write
+masks, back-to-back transactions, CYC abort (no response), read-only writes
+terminated with ERR (never ACK, content unchanged), word-address wrap modulo
+1024, reset (no macro access, no spurious ACK/ERR), and random Wishbone
+traffic mixed with aborts and reset pulses.  BIST pins are elaboration-time
+constants tied to 0 (`A_BIST_EN=0` selects the normal port) and `A_DLY` is
+tied to 1 as the PDK datasheet mandates.  A write whose request edge was
+already sampled still lands in the macro even if the master aborts
+afterwards; the scoreboard models this explicitly.
+
+The adapter contract is: one outstanding transaction; if the master drops
+CYC before ACK the transaction completes silently; `rst` (wired to
+`sys_rst` in `examples/gen_vexriscv_soc.py`) clears the bridge and blocks
+macro access during reset; `read_only` instances never assert `A_WEN` and
+answer writes with ERR (the SoC ROM region is additionally declared `rx`).

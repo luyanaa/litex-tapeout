@@ -44,10 +44,10 @@ class VexRiscvSoC(SoCCore):
         # ASICPlatform emits no initializers, so use a constant instead.
         self.cpu.cpu_params["i_externalResetVector"] = Constant(0, 32)
 
-        self.submodules.rom = WishboneSRAM(instance="u_rom", read_only=True)
+        self.submodules.rom = WishboneSRAM(instance="u_rom", read_only=True, rst=rst)
         self.bus.add_slave("rom", self.rom.bus,
             region=SoCRegion(origin=self.cpu.mem_map["rom"], size=4096, mode="rx"))
-        self.submodules.ram = WishboneSRAM(instance="u_ram", read_only=False)
+        self.submodules.ram = WishboneSRAM(instance="u_ram", read_only=False, rst=rst)
         self.bus.add_slave("sram", self.ram.bus,
             region=SoCRegion(origin=self.cpu.mem_map["sram"], size=4096, mode="rwx"))
 

@@ -1,3 +1,4 @@
 -e deps/litex
 pytest
 pythondata-cpu-vexriscv
+cocotb>=2.0
