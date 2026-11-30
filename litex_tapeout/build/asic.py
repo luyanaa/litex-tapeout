@@ -3,26 +3,42 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 import os
-import re
 import subprocess
 
 from litex.build.generic_platform import GenericPlatform
 from litex.build.generic_toolchain import GenericToolchain
 from litex.build.tools import write_to_file
 
+from litex_tapeout.build.rom_lowering import (
+    externalize_memory_init,
+    lower_memory_init,
+)
+
 
 class ASICToolchain(GenericToolchain):
-    """Generate ASIC Verilog and SDC without invoking an FPGA vendor flow."""
+    """Generate ASIC Verilog and SDC without invoking an FPGA vendor flow.
+
+    ``memory_init`` selects what happens to LiteX ``$readmemh`` images:
+
+    - ``"external"`` — strip the image and record a manifest (a simulation
+      artifact; loading it into a macro is a separate flow step),
+    - ``"readmemh"`` — keep it (simulation only, rejected by ``legalize``),
+    - ``"lower"`` — rewrite read-only memories into deterministic ``case``
+      lookup logic so the image is part of the netlist (see
+      ``litex_tapeout.build.rom_lowering`` and ``verify_roms``).
+    """
 
     supported_build_backend = ["litex"]
 
     def __init__(self, memory_init="external"):
         super().__init__()
-        if memory_init not in ("external", "readmemh"):
-            raise ValueError("memory_init must be 'external' or 'readmemh'.")
+        if memory_init not in ("external", "readmemh", "lower"):
+            raise ValueError("memory_init must be 'external', 'readmemh' or 'lower'.")
         self.memory_init = memory_init
-        self.memory_manifest = []
         self.generated_clocks = []
+        self.memory_manifest = []
+        self.lowered_memories = []
+        self.generated_source = None
 
     def build_io_constraints(self):
         lines = [
@@ -70,6 +86,9 @@ class ASICToolchain(GenericToolchain):
         lines.append("# set_false_path is a timing exception, not CDC or RDC evidence.")
         for filename, _content, word_count, memory_name in self.memory_manifest:
             lines.append(f"# memory-init {filename} memory={memory_name} words={word_count}")
+        for rom in self.lowered_memories:
+            lines.append(f"# rom-lowered name={rom.name} depth={rom.depth} "
+                         f"width={rom.width} sha256={rom.sha256}")
         write_to_file(f"{self._build_name}.sdc", "\n".join(lines) + "\n")
         return (f"{self._build_name}.sdc", "SDC")
 
@@ -107,18 +126,47 @@ class ASICPlatform(GenericPlatform):
     def legalize_memories(self):
         from litex_tapeout.legal.rtl import check_memory_plan
 
-        if self.toolchain.memory_init != "external":
+        if self.toolchain.memory_init == "readmemh":
             return ["$readmemh retention is not a tapeout memory implementation"]
+        if self.toolchain.memory_init == "lower":
+            errors = []
+            if self.toolchain.memory_manifest:
+                names = ", ".join(entry[3] for entry in self.toolchain.memory_manifest)
+                errors.append(f"memory init image for {names} was not lowered: writable "
+                              "memories need a real SRAM macro binding")
+            for rom in self.toolchain.lowered_memories:
+                plan = self.memories.get(rom.name)
+                if plan is not None and plan.get("implementation") not in (
+                        None, "synthesized_rom"):
+                    errors.append(f"{rom.name}: declared implementation "
+                                  f"{plan['implementation']} contradicts ROM lowering")
+            return errors
         return check_memory_plan(self.toolchain.memory_manifest, self.memories)
+
     def get_verilog(self, fragment, **kwargs):
         litex_verilog = _load_litex_verilog()
         kwargs.setdefault("regs_init", self.regs_init)
         output = litex_verilog.convert(fragment, platform=self, **kwargs)
         if self.toolchain.memory_init == "external":
-            verilog, manifest = _externalize_memory_init(output)
+            verilog, manifest = externalize_memory_init(output.main_source, output.data_files)
             output.set_main_source(verilog)
             output.memory_init = manifest
             self.toolchain.memory_manifest = manifest
+        elif self.toolchain.memory_init == "lower":
+            verilog, lowered, externalized = lower_memory_init(
+                output.main_source, output.data_files)
+            if externalized:
+                # writable memories are not ROMs: keep the manifest path
+                verilog, manifest = externalize_memory_init(verilog, output.data_files)
+                if len(manifest) != len(externalized):
+                    raise RuntimeError("memory externalization was inconsistent")
+            if "$readmemh" in verilog:
+                raise RuntimeError("ROM lowering left a $readmemh image in the Verilog")
+            output.set_main_source(verilog)
+            output.memory_init = externalized
+            self.toolchain.memory_manifest = externalized
+            self.toolchain.lowered_memories = lowered
+        self.toolchain.generated_source = output.main_source
         return output
 
     def build(self, fragment, **kwargs):
@@ -128,50 +176,20 @@ class ASICPlatform(GenericPlatform):
             raise RuntimeError("\n".join(errors))
         return result
 
+    def verify_roms(self):
+        """Prove every lowered ROM: firmware == RTL == netlist."""
+        from litex_tapeout.verify.rom import verify_rom
+
+        source = self.toolchain.generated_source
+        if source is None:
+            raise RuntimeError("no generated Verilog yet; call build()/get_verilog() first")
+        return [verify_rom(source, rom.name, list(rom.words), width=rom.width)
+                for rom in self.toolchain.lowered_memories]
+
 
 def _externalize_memory_init(output):
-    """Remove $readmemh blocks without dropping the following statement or the image."""
-    lines = output.main_source.splitlines()
-    verilog = []
-    manifest = []
-    index = 0
-    while index < len(lines):
-        if lines[index].strip() == "initial begin":
-            end = index + 1
-            while end < len(lines) and lines[end].strip() != "end":
-                end += 1
-            if end < len(lines):
-                body = lines[index + 1:end]
-                matches = [_READMEM.search(line) for line in body]
-                if body and any(matches) and all(not line.strip() or match for line, match in zip(body, matches)):
-                    for match in matches:
-                        if match is None:
-                            continue
-                        filename, memory_name = match.group(1), match.group(2)
-                        content = output.data_files[filename]
-                        words = sum(bool(item.strip()) for item in content.splitlines())
-                        manifest.append((filename, content, words, memory_name))
-                        verilog.append(
-                            f"// ASIC_MEMORY_INIT file={filename} memory={memory_name} words={words}"
-                        )
-                    verilog.append("// Synthesis ignores this memory image. Load it through the ASIC ROM/SRAM flow.")
-                    index = end + 1
-                    continue
-        match = _READMEM.search(lines[index])
-        if match and lines[index].strip().startswith("initial"):
-            filename, memory_name = match.group(1), match.group(2)
-            content = output.data_files[filename]
-            words = sum(bool(item.strip()) for item in content.splitlines())
-            manifest.append((filename, content, words, memory_name))
-            verilog.append(f"// ASIC_MEMORY_INIT file={filename} memory={memory_name} words={words}")
-            index += 1
-            continue
-        verilog.append(lines[index])
-        index += 1
-    return "\n".join(verilog) + "\n", manifest
-
-
-_READMEM = re.compile(r'\$readmemh\(\s*"([^"]+)"\s*,\s*([A-Za-z_][A-Za-z0-9_]*)')
+    """Backwards-compatible wrapper around ``externalize_memory_init``."""
+    return externalize_memory_init(output.main_source, output.data_files)
 
 
 def _load_litex_verilog():

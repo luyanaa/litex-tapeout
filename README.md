@@ -40,6 +40,53 @@ PY
 
 This does not claim timing closure, DRC, LVS, or tapeout readiness.
 
+## ROM lowering (no ROM macro required)
+
+IHP SG13CMOS5L provides SRAM macros but no ROM macro, so a boot ROM is
+either **lowered into logic** or served from external SPI flash (LiteSPI
+XIP, see below).  A ROM macro stays deferred until a cross-process
+migration can supply one; the manifest path below is what that migration
+would bind.
+
+`ASICPlatform(memory_init="lower")` rewrites every read-only LiteX
+`$readmemh` memory into deterministic lookup logic in the same module:
+
+```verilog
+// litex-tapeout lowered ROM: name=rom depth=1024 width=32 sha256=...
+function [31:0] rom_rom_read;
+    input [9:0] a;
+    begin
+        case (a)
+            10'd0: rom_rom_read = 32'h00000013;
+            ...
+            default: rom_rom_read = {32{1'bx}};
+        endcase
+    end
+endfunction
+```
+
+Every `rom[adr]` read becomes `rom_rom_read(adr)`, the memory array and the
+`$readmemh` block disappear, so the image is part of the netlist instead of
+an external file.  Memories with a write port are not ROMs: they keep the
+manifest path and `legalize_memories()` rejects them without a real SRAM
+macro binding.  The generated SDC records the lowered image:
+`# rom-lowered name=rom depth=1024 width=32 sha256=...`.
+
+`platform.verify_roms()` proves the three levels agree:
+
+- `ROM_firmware` — the words of the initialization image,
+- `ROM_RTL` — the `case` function **extracted from the emitted Verilog** and
+  simulated for every address with Icarus Verilog,
+- `ROM_netlist` — the same function after Yosys synthesis, proven with a
+  single `sat` call over all free address inputs (one SAT instance for the
+  whole address space, not one per address).
+
+It returns one report per ROM (`addresses`, `rtl_matches_image`,
+`netlist_matches_image`) and raises on the first mismatch, so a truncated or
+partially dropped image cannot pass.  `tests/test_rom_lowering.py` includes
+negative controls: flipping one word in the emitted RTL is rejected at the
+exact address, and feeding a corrupted image makes the SAT proof fail.
+
 ## Mixed-signal core integration
 
 The default `core` target uses `ihp-sg13cmos5l`: a real LiteX CSR peripheral
