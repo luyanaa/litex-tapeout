@@ -18,14 +18,32 @@ segment, and the digital side is only advanced once the analog time is
   silently approximating it, because a zero-delay digital/analog loop is not
   something a conservative scheduler can be correct about.
 
-What this is *not*: a claim to support arbitrary asynchronous feedback.  A
-C3-capable design still needs the analog breakpoint (``ngSpice_SetBkpt``) and a
+What this is *not*, and what it refuses to pretend:
+
+* **``.ic`` + ``uic`` is not a checkpoint.**  It restores node voltages only.
+  Inductor currents, device and Verilog-A hidden state, the integrator's own
+  history, delay/transport history and noise state are all lost.  A deck that
+  contains an element whose state is not a node voltage is therefore refused
+  (``allow_state_loss=True`` downgrades that refusal to a recorded
+  approximation).
+* **The crossing error is a measurement, not a promise.**  Every refined
+  crossing carries ``crossing_error_s`` (the bracket width that was achieved)
+  and the committed time, so a caller can assert its own budget instead of
+  trusting a comment.  A bracket that cannot be closed within the resolution
+  raises instead of quietly accepting the coarse solve.
+* **A truncated segment must not change the stimulus.**  A D→A edge keeps its
+  absolute start time and target; if a segment ends mid-edge the next one
+  continues from the voltage actually reached, so refining the sync interval
+  cannot silently alter the analog excitation.
+
+A C3-capable design still needs the analog breakpoint (``ngSpice_SetBkpt``) and a
 solver that can be paused mid-transient; that is the next step, and this module
 keeps the interface it will need.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from .ngspice import NgSpice, NgSpiceError
@@ -75,13 +93,41 @@ class BridgePin:
 
 
 @dataclass
+class Edge:
+    """A D→A transition, kept as an absolute-time ramp.
+
+    Keeping ``start`` absolute is what makes a truncated segment harmless: the
+    voltage at any time is a function of the edge, not of where the segment
+    boundaries happen to fall.
+    """
+
+    start: float
+    from_volts: float
+    to_volts: float
+    rise: float
+
+    def volts_at(self, time):
+        if self.rise <= 0:
+            return self.to_volts if time >= self.start else self.from_volts
+        fraction = (time - self.start) / self.rise
+        fraction = 0.0 if fraction < 0 else (1.0 if fraction > 1 else fraction)
+        return self.from_volts + (self.to_volts - self.from_volts) * fraction
+
+    def settles_at(self):
+        return self.start + max(self.rise, 0.0)
+
+
+@dataclass
 class Segment:
     start: float
     end: float
     analog: dict = field(default_factory=dict)
     crossings: dict = field(default_factory=dict)
+    crossing_error_s: dict = field(default_factory=dict)
     refinements: int = 0
     restarted_from_state: bool = False
+    state_restart: str = "ic+uic"
+    state_note: str = ""
 
 
 @dataclass
@@ -107,7 +153,7 @@ class Island:
     """A solved analog island with an explicit, savable state."""
 
     def __init__(self, deck, pins, *, tstep, max_refinements=8, resolution=None,
-                 zero_delay_tolerance=None, session=None):
+                 zero_delay_tolerance=None, session=None, allow_state_loss=False):
         self.deck = (list(deck) if not isinstance(deck, str) else
                      __import__("pathlib").Path(deck).read_text(encoding="utf-8").splitlines())
         if not self.deck:
@@ -126,7 +172,11 @@ class Island:
             raise CosimError("an island without an a2d pin cannot influence the digital side")
         self.tstep = float(tstep)
         self.max_refinements = int(max_refinements)
-        self.resolution = float(resolution if resolution is not None else self.tstep / 100)
+        # One tenth of the digital sample step is the smallest bracket the solver
+        # can actually resolve here (observed: ~5% of a step).  Making the
+        # default optimistic would only turn every crossing into a failure; the
+        # achieved bracket is reported either way.
+        self.resolution = float(resolution if resolution is not None else self.tstep / 10)
         self.zero_delay_tolerance = float(
             zero_delay_tolerance if zero_delay_tolerance is not None else self.resolution)
         self.session = session or NgSpice()
@@ -134,6 +184,19 @@ class Island:
         self.state = None            # node -> volts at self.time
         self.levels = {pin.name: 0 for pin in self.analog_pins}
         self.d2a_volts = {p.name: p.v_low for p in self.digital_pins}
+        self.edges = {p.name: Edge(0.0, p.v_low, p.v_low, p.rise)
+                      for p in self.digital_pins}
+        self.state_warnings = _state_audit(self.deck, self.digital_pins)
+        self.state_restart = "ic+uic"
+        if self.state_warnings and not allow_state_loss:
+            raise CosimError(
+                "this deck has state that .ic/uic cannot restore, so a segment "
+                "restart would not be a checkpoint: "
+                + "; ".join(self.state_warnings)
+                + " -- pass allow_state_loss=True to continue with a recorded "
+                  "approximation")
+        if self.state_warnings:
+            self.state_restart = "ic+uic (approximate)"
 
     # -- deck construction -------------------------------------------------
     def _deck_for(self, start, end, levels):
@@ -143,18 +206,24 @@ class Island:
         lines = _strip_analyses(self.deck)
         for pin in self.digital_pins:
             target = pin.v_high if levels.get(pin.name) else pin.v_low
-            current = self.d2a_volts.get(pin.name, pin.v_low)
-            if pin.rise > 0 and target != current:
-                # zero-order hold with a finite edge rate inside the segment only
-                if duration > pin.rise:
-                    source = (f"{pin.source} {pin.node} 0 "
-                              f"PWL(0 {current:.6e} {pin.rise:.6e} {target:.6e} "
-                              f"{duration:.6e} {target:.6e})")
-                else:
-                    source = (f"{pin.source} {pin.node} 0 "
-                              f"PWL(0 {current:.6e} {duration:.6e} {target:.6e})")
+            edge = self.edges[pin.name]
+            if target != edge.to_volts:
+                # the digital side changed at ``start``: start a new ramp from the
+                # voltage actually reached, so an interrupted edge is not reset
+                self.edges[pin.name] = Edge(start=start,
+                                            from_volts=edge.volts_at(start),
+                                            to_volts=target, rise=pin.rise)
+                edge = self.edges[pin.name]
+            points = [(0.0, edge.volts_at(start))]
+            settles = edge.settles_at() - start
+            if 0 < settles < duration:
+                points.append((settles, edge.to_volts))
+            points.append((duration, edge.volts_at(end)))
+            if len(points) == 2 and points[0][1] == points[1][1]:
+                source = f"{pin.source} {pin.node} 0 DC {points[1][1]:.6e}"
             else:
-                source = f"{pin.source} {pin.node} 0 DC {target:.6e}"
+                body = " ".join(f"{time:.6e} {volts:.6e}" for time, volts in points)
+                source = f"{pin.source} {pin.node} 0 PWL({body})"
             lines = [line for line in lines
                      if not (line.split() and line.split()[0].lower() == pin.source.lower())]
             lines.append(source)
@@ -196,7 +265,9 @@ class Island:
             raise CosimError("no node voltage could be committed")
         self.state = state
         for pin in self.digital_pins:
-            self.d2a_volts[pin.name] = pin.v_high if self._levels_now.get(pin.name) else pin.v_low
+            # the voltage actually reached at the committed time, so a segment
+            # that ends mid-edge continues from there instead of jumping
+            self.d2a_volts[pin.name] = self.edges[pin.name].volts_at(self.time)
 
     def _sample(self, times, waveforms, pin, previous):
         """Threshold with hysteresis: returns the level and the crossing time."""
@@ -238,6 +309,7 @@ class Island:
         restarted = self.state is not None
         refinements = 0
         result, times, waveforms = self._solve(start, end, levels)
+        crossing_error = 0.0
         found = self._detect(times, waveforms, start)
         if found:
             pin, (_, earliest) = min(found.items(), key=lambda entry: entry[1][1])
@@ -246,23 +318,34 @@ class Island:
                     f"pin {pin!r} crosses at the very start of segment "
                     f"[{start:.6e}, {end:.6e}]: a d2a change would move an a2d pin with no "
                     f"delay, which a conservative scheduler cannot follow")
+            # Bisect on "does the wave cross inside [start, mid]?".  Reusing the
+            # interpolated time directly oscillates: the interpolation can land
+            # just before the true crossing, and the shorter window then reports
+            # no crossing at all, which would leave the bracket unclosed.
             low, high = start, earliest
             while high - low > self.resolution and refinements < self.max_refinements:
                 refinements += 1
-                result, times, waveforms = self._solve(start, high, levels)
+                mid = 0.5 * (low + high)
+                result, times, waveforms = self._solve(start, mid, levels)
                 found_here = self._detect(times, waveforms, start)
                 if not found_here:
-                    # ``high`` is now before the real crossing: accept it, the
-                    # error is bounded by the resolution we stopped at.
-                    break
+                    low = mid           # no crossing up to mid: it is later
+                    continue
                 pin_here, (_, crossing_here) = min(found_here.items(),
                                                    key=lambda entry: entry[1][1])
                 if crossing_here - start <= self.zero_delay_tolerance:
                     raise CosimConvergenceError(
                         f"pin {pin_here!r} crosses at the very start of segment "
-                        f"[{start:.6e}, {high:.6e}]: the boundary has no delay")
-                high = crossing_here
-                refinements += 1
+                        f"[{start:.6e}, {mid:.6e}]: the boundary has no delay")
+                high = min(crossing_here, mid)
+            if high - low > self.resolution:
+                # the bracket never closed: accepting it would silently make the
+                # crossing error larger than the resolution this island promised
+                raise CosimConvergenceError(
+                    f"crossing in [{start:.6e}, {end:.6e}] is only bracketed to "
+                    f"{high - low:.3e} s after {refinements} refinements, coarser than the "
+                    f"{self.resolution:.3e} s resolution")
+            crossing_error = high - low
             end = high
             # The bracketing solve may have stopped *before* the crossing, so the
             # level is taken from the first detection: the digital change is then
@@ -280,8 +363,11 @@ class Island:
         self._commit_state()
         return Segment(start=start, end=end, analog=dict(self.levels),
                        crossings={name: end for name in committed},
+                       crossing_error_s={name: crossing_error for name in committed},
                        refinements=refinements,
-                       restarted_from_state=restarted)
+                       restarted_from_state=restarted,
+                       state_restart=self.state_restart,
+                       state_note="; ".join(self.state_warnings))
 
 
 def _interpolate(times, values, index, level):
@@ -324,3 +410,38 @@ def run(digital, island, tstop, *, max_step=None):
                 trace.digital_events.append((pin, crossing_time, island.levels[pin]))
         digital.advance_to(island.time, dict(island.levels))
     return trace
+
+
+#: Elements whose state is not a node voltage, so ``.ic`` + ``uic`` cannot
+#: restore them.  ``(pattern, why)`` pairs, matched against the deck's element
+#: lines (first token's leading letter, or the body for behavioural sources).
+_UNSOUND_ELEMENTS = (
+    (r"^l", "inductor: its branch current is part of the state"),
+    (r"^t", "lossless transmission line: delay history is part of the state"),
+    (r"^o", "lossy transmission line: delay history is part of the state"),
+    (r"^w", "lossy transmission line: delay history is part of the state"),
+)
+_UNSOUND_BODIES = (
+    (r"\babsdelay\s*\(", "behavioural source with absdelay(): delay history"),
+    (r"\bdelay\s*\(", "behavioural source with delay(): delay history"),
+    (r"\bstate\s*\(", "behavioural source with state(): hidden state"),
+)
+
+
+def _state_audit(deck, digital_pins):
+    """Elements whose state a node-voltage restart does not restore."""
+    warnings = []
+    for line in deck:
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("*", ".", "+")):
+            continue
+        first = stripped.split()[0].lower()
+        for pattern, why in _UNSOUND_ELEMENTS:
+            if re.match(pattern, first):
+                warnings.append(f"{first}: {why}")
+                break
+        for pattern, why in _UNSOUND_BODIES:
+            if re.search(pattern, stripped, re.IGNORECASE):
+                warnings.append(f"{first}: {why}")
+                break
+    return warnings
