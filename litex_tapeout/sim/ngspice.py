@@ -145,6 +145,13 @@ class NgSpice:
                 instance = super().__new__(cls)
                 instance._initialised = False
                 _INSTANCE = instance
+            elif library is not None and getattr(_INSTANCE, "library", None) != library:
+                # libngspice is one global solver: a second shared object in the
+                # same process would share callbacks and state, so a mismatched
+                # request is refused instead of being silently ignored.
+                raise NgSpiceError(
+                    f"libngspice is already loaded from {getattr(_INSTANCE, 'library', None)!r}; "
+                    f"{library!r} cannot be loaded into the same process")
             return _INSTANCE
 
     def __init__(self, library=None, *, timeout_note=None):
@@ -158,7 +165,9 @@ class NgSpice:
         try:
             self._lib = ctypes.CDLL(path)
         except OSError as error:
-            raise NgSpiceUnavailable(f"cannot load libngspice from {path}: {error}") from None
+            raise NgSpiceUnavailable(
+                f"cannot load libngspice from {path}: {error}; install the ngspice shared "
+                f"library or point NGSPICE_LIBRARY at the shared object") from None
         self.library = path
         self.timeout_note = timeout_note
         self._callbacks = [

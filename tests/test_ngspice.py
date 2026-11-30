@@ -1,6 +1,9 @@
 """The ngspice slave must produce real numbers, and refuse to fake them."""
 
 import math
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -49,7 +52,18 @@ def test_library_is_discoverable():
 
 
 def test_missing_library_is_reported_actionably():
-    with pytest.raises(NgSpiceUnavailable, match="cannot load libngspice"):
+    # in a fresh process, so the singleton cannot answer for the missing library
+    completed = subprocess.run(
+        [sys.executable, "-c", "from litex_tapeout.sim.ngspice import NgSpice; NgSpice()"],
+        capture_output=True, text=True,
+        env={**os.environ, "NGSPICE_LIBRARY": "/nonexistent/libngspice.so"})
+    assert completed.returncode != 0
+    assert "cannot load libngspice" in completed.stderr
+    assert "NGSPICE_LIBRARY" in completed.stderr
+
+
+def test_a_second_library_is_refused(ngspice):
+    with pytest.raises(NgSpiceError, match="already loaded"):
         NgSpice(library="/nonexistent/libngspice.so")
 
 
