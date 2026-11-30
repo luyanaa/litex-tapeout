@@ -30,6 +30,7 @@ from .dft import DftError, difetto_config
 __all__ = [
     "FlowVariant",
     "BASE_NAME",
+    "MAPPING_NAME",
     "DFT_NAME",
     "DFT_KEYS",
     "dft_keys",
@@ -49,8 +50,9 @@ DFT_KEYS = frozenset({
     "DFT_SCAN_ENABLE_PATTERN",
     "DFT_SCAN_IN_PATTERN",
     "DFT_SCAN_OUT_PATTERN",
-    "DFT_CELL_MAPPING",
+    "DFT_JSON_MAPPING",
     "DFT_MACRO_CUT_LIST",
+    "DFT_MACRO_TEST_PORTS",
     "DFT_MBIST",
 })
 
@@ -101,14 +103,21 @@ class FlowVariant:
         return yaml.safe_dump(self.config, sort_keys=False)
 
 
-def variants(base, contract=None, *, sram_words=1024):
+MAPPING_NAME = "scan_mapping.json"
+
+
+def variants(base, contract=None, *, sram_words=1024, mapping_path=None):
     """Derive ``(dft off, dft on)`` from one DFT-free base configuration."""
 
     base = base_config(base)
     off = FlowVariant("base", False, dict(base), BASE_NAME)
     if contract is None:
         raise DftError("the DFT variant needs a DftContract, not a hand-written list")
-    added = difetto_config(contract)
+    if mapping_path is None:
+        raise DftError(
+            "the DFT variant needs the path the scan cell mapping is written to; "
+            "the plugin reads DFT_JSON_MAPPING as a file, not inline JSON")
+    added = difetto_config(contract, mapping_path)
     unknown = set(added) - DFT_KEYS
     if unknown:
         raise DftError(f"difetto_config produced keys this module does not own: {unknown}")
@@ -125,12 +134,15 @@ def variants(base, contract=None, *, sram_words=1024):
 
 
 def write_variants(base, out_dir, contract=None, *, sram_words=1024):
-    """Write both variants; returns ``{name: path}``."""
+    """Write both variants plus the scan mapping; returns ``{name: path}``."""
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    mapping_path = (contract.scan_mapping.write(out_dir / MAPPING_NAME)
+                    if contract is not None else None)
     paths = {}
-    for variant in variants(base, contract, sram_words=sram_words):
+    for variant in variants(base, contract, sram_words=sram_words,
+                            mapping_path=mapping_path):
         path = out_dir / variant.filename
         path.write_text(variant.as_yaml(), encoding="utf-8")
         paths[variant.name] = path

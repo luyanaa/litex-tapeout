@@ -1,6 +1,7 @@
 """DFT contract: scan mapping, analog exclusions and the macro cut list."""
 
 import json
+from pathlib import Path
 from dataclasses import dataclass, field
 
 import pytest
@@ -88,7 +89,10 @@ def test_contract_excludes_analog_and_test_ports_and_cuts_the_macros():
     assert set(cut) == {"u_sram", "u_bandgap"}
     assert "A_BIST_EN" in cut["u_sram"]["test_pins"]
     assert cut["u_bandgap"]["test_pins"] == ["TEST_EN"]
-    assert contract.blockers and "sdff_cut -macro" in contract.blockers[0]
+    # the pinned plugin is patched in this checkout, so nothing is blocked; the
+    # unpatched message is tested explicitly in tests/test_dft_macro_cut.py
+    assert contract.blockers == []
+    assert contract.macro_cut_supported is True
 
 
 def test_rules_start_unproven_and_say_what_they_need():
@@ -117,9 +121,19 @@ def test_difetto_config_carries_the_contract():
     config = contract.to_config()
     assert config["DFT_BSCAN_EXCLUDE_IO"] == contract.excluded_io
     assert config["DFT_SCAN_ENABLE_PATTERN"] == "scan_enable"
-    assert config["DFT_CELL_MAPPING"]["mapping"]["sg13cmos5l_dfrbp_1"] == \
+    # the plugin reads the mapping as a *file* (DFT_JSON_MAPPING); inline JSON
+    # under a key it does not declare would be rejected by LibreLane
+    assert "DFT_CELL_MAPPING" not in config
+    assert "DFT_JSON_MAPPING" not in config  # no path given, so no file claim
+    with_path = dft.difetto_config(contract, Path("scan_mapping.json"))
+    assert with_path["DFT_JSON_MAPPING"] == "scan_mapping.json"
+    written = contract.scan_mapping.write(Path("/tmp/_m.json"))
+    assert json.loads(Path(written).read_text())["mapping"]["sg13cmos5l_dfrbp_1"] == \
         "sg13cmos5l_sdfrbp_1"
-    assert config["DFT_MACRO_CUT_LIST"] == contract.macro_cut_list
+    # instance names only: that is what sdff_cut -macro consumes and what a
+    # LibreLane Variable(List[str]) can validate
+    assert config["DFT_MACRO_CUT_LIST"] == ["u_sram", "u_bandgap"]
+    assert config["DFT_MACRO_TEST_PORTS"] == contract.macro_test_ports
 
 
 def test_a_scannable_test_mode_pin_is_a_hard_error():

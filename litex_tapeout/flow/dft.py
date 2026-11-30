@@ -41,6 +41,8 @@ __all__ = [
     "scan_mapping",
     "dft_contract",
     "difetto_config",
+    "macro_cut_arguments",
+    "cut_script_supports_macro",
     "write_scan_mapping",
 ]
 
@@ -65,6 +67,18 @@ EXCLUDED_ELECTRICAL = frozenset({
     "power", "supply", "ground", "analog", "reference", "bias", "clock",
     "reset", "test", "jtag", "highz",
 })
+
+#: Where the pinned difetto checkout lives.  The plugin is the only part of the
+#: DFT path this repository does not own, so whether it honours the macro cut
+#: list is a question about a file, asked here once.
+DIFETTO_ROOT = Path(__file__).resolve().parents[2] / "deps" / "difetto"
+
+#: Sentinel for "inspect the checkout".  ``None`` is a real answer from
+#: :func:`cut_script_supports_macro` (the checkout is not there), so it cannot
+#: double as the default.
+_AUTO_DETECT = object()
+CUT_SCRIPT = Path("librelane_plugin_difetto") / "scripts" / "pyosys" / "cut.py"
+
 
 DEFAULT_RULES = {
     "DFT-001": "normal-mode logic equivalence of the modified netlist",
@@ -131,6 +145,9 @@ class DftContract:
     scan_pins: dict = field(default_factory=dict)
     rules: dict = field(default_factory=dict)
     blockers: list = field(default_factory=list)
+    #: Whether the pinned LibreLane plugin hands ``DFT_MACRO_CUT_LIST`` on to
+    #: ``sdff_cut -macro``.  ``None`` means the checkout was not inspected.
+    macro_cut_supported: bool | None = None
 
     def to_config(self):
         return difetto_config(self)
@@ -143,6 +160,7 @@ class DftContract:
             "excluded_io": list(self.excluded_io),
             "macro_cut_list": list(self.macro_cut_list),
             "blockers": list(self.blockers),
+            "macro_cut_supported": self.macro_cut_supported,
             "rules": {rule.id: {"status": rule.status, "detail": rule.detail}
                       for rule in self.rules.values()},
         }
@@ -227,7 +245,7 @@ def _pin_name(pin):
 
 def dft_contract(instances, library_cells, library, *, test_mode_pin="test_mode",
                  scan_in="scan_in", scan_out="scan_out", scan_enable="scan_enable",
-                 reset_pins=(), clock_pins=()):
+                 reset_pins=(), clock_pins=(), macro_cut_supported=_AUTO_DETECT):
     """Derive the DFT contract from the macro instances the flow already has."""
     mapping = scan_mapping(library_cells, library)
     excluded = []
@@ -284,26 +302,76 @@ def dft_contract(instances, library_cells, library, *, test_mode_pin="test_mode"
         else:
             rules[rule] = RuleResult(rule, "unproven", description)
 
-    blockers = [
-        "difetto cut.py does not pass the macro instance list to sdff_cut -macro, so "
-        "the macro_cut_list below is not yet honoured by the plugin"
-    ]
+    supported = (cut_script_supports_macro()
+                 if macro_cut_supported is _AUTO_DETECT else macro_cut_supported)
+    blockers = []
+    if supported is not True:
+        blockers.append(
+            "difetto cut.py does not pass the macro instance list to sdff_cut -macro, so "
+            "the macro_cut_list below is not yet honoured by the plugin"
+            + (" (the pinned checkout was not found, so this is unverified)"
+               if supported is None else ""))
     return DftContract(library=library, scan_mapping=mapping, excluded_io=excluded,
                        macro_cut_list=cut_list, macro_test_ports=test_ports,
                        test_mode_pin=test_mode_pin,
                        scan_pins={"in": scan_in, "out": scan_out, "enable": scan_enable},
-                       rules=rules, blockers=blockers)
+                       rules=rules, blockers=blockers,
+                       macro_cut_supported=supported)
 
 
-def difetto_config(contract):
-    """The LibreLane configuration keys the contract implies."""
+def macro_cut_arguments(contract):
+    """The ``sdff_cut -macro`` arguments the contract's cut list implies.
+
+    ``sdff_cut`` takes ``-macro <instance>`` once per macro; the LibreLane step
+    builds its command line from the configuration, so the same argument list
+    is produced here to be asserted directly instead of through a full run.
+    """
+
+    arguments = []
+    for entry in contract.macro_cut_list:
+        instance = entry.get("instance") if isinstance(entry, dict) else entry
+        if not instance:
+            raise DftError(f"macro cut entry without an instance name: {entry!r}")
+        arguments.extend(["-macro", instance])
+    return arguments
+
+
+def cut_script_supports_macro(root=None):
+    """Does the pinned plugin pass ``DFT_MACRO_CUT_LIST`` to ``sdff_cut``?
+
+    ``True``/``False`` when the checkout is present, ``None`` when it is not, so
+    a caller can tell "not patched" apart from "cannot tell".
+    """
+
+    path = (Path(root) if root is not None else DIFETTO_ROOT) / CUT_SCRIPT
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8")
+    return "DFT_MACRO_CUT_LIST" in text and '"-macro"' in text
+
+
+def difetto_config(contract, mapping_path=None):
+    """The LibreLane configuration keys the contract implies.
+
+    ``DFT_CELL_MAPPING`` used to be emitted inline; the plugin actually reads
+    ``DFT_JSON_MAPPING``, a *path* to the mapping file, so the mapping is
+    written out and referenced.  Without a path the key is omitted rather than
+    fabricated -- LibreLane rejects configuration keys the plugin does not
+    declare, and a made-up key would fail the flow instead of this contract.
+    """
+    # ``DFT_MACRO_CUT_LIST`` is a plain list of instance names because that is
+    # what ``sdff_cut -macro`` consumes and what a LibreLane ``Variable`` list
+    # can validate; the richer per-macro view travels in DFT_MACRO_TEST_PORTS.
     config = {
         "DFT_BSCAN_EXCLUDE_IO": list(contract.excluded_io),
         "DFT_SCAN_ENABLE_PATTERN": contract.scan_pins.get("enable"),
         "DFT_SCAN_IN_PATTERN": contract.scan_pins.get("in"),
         "DFT_SCAN_OUT_PATTERN": contract.scan_pins.get("out"),
-        "DFT_CELL_MAPPING": contract.scan_mapping.as_json(),
-        "DFT_MACRO_CUT_LIST": list(contract.macro_cut_list),
+        "DFT_JSON_MAPPING": (str(mapping_path) if mapping_path is not None else None),
+        "DFT_MACRO_CUT_LIST": [entry.get("instance") if isinstance(entry, dict)
+                               else entry
+                               for entry in contract.macro_cut_list],
+        "DFT_MACRO_TEST_PORTS": dict(contract.macro_test_ports),
     }
     if contract.test_mode_pin and contract.test_mode_pin not in config["DFT_BSCAN_EXCLUDE_IO"]:
         raise DftError(

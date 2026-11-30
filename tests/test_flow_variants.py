@@ -61,7 +61,8 @@ def contract(instances=(SRAM,)):
 def test_real_vexriscv_flow_is_the_dft_free_base():
     base = yaml.safe_load((ROOT / "flow/ihp130/vexriscv/config.yaml").read_text())
     assert variants.dft_keys(base) == []
-    off, on = variants.variants(base, contract((SRAM, SECOND)))
+    off, on = variants.variants(base, contract((SRAM, SECOND)),
+                                mapping_path=Path("scan_mapping.json"))
     assert off.enabled is False and on.enabled is True
     # the disabled variant is the file that is already in the repository
     assert off.config == base
@@ -71,7 +72,7 @@ def test_real_vexriscv_flow_is_the_dft_free_base():
 
 def test_disabled_variant_has_no_dft_keys():
     base = {"DESIGN_NAME": "vexriscv", "CLOCK_PERIOD": 20}
-    off, _ = variants.variants(base, contract())
+    off, _ = variants.variants(base, contract(), mapping_path=Path("m.json"))
     assert variants.dft_keys(off.config) == []
     assert "DFT_" not in off.as_yaml()
 
@@ -79,30 +80,32 @@ def test_disabled_variant_has_no_dft_keys():
 def test_enabled_variant_carries_the_contract_not_a_handwritten_list():
     base = {"DESIGN_NAME": "vexriscv"}
     c = contract()
-    _, on = variants.variants(base, c)
+    _, on = variants.variants(base, c, mapping_path=Path("m.json"))
     expected = dft.difetto_config(c)
     for key, value in expected.items():
         assert on.config[key] == value
     assert on.config["DFT_BSCAN_EXCLUDE_IO"] == list(c.excluded_io)
-    assert on.config["DFT_MACRO_CUT_LIST"] == list(c.macro_cut_list)
+    assert on.config["DFT_MACRO_CUT_LIST"] == ["u_sram"]
+    assert set(on.config["DFT_MACRO_TEST_PORTS"]) == {"u_sram"}
 
 
 def test_analog_pins_can_never_reach_boundary_scan():
     """The enabled variant inherits the contract's exclusions, supplies included."""
 
     c = contract((SRAM, BGP))
-    _, on = variants.variants({"DESIGN_NAME": "vexriscv"}, c)
+    _, on = variants.variants({"DESIGN_NAME": "vexriscv"}, c,
+                              mapping_path=Path("m.json"))
     excluded = on.config["DFT_BSCAN_EXCLUDE_IO"]
     for pin in ("u_bandgap/AVDD", "u_bandgap/AVSS", "u_bandgap/VREF",
                 "u_sram/VDD!", "u_sram/VSS!"):
         assert pin in excluded, f"{pin} would get a boundary scan register"
     # an analog macro still has to be cuttable or its ATPG story is undeclared
-    assert {entry["instance"] for entry in on.config["DFT_MACRO_CUT_LIST"]} == {
-        "u_sram", "u_bandgap"}
+    assert set(on.config["DFT_MACRO_CUT_LIST"]) == {"u_sram", "u_bandgap"}
 
 
 def test_mbist_entry_matches_the_implemented_march_sequence():
-    _, on = variants.variants({"DESIGN_NAME": "vexriscv"}, contract((SRAM, SECOND)))
+    _, on = variants.variants({"DESIGN_NAME": "vexriscv"}, contract((SRAM, SECOND)),
+                              mapping_path=Path("m.json"))
     mbist = on.config["DFT_MBIST"]
     assert mbist["algorithm"] == "march-c-minus"
     assert mbist["words"] == 1024
@@ -119,7 +122,7 @@ def test_enabled_variant_requires_a_contract():
 def test_base_with_dft_keys_is_refused():
     with pytest.raises(dft.DftError, match="already carries DFT keys"):
         variants.variants({"DESIGN_NAME": "vexriscv", "DFT_BSCAN_EXCLUDE_IO": ["a"]},
-                          contract())
+                          contract(), mapping_path=Path("m.json"))
 
 
 def test_variants_differ_only_in_dft(tmp_path):
@@ -134,3 +137,20 @@ def test_variants_differ_only_in_dft(tmp_path):
     assert added <= variants.DFT_KEYS
     assert {key: on[key] for key in off} == off
     assert on["DESIGN_NAME"] == off["DESIGN_NAME"]
+
+
+def test_the_enabled_variant_needs_a_mapping_path():
+    with pytest.raises(dft.DftError, match="scan cell mapping is written to"):
+        variants.variants({"DESIGN_NAME": "vexriscv"}, contract())
+
+
+def test_written_variants_point_at_a_real_mapping_file(tmp_path):
+    base = {"DESIGN_NAME": "vexriscv"}
+    paths = variants.write_variants(base, tmp_path, contract((SRAM, SECOND)))
+    on = yaml.safe_load(paths["dft"].read_text())
+    mapping = Path(on["DFT_JSON_MAPPING"])
+    assert mapping.is_file()
+    data = yaml.safe_load(mapping.read_text())
+    assert data["mapping"]["sg13cmos5l_dfrbp_1"] == "sg13cmos5l_sdfrbp_1"
+    # the disabled variant never mentions it
+    assert "DFT_JSON_MAPPING" not in paths["base"].read_text()

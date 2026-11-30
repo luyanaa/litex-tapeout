@@ -56,13 +56,31 @@ donor 确认是 `ihp-sg13g2`（同一份 ciel revision 里就有，`libs.ref/sg1
 3. 向库维护方提需求。在这三条落地之前，它必须留在 `missing_scan_cells` 里，
    而不是变成 mapping 表的一行。
 
-## 2. SRAM macro 与 `-macro`（2.3）
+## 2. SRAM macro 与 `-macro`（2.3）——已 patch
 
-`sdff_cut` 有 `-macro`，但 `librelane_plugin_difetto` 没有把 instance 列表传下去。
-契约里仍然生成 `DFT_MACRO_CUT_LIST`，并在 `blockers` 里写明"插件未传递"，所以
-目前不会假装支持。要在插件侧补的改动（尚未做，属 submodule patch）：
-把 `DFT_MACRO_CUT_LIST` 转成 `sdff_cut -macro <inst/port,...>`，并把 macro 的
-functional pin 保留在 ATPG 网表外层。
+`sdff_cut` 本来就有 `-macro <instance>`（可重复）和
+`-exclude_io <instance>/<port>`（`!` 前缀表示拉高），缺的是 LibreLane wrapper
+没有把 instance 列表传下去。patch 落在 `deps/difetto` 的两个文件，并作为
+`patches/difetto-macro-cut-list.patch` 一起入库（`git submodule update` 之后需要
+重新 `git -C deps/difetto apply ../../patches/difetto-macro-cut-list.patch`）：
+
+| 文件 | 改动 |
+|---|---|
+| `scripts/pyosys/cut.py` | 从 config 的 `DFT_MACRO_CUT_LIST` 生成 `-macro <instance>`，与 `-exclude_io` 一起传给 `sdff_cut`；空 entry 直接报错，不静默 |
+| `steps.py` | 声明 `Variable("DFT_MACRO_CUT_LIST", Optional[List[str]])` 与 `Variable("DFT_MACRO_TEST_PORTS", ...)` |
+
+第二行是必须的：LibreLane 会拒绝插件没有声明的配置键，所以"只改 cut.py"跑不通。
+`tests/test_dft_macro_cut.py::test_every_dft_key_we_emit_is_declared_by_the_plugin`
+就是拿我们实际生成的 key 集合去比对 `steps.py` 的声明。
+
+同时修掉一个真实不一致：我们原来生成的是 `DFT_CELL_MAPPING`（inline JSON），
+而插件读的是 `DFT_JSON_MAPPING`（**文件路径**）。现在 mapping 由
+`ScanMapping.write()` 写成文件，配置只放路径；没有路径时该键直接不出现，
+而不是编一个 LibreLane 不认识的键去炸 flow。
+
+`DftContract` 现在如实报告这件事：`macro_cut_supported` 是
+`True/False/None`（True=已 patch，False=未 patch，None=submodule 不在），
+`blockers` 只在不是 True 时出现，并且会把"未验证"和"未 patch"区分开。
 
 ## 3. Analog Contract 保护（2.4）
 
