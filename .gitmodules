@@ -12,3 +12,6 @@
 [submodule "deps/difetto"]
 	path = deps/difetto
 	url = https://github.com/donn/difetto.git
+[submodule "deps/litespi"]
+	path = deps/litespi
+	url = https://github.com/litex-hub/litespi
