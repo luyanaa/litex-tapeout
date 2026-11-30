@@ -15,3 +15,6 @@
 [submodule "deps/litespi"]
 	path = deps/litespi
 	url = https://github.com/litex-hub/litespi
+[submodule "deps/autoMBIST"]
+	path = deps/autoMBIST
+	url = https://github.com/ranaumarnadeem/autoMBIST

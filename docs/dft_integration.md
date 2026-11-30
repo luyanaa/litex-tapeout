@@ -91,6 +91,23 @@ devShell，而是把每一项作为 overlay 输入，避免与我们已锁定的
 序列与判据仍以本仓库的 `march.py` + 官方 behavioral model 为准，不以 generator
 的输出为准——generator 产生的 March 时序尚未对过宏的真实时序。
 
+### 6.1 `deps/autoMBIST` submodule 的现状与边界
+
+已作为 submodule 引入（`https://github.com/ranaumarnadeem/autoMBIST`，
+pin 到 `68e722e`，tag v0.7.0）。它是 OpenRAM SRAM macro + sky130 + LibreLane
+方向的 MBIST/BIRA/BISR generator，与本仓库当前的 IHP macro 有两处不匹配，
+不能直接接上：
+
+| | autoMBIST | 本仓库 |
+| --- | --- | --- |
+| macro | OpenRAM，wrapper 由它生成 | `RM_IHPSG13_1P_1024x32_c2_bm_bist`（自有 BIST 端口 + 时钟 mux） |
+| 序列 | `rtl/march_c/` RTL，3-bit phase（8 个 phase） | `sim/sram/march.py`：6 phase / 10N March C- |
+
+所以本轮不改用它生成控制器，而是先把「序列 + 判据 + 官方模型」闭环做实。
+下一步接它时的验收条件：把它的 phase 表逐项映射到 `march.py` 的 6 phase，
+两者 word 操作数必须都等于 `10*words`（1024 → 10,240），并让生成的 controller
+驱动同一个 `bist_harness`；在此之前 `DFT_MBIST` 只描述本仓库实际跑过的序列。
+
 ## 7. 两套 flow（DFT 关闭 / 开启），同一份生成源
 
 不做两份 Classic flow 副本。`litex_tapeout/flow/variants.py` 从一份 DFT-free
