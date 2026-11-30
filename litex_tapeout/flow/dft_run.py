@@ -42,12 +42,27 @@ __all__ = [
     "contract",
     "prepare",
     "capabilities",
+    "shell_command",
     "yosys_pass_available",
     "evidence",
     "main",
 ]
 
 ROOT = Path(__file__).resolve().parents[2]
+
+#: The shell that actually has both halves: LibreLane and difetto's `sdff_cut`.
+#: Composing it here (``flake.nix``) is deliberate -- neither upstream shell can
+#: do it alone, and `nix-shell deps/librelane` has no DFT plugin while
+#: `nix-shell deps/difetto` cannot even be evaluated (its default.nix is a
+#: function whose arguments come from an outer layer).
+NIX_FLAKES = "nix --extra-experimental-features \"nix-command flakes\""
+SHELL = f"{NIX_FLAKES} develop . -c"
+
+
+def shell_command(inner):
+    """Wrap a command so it runs inside the composed DFT shell."""
+
+    return f"{SHELL} {inner}"
 
 #: Profiles that have a LibreLane configuration in the repository.
 PROFILES = {"vexriscv": Path("flow/ihp130/vexriscv/config.yaml")}
@@ -184,6 +199,8 @@ def capabilities(root=None):
 
     root = ROOT if root is None else Path(root)
     checks = {
+        "nix (flakes)": shutil.which("nix"),
+        "dft flake": (root / "flake.nix").is_file(),
         "nix-shell": shutil.which("nix-shell"),
         "openroad": shutil.which("openroad"),
         "yosys": shutil.which("yosys"),
@@ -224,9 +241,9 @@ def evidence(out_dir, profile="vexriscv", caps=None, root=None):
         "measurements": {"atpg_fault_coverage": None, "scan_chains": None,
                          "scan_flops": None, "sdff_cut_netlist": None,
                          "mbist_run": None},
-        "next": ("nix-shell deps/librelane --run 'librelane "
-                 f"{prepared['dft']} --pdk {DEFAULT_PROCESS} "
-                 f"--scl {STDCELL_LIBRARY}'"),
+        "next": shell_command(
+            f"librelane {prepared['dft']} --pdk {DEFAULT_PROCESS} "
+            f"--scl {STDCELL_LIBRARY}"),
     }
 
 

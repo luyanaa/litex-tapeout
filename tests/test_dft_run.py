@@ -99,8 +99,9 @@ def test_the_mapping_file_is_the_one_the_plugin_reads(prepared):
 
 def _caps(missing=()):
     return {"checks": {key: key not in missing for key in
-                       ("nix-shell", "openroad", "yosys", "librelane flake",
-                        "difetto flake", "difetto yosys plugin sources",
+                       ("nix (flakes)", "dft flake", "nix-shell", "openroad",
+                        "yosys", "librelane flake", "difetto flake",
+                        "difetto yosys plugin sources",
                         "cut.py honours DFT_MACRO_CUT_LIST",
                         "system yosys has sdff_cut")},
             "missing": sorted(missing)}
@@ -129,7 +130,10 @@ def test_no_rule_is_ever_reported_as_proven_without_a_run(tmp_path):
 @needs_pdk
 def test_the_next_command_is_the_flow_that_would_change_that(tmp_path):
     record = dft_run.evidence(tmp_path, caps=_caps())
-    assert "librelane" in record["next"]
+    # the shell that carries both LibreLane and difetto's sdff_cut, not the
+    # librelane-only nix-shell that cannot see the DFT steps
+    assert "nix" in record["next"] and "develop" in record["next"]
+    assert "librelane " in record["next"]
     assert record["next"].count("config.dft.yaml") == 1
 
 
@@ -142,6 +146,8 @@ def test_capabilities_are_reported_as_data():
     caps = dft_run.capabilities()
     assert set(caps) == {"checks", "missing"}
     assert "cut.py honours DFT_MACRO_CUT_LIST" in caps["checks"]
+    assert "dft flake" in caps["checks"]
+    assert (dft_run.ROOT / "flake.nix").is_file()
     assert caps["missing"] == sorted(caps["missing"])
     assert all(key in caps["checks"] for key in caps["missing"])
 

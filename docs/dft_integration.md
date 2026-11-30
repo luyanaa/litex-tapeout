@@ -256,17 +256,51 @@ BIST 端口就成了无驱动 wire。
 当前这台机器上的实测：`status: blocked`，缺 `openroad`（在 nix shell 里），
 其余能力（`cut.py` 已 patch、difetto/librelane 源码、插件源码）都在。
 
-### 7.2.1 一个实际的 nix 阻塞
+### 7.2.1 自己组合 shell：仓库根的 `flake.nix`
 
-`nix-shell deps/difetto` **不可用**：`deps/difetto/default.nix` 是一个函数
-（`buildPythonPackage` 等参数靠外层注入），不是可求值的顶层表达式，直接
-`nix-shell` 会报 `cannot evaluate a function that has an argument without a value`。
-需要走它的 flake，即
-`nix --extra-experimental-features "nix-command flakes" develop ./deps/difetto`
-（注意必须是 `./deps/difetto` 路径形式，写 `deps/difetto` 会被当成 registry 里的
-flake 名）。这个 shell 首次使用要下载并构建 Rust/pyo3 相关的依赖，属于一次性成本；
-构建未在本轮对话内完成，因此 `sdff_cut` 的真实网表**本轮尚未产出**，
-`evidence()` 也就诚实地保持 `blocked`。
+反向做：不设法用上游的 shell，而是由本仓库组合两者：
+
+```nix
+inputs = {
+  librelane.url = "git+file:./deps/librelane";
+  difetto.url   = "git+file:./deps/difetto";
+  difetto.inputs.librelane.follows = "librelane";   # 关键：用我们的 librelane
+};
+```
+
+`devShells.<system>.default` = `librelane-shell.override { extra-packages = [yosys-difetto openroad python3];
+librelane-plugins = ps: [librelane-plugin-difetto]; }`，overlay 由
+`difetto.overlays.default` 组合（它带来 `sdff_cut` 的 yosys、打过 scan 优化的 openroad
+和 LibreLane 插件）。用：
+
+```bash
+nix --extra-experimental-features "nix-command flakes" develop .          # 进 shell
+nix --extra-experimental-features "nix-command flakes" develop . -c librelane flow/ihp130/vexriscv/config.dft.yaml
+```
+
+`dft_run.evidence()["next"]` 给的就是第二条命令（`shell_command()` 生成）。
+
+三个踩到的坑，都记在这里免得再试一遍：
+
+| 写法 | 结果 |
+|---|---|
+| `nix-shell deps/difetto` | ❌ `default.nix` 是函数，参数靠外层注入：`cannot evaluate a function that has an argument without a value` |
+| `inputs.<x>.url = "path:./deps/difetto"` | ❌ `path:` 会把 submodule 的 `.git`（gitfile）一起拷进 store，nix 顺着它找到上层仓库，报 `path '/flake.nix' does not exist` |
+| `inputs.<x>.url = "git+file:./deps/difetto"` | ✅ 可用；nix 会警告相对路径将被废弃，并拒绝写 `flake.lock` |
+
+因为没有 `flake.lock`，版本钉住靠的是**上层仓库的 submodule gitlink**（两个 deps
+都是 pinned commit），组合本身（overlay 顺序、插件注入、`follows`）则由 `flake.nix`
+唯一描述，这正是"反向组合"想达到的效果。
+
+成本提醒：`difetto.overlays.default` 会给 OpenROAD 打 scan-optimisation 补丁，
+而补丁过的 openroad 必须**从源码重建**，所以进完整 shell 比只取 yosys 贵得多。
+只做 `sdff_cut` 时走 `nix build .#yosys-difetto`（`packages` 里已经单独导出）即可，
+不需要等 OpenROAD 编完。
+
+已实测：`nix eval .#devShells.x86_64-linux.default.drvPath` 成功（EXIT=0，返回一个
+`devshell.drv`），说明组合可求值；真正进 shell 需要构建 yosys-difetto/pyo3 这一大坨
+Rust 依赖，属于一次性成本，本轮仍在后台构建中，因此 `sdff_cut` 的网表与 ATPG
+coverage 仍未产出，`evidence()` 保持 `blocked` 且 `measurements` 全为 `null`。
 
 ## 8. Coverage 报告方式
 
