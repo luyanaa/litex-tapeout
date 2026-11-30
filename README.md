@@ -168,6 +168,77 @@ fetches word by word (today XIP is verified structurally and by synthesis), and
 memory-mapped boot of the loader (a `flush`-free host-side `litex_server`
 protocol) so the SRAM image and the XIP image share one transport.
 
+## Fixed analog routes: endpoint set, graph, electrical constraints
+
+The first fixed-route contract described exactly one thing: *one macro ITerm to
+one top-level BTerm*.  That is enough for BGP `vref` -> pad and not enough for
+anything that follows, because a real analog net is a tree: one reference
+source drives several consumers, some of them off-chip through their own
+landings.  `litex_tapeout/flow/analog_topology.py` replaces the single-endpoint
+model with the three properties that actually characterise the net:
+
+| Aspect | Enforced by |
+| --- | --- |
+| expected endpoint set | every declared endpoint must be anchored on the graph, every bound macro ITerm must be declared, unbound endpoints are rejected, duplicates are rejected |
+| connected metal/via graph | single connected component, no dangling segment ends, no cross-layer contact without a via, no unused via, orthogonality, same-layer T-junctions allowed (branches) |
+| electrical constraints | `min_width` per layer, `max_length_um`, `max_resistance_ohm` from an explicit `sheet_resistance_ohm`, `symmetrical_with` + `symmetry_tolerance_um`, `shield` naming a shielded-by contract |
+
+```yaml
+routing:
+  segments:                       # each an orthogonal polyline on one layer
+    - {layer: Metal2, width: 0.20, points: [[10, 10], [20, 10]]}
+    - {layer: Metal3, width: 0.20, points: [[20, 10], [20, 20]]}   # branch
+    - {layer: Metal2, width: 0.20, points: [[20, 10], [35, 10]]}
+  vias:                           # one per layer change, matched by location
+    - {name: Via2_s, at: [20, 10]}
+  ports:                          # 0..N landings
+    vref_pad: {layer: Metal3, rect: [34.8, 9.8, 35.2, 10.2]}
+  endpoints:                      # the expected endpoint set
+    - {kind: iterm, name: "u_bandgap:vref", layer: Metal2, at: [10, 10]}
+    - {kind: iterm, name: "u_adc:vref_in",  layer: Metal3, at: [35, 10]}
+    - {kind: bterm, name: vref_pad,         layer: Metal3, at: [35, 10]}
+  constraints:
+    min_width: {Metal2: 0.20, Metal3: 0.20}
+    max_length_um: 100.0
+    max_resistance_ohm: 50.0
+    sheet_resistance_ohm: {Metal2: 0.10, Metal3: 0.09}
+```
+
+The ODB engine (`odb_analog.py`) parses that contract into the model, proves the
+graph and the electrical constraints *before* touching the database, then
+resolves every endpoint to its actual ITerm/BTerm, encodes one `FIXED` PATH per
+branch (a tree is a legal `dbWire`), matches the decoded wire back against the
+declared paths, vias and terminals, and proves that all endpoints sit on one
+metal component.  The report now carries an `endpoints` list (declared vs actual,
+layer, landing point) and an `electrical` block (length, width profile,
+estimated resistance) instead of a single `ports.iterm`/`ports.bterm` pair.
+
+Backward compatibility is deliberate: a route without `endpoints` keeps the
+historical meaning (the single bound ITerm plus the single declared port), so the
+existing BGP contracts and their evidence are unchanged.  A net that binds more
+than one macro ITerm must declare `endpoints`; anything else is rejected rather
+than silently routed to one of them.
+
+`tests/test_analog_topology.py` covers the model directly (26 cases): the legacy
+single-endpoint contract, a source with two consumers plus a landing, and the
+negative controls for dangling ends, disconnected graphs, missing vias, unused
+vias, non-Manhattan edges, endpoints off their layer or outside their landing,
+unbound/duplicate endpoints, width/length/resistance budgets, symmetry and
+shield references, and unsupported schema fields.  `tests/test_analog_odb.py`
+still proves the encoded, decoded and persisted route against a real OpenDB.
+
+Two things are *not* claimed yet: shielding is validated as a named contract,
+not as parallel geometry on an adjacent track, and the branch encoding is proven
+by the unit tests rather than by a fan-out test against a real OpenDB.  Both are
+the next step, together with the first two-consumer analog IP.
+
+The old `examples/mixed/bandgap_wrapper.v` (with `VDD`/`VSS` tied to
+`1'b1`/`1'b0` and `VREF` sampled as a Boolean register) and its
+`flow/ihp130/mixed` config are deleted: that wrapper could never produce a
+valid reference, so keeping it risked being mistaken for the analog
+integration path.  The real path is `examples/gen_ihp_csr.py` plus the BGP
+macro and the contracts above.
+
 ## Mixed-signal core integration
 
 The default `core` target uses `ihp-sg13cmos5l`: a real LiteX CSR peripheral

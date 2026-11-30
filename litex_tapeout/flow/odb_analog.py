@@ -18,6 +18,12 @@ from pathlib import Path
 from litex_tapeout.ip.macro import load_instances
 from litex_tapeout.ip.views.lef import lef_obs_rects
 from litex_tapeout.ip.views.technology import physical_layers
+from litex_tapeout.flow.analog_topology import (
+    AnalogTopologyError,
+    ROUTE_FIELDS,
+    parse as parse_route_topology,
+    validate_schema as validate_route_schema,
+)
 
 _ACTIONS = {"bind", "constraints", "route", "check", "guard", "placements"}
 _PROVEN_POLICIES = {"fixed", "no_buffer", "no_tie", "cts_allowed"}
@@ -256,10 +262,13 @@ def _collect_contracts(instances):
         route = net.routing
         if route is not None:
             _validate_route_schema(net_name, route)
-            if len(pins) != 1:
+            # A net that binds several macro ITerms must name its endpoint set;
+            # a single-ITerm net keeps the historical implicit endpoint set (the
+            # bound ITerm plus the declared port, see analog_topology.parse).
+            if len(pins) > 1 and route.get("endpoints") is None:
                 raise AnalogOdbError(
-                    f"{net_name}: explicit fixed-route schema supports exactly one macro ITerm endpoint; "
-                    f"found {len(pins)}"
+                    f"{net_name}: a fixed route with {len(pins)} bound macro ITerms must declare "
+                    f"routing.endpoints"
                 )
         if "fixed" in policies and route is None:
             raise AnalogOdbError(f"{net_name}: fixed policy requires explicit routing geometry")
@@ -273,54 +282,16 @@ def _collect_contracts(instances):
 
 
 def _validate_route_schema(net_name, route):
+    """Validate the route schema through the endpoint/graph model."""
     if not isinstance(route, dict):
         raise ValueError(f"{net_name}: routing must be an object")
-    unknown = set(route) - {"segments", "vias", "ports"}
+    unknown = set(route) - ROUTE_FIELDS
     if unknown:
         raise AnalogOdbError(f"{net_name}: unsupported routing fields {sorted(unknown)}")
-    segments = route.get("segments")
-    vias = route.get("vias")
-    ports = route.get("ports")
-    if not isinstance(segments, list) or not segments:
-        raise ValueError(f"{net_name}: routing.segments must be a non-empty list")
-    if not isinstance(vias, list):
-        raise ValueError(f"{net_name}: routing.vias must be a list")
-    if len(vias) != len(segments) - 1:
-        raise ValueError(f"{net_name}: one real via is required between each pair of routing layers")
-    if not isinstance(ports, dict) or len(ports) != 1:
-        raise ValueError(f"{net_name}: routing.ports must name exactly one actual BTerm")
-    for index, segment in enumerate(segments):
-        if not isinstance(segment, dict) or set(segment) != {"layer", "width", "points"}:
-            raise ValueError(f"{net_name}: segment {index} requires only layer, width, and points")
-        if not isinstance(segment["layer"], str) or not segment["layer"]:
-            raise ValueError(f"{net_name}: segment {index} has no routing layer")
-        _positive_number(segment["width"], f"{net_name}: segment {index} width")
-        points = segment["points"]
-        if not isinstance(points, list) or len(points) < 2:
-            raise ValueError(f"{net_name}: segment {index} must contain at least two points")
-        for point_index, point in enumerate(points):
-            _coordinate_pair(point, f"{net_name}: segment {index} point {point_index}")
-        if len(set(tuple(point) for point in points)) != len(points):
-            for first, second in zip(points, points[1:]):
-                if first == second:
-                    raise ValueError(f"{net_name}: segment {index} contains a zero-length edge")
-    for index, via in enumerate(vias):
-        if not isinstance(via, dict) or set(via) != {"name", "at"}:
-            raise ValueError(f"{net_name}: via {index} requires only name and at")
-        if not isinstance(via["name"], str) or not via["name"]:
-            raise ValueError(f"{net_name}: via {index} has no real technology via name")
-        _coordinate_pair(via["at"], f"{net_name}: via {index} location")
-    for port_name, port in ports.items():
-        if not isinstance(port_name, str) or not port_name or not isinstance(port, dict):
-            raise ValueError(f"{net_name}: each route port must map an actual BTerm name to metadata")
-        if set(port) != {"layer", "rect"} or not isinstance(port["layer"], str):
-            raise ValueError(f"{net_name}.{port_name}: port requires layer and rect")
-        rect = port["rect"]
-        if not isinstance(rect, (list, tuple)) or len(rect) != 4:
-            raise ValueError(f"{net_name}.{port_name}: rect must contain x0,y0,x1,y1")
-        values = [_finite(value, f"{net_name}.{port_name}: port coordinate") for value in rect]
-        if values[0] >= values[2] or values[1] >= values[3]:
-            raise ValueError(f"{net_name}.{port_name}: port rectangle must have positive area")
+    try:
+        validate_route_schema(net_name, route)
+    except AnalogTopologyError as error:
+        raise ValueError(str(error)) from None
 
 
 def _validate_actual_instances(block, instances):
@@ -475,7 +446,42 @@ def _check_net_kind(net, electrical_type, owner):
         raise AnalogOdbError(f"{owner}: actual dbNet kind {actual!r} does not match {electrical_type!r}")
 
 
+def _route_topologies(block, contracts):
+    """Build, then prove, the endpoint/graph/electrical model of each route."""
+    dbu = _database_units(block)
+    topologies = {}
+    for net_name, metadata in contracts.items():
+        route = metadata["routing"]
+        if route is None:
+            continue
+        iterms = tuple((instance.name, pin.lef_name()) for instance, pin in metadata["pins"])
+        try:
+            topology = parse_route_topology(net_name, route, dbu, bound_iterms=iterms)
+            topology.check_graph()
+        except AnalogTopologyError as error:
+            raise AnalogOdbError(str(error)) from None
+        topologies[net_name] = topology
+    for topology in topologies.values():
+        try:
+            topology.check_electrical(other_topologies=topologies)
+        except AnalogTopologyError as error:
+            raise AnalogOdbError(str(error)) from None
+    return topologies
+
+
+def _route_bindings(block, contracts):
+    """Topologies plus the actual ODB terminals each endpoint refers to."""
+    dbu = _database_units(block)
+    topologies = _route_topologies(block, contracts)
+    bindings = {}
+    for net_name, topology in topologies.items():
+        iterms, bterms = _resolve_route_terminals(block, contracts[net_name], topology, dbu)
+        bindings[net_name] = (topology, iterms, bterms)
+    return dbu, bindings
+
+
 def _check_protected_topology(block, instances, contracts):
+    topologies = _route_topologies(block, contracts)
     expected_iterms = defaultdict(set)
     for instance in instances:
         actual = block.findInst(instance.name)
@@ -494,10 +500,10 @@ def _check_protected_topology(block, instances, contracts):
         if (route is not None or {"no_buffer", "no_tie"} & policies or is_clock) and net is None:
             raise AnalogOdbError(f"protected net {net_name!r} is absent")
         if route is not None:
-            if len(metadata["pins"]) != 1:
-                raise AnalogOdbError(f"{net_name}: explicit fixed route requires exactly one bound macro ITerm")
-            routed_iterm = metadata["pins"][0]
-            allowed_iterms = {(routed_iterm[0].name, routed_iterm[1].lef_name())}
+            topology = topologies[net_name]
+            allowed_iterms = {
+                tuple(endpoint.name.split(":", 1)) for endpoint in topology.iterm_endpoints()
+            }
             actual_iterms = {
                 (iterm.getInst().getName(), iterm.getMTerm().getName())
                 for iterm in net.getITerms()
@@ -657,62 +663,102 @@ def _route(block, contracts):
 
     dbu = _database_units(block)
     tech = block.getTech()
+    topologies = _route_topologies(block, contracts)
     for net_name, metadata in contracts.items():
         route = metadata["routing"]
         if route is None:
             continue
+        topology = topologies[net_name]
         net = block.findNet(net_name)
         if net.getWire() is not None:
             raise AnalogOdbError(f"{net_name}: refusing to overwrite or append to pre-existing dbWire")
-        via_objects = [
-            _find_via(block, tech, via_spec["name"])
-            for via_spec in route["vias"]
-        ]
-        _check_route_joins(net_name, route, via_objects, dbu, tech)
-        endpoint_iterm, endpoint_bterm = _route_endpoints(block, metadata, dbu)
+        _resolve_route_terminals(block, metadata, topology, dbu)
         _protect_route_ports(block, metadata, dbu, create=True)
-        _validate_route_endpoints(net_name, route, endpoint_iterm, endpoint_bterm, dbu)
 
-        layers = []
-        for segment in route["segments"]:
-            layer = tech.findLayer(segment["layer"])
+        layers = {}
+        for segment in topology.segments:
+            layer = tech.findLayer(segment.layer)
             if layer is None:
-                raise AnalogOdbError(f"{net_name}: actual technology has no layer {segment['layer']!r}")
-            width = _dbu_coordinate(segment["width"], dbu, f"{net_name} route width")
+                raise AnalogOdbError(f"{net_name}: actual technology has no layer {segment.layer!r}")
             actual_width = int(layer.getWidth())
-            if width != actual_width:
+            if segment.width != actual_width:
                 raise AnalogOdbError(
-                    f"{net_name}: requested width {width} DBU differs from actual {layer.getName()} "
-                    f"tech-layer default {actual_width} DBU; locked OpenDB cannot encode arbitrary width"
+                    f"{net_name}: requested width {segment.width} DBU differs from actual "
+                    f"{layer.getName()} tech-layer default {actual_width} DBU; locked OpenDB cannot "
+                    f"encode arbitrary width"
                 )
-            layers.append(layer)
+            layers[segment.index] = layer
 
+        # One PATH per chain: a tree is a legal dbWire, so branches, several
+        # landings and several macro ITerms encode without a routing engine
+        # change.
         wire = odb.dbWire.create(net)
         encoder = odb.dbWireEncoder()
         encoder.begin(wire)
-        encoder.newPath(layers[0], "FIXED")
-        for segment_index, segment in enumerate(route["segments"]):
-            if segment_index:
-                via, kind = via_objects[segment_index - 1]
-                _encode_via(encoder, via, kind)
-            points = [
-                (
-                    _dbu_coordinate(x, dbu, f"{net_name} route x"),
-                    _dbu_coordinate(y, dbu, f"{net_name} route y"),
-                )
-                for x, y in segment["points"]
-            ]
-            if segment_index == 0:
-                encoder.addPoint(*points[0])
-                encoder.addITerm(endpoint_iterm)
-            for point in points[1:]:
-                encoder.addPoint(*point)
-            if segment_index == len(route["segments"]) - 1:
-                encoder.addBTerm(endpoint_bterm)
+        for chain in topology.chains():
+            first_segment, first_points = chain[0]
+            encoder.newPath(layers[first_segment.index], "FIXED")
+            encoder.addPoint(*first_points[0])
+            _attach_route_endpoint(block, encoder, metadata, topology, first_points[0],
+                                   first_segment.layer)
+            previous = first_segment
+            for segment, points in chain:
+                if segment.index != first_segment.index:
+                    via, kind = _via_for_junction(block, tech, topology, points[0],
+                                                  previous.layer, segment.layer)
+                    _encode_via(encoder, via, kind)
+                for point in points[1:]:
+                    encoder.addPoint(*point)
+                _attach_route_endpoint(block, encoder, metadata, topology, points[-1],
+                                       segment.layer)
+                previous = segment
         encoder.end()
         net.setWireType("FIXED")
         _protect_route_ports(block, metadata, dbu, create=False)
         _protect_route_geometry(block, net, tech)
+
+
+def _via_for_junction(block, tech, topology, point, from_layer, to_layer):
+    matches = [via for via in topology.vias if via.at == point]
+    if len(matches) != 1:
+        raise AnalogOdbError(
+            f"{topology.net_name}: junction {point} needs exactly one declared via, "
+            f"found {len(matches)}"
+        )
+    via, kind = _find_via(block, tech, matches[0].name)
+    bottom = _via_layer(via, "getBottomLayer")
+    top = _via_layer(via, "getTopLayer")
+    if {bottom.getName(), top.getName()} != {from_layer, to_layer}:
+        raise AnalogOdbError(
+            f"{topology.net_name}: via {via.getName()!r} bridges "
+            f"{sorted({bottom.getName(), top.getName()})}, not {from_layer!r} to {to_layer!r}"
+        )
+    return via, kind
+
+
+def _attach_route_endpoint(block, encoder, metadata, topology, point, layer):
+    net_name = metadata["contract"].name
+    for endpoint in topology.endpoints_at(point, layer):
+        if endpoint.kind == "iterm":
+            instance_name, pin_name = endpoint.name.split(":", 1)
+            instance = block.findInst(instance_name)
+            if instance is None:
+                raise AnalogOdbError(f"{net_name}: macro instance {instance_name!r} is absent")
+            iterm = instance.findITerm(pin_name)
+            if iterm is None:
+                raise AnalogOdbError(f"{net_name}: {endpoint.name} is not an actual macro ITerm")
+            encoder.addITerm(iterm)
+        else:
+            bterm = block.findBTerm(endpoint.name)
+            if bterm is None:
+                raise AnalogOdbError(f"{net_name}: route port BTerm {endpoint.name!r} is absent")
+            if bterm.getNet() is None or bterm.getNet().getName() != net_name:
+                raise AnalogOdbError(
+                    f"{net_name}: route port {endpoint.name!r} is not connected to the same actual dbNet"
+                )
+            _check_bterm_kind(bterm, metadata["contract"].electrical_type, endpoint.name)
+            encoder.addBTerm(bterm)
+
 
 def _find_via(block, tech, name):
     tech_vias = [via for via in tech.getVias() if via.getName() == name]
@@ -741,50 +787,35 @@ def _via_layer(via, method_name):
         raise AnalogOdbError(f"actual via {via.getName()!r} has no {method_name.removeprefix('get')} metadata")
     return layer
 
-def _check_route_joins(net_name, route, via_objects, dbu, tech):
-    segments = route["segments"]
-    for index, (before, after) in enumerate(zip(segments, segments[1:])):
-        left = _dbu_points(before["points"], dbu, net_name)
-        right = _dbu_points(after["points"], dbu, net_name)
-        location = _dbu_points([route["vias"][index]["at"]], dbu, net_name)[0]
-        if left[-1] != location or right[0] != location:
-            raise AnalogOdbError(f"{net_name}: via {index} is not the shared endpoint of adjacent segments")
-        via, _ = via_objects[index]
-        bottom = _via_layer(via, "getBottomLayer")
-        top = _via_layer(via, "getTopLayer")
-        pair = {bottom.getName(), top.getName()}
-        if pair != {before["layer"], after["layer"]}:
-            raise AnalogOdbError(
-                f"{net_name}: via {via.getName()!r} connects {sorted(pair)}, not "
-                f"{before['layer']!r} to {after['layer']!r}"
-            )
-    for index, segment in enumerate(segments):
-        points = _dbu_points(segment["points"], dbu, net_name)
-        for first, second in zip(points, points[1:]):
-            if first[0] != second[0] and first[1] != second[1]:
-                raise AnalogOdbError(f"{net_name}: requested fixed signal route is not orthogonal")
-        if index:
-            previous = segments[index - 1]
-            if previous["layer"] == segment["layer"]:
-                raise AnalogOdbError(f"{net_name}: adjacent route segments must change physical layer at a via")
-
-
-def _route_endpoints(block, metadata, dbu):
-    route = metadata["routing"]
-    instance, pin = metadata["pins"][0]
-    actual_inst = block.findInst(instance.name)
-    iterm = actual_inst.findITerm(pin.lef_name())
-    port_name = next(iter(route["ports"]))
-    bterm = block.findBTerm(port_name)
-    if bterm is None:
-        raise AnalogOdbError(f"{metadata['contract'].name}: route port BTerm {port_name!r} is absent")
-    net = block.findNet(metadata["contract"].name)
-    if bterm.getNet() is None or bterm.getNet().getName() != net.getName():
-        raise AnalogOdbError(
-            f"{metadata['contract'].name}: route port {port_name!r} is not connected to the same actual dbNet"
-        )
-    _check_bterm_kind(bterm, metadata["contract"].electrical_type, port_name)
-    return iterm, bterm
+def _resolve_route_terminals(block, metadata, topology, dbu):
+    """Resolve every declared endpoint to its actual ODB terminal."""
+    net_name = metadata["contract"].name
+    iterms, bterms = {}, {}
+    for endpoint in topology.endpoints:
+        if endpoint.kind == "iterm":
+            instance_name, pin_name = endpoint.name.split(":", 1)
+            instance = block.findInst(instance_name)
+            if instance is None:
+                raise AnalogOdbError(f"{net_name}: macro instance {instance_name!r} is absent")
+            iterm = instance.findITerm(pin_name)
+            if iterm is None:
+                raise AnalogOdbError(f"{net_name}: {endpoint.name} is not an actual macro ITerm")
+            if iterm.getNet() is None or iterm.getNet().getName() != net_name:
+                raise AnalogOdbError(
+                    f"{net_name}: {endpoint.name} is not connected to the fixed-route net"
+                )
+            iterms[endpoint.name] = iterm
+        else:
+            bterm = block.findBTerm(endpoint.name)
+            if bterm is None:
+                raise AnalogOdbError(f"{net_name}: route port BTerm {endpoint.name!r} is absent")
+            if bterm.getNet() is None or bterm.getNet().getName() != net_name:
+                raise AnalogOdbError(
+                    f"{net_name}: route port {endpoint.name!r} is not connected to the same actual dbNet"
+                )
+            _check_bterm_kind(bterm, metadata["contract"].electrical_type, endpoint.name)
+            bterms[endpoint.name] = bterm
+    return iterms, bterms
 
 
 def _protect_route_ports(block, metadata, dbu, create):
@@ -825,24 +856,27 @@ def _rect_contains(outer, inner):
     return outer[0] <= inner[0] and outer[1] <= inner[1] and outer[2] >= inner[2] and outer[3] >= inner[3]
 
 
-def _validate_route_endpoints(net_name, route, iterm, bterm, dbu):
-    segments = route["segments"]
-    first_layer = segments[0]["layer"]
-    first_point = _dbu_points(segments[0]["points"], dbu, net_name)[0]
-    if not _point_in_iterm(iterm, first_layer, first_point):
-        raise AnalogOdbError(
-            f"{net_name}: first route point {first_point} on {first_layer} misses actual transformed macro landing"
-        )
-    port_name, port = next(iter(route["ports"].items()))
-    last_layer = segments[-1]["layer"]
-    last_point = _dbu_points(segments[-1]["points"], dbu, net_name)[-1]
-    declared = tuple(_dbu_coordinate(value, dbu, f"{net_name}.{port_name} port coordinate") for value in port["rect"])
-    if port["layer"] != last_layer or not _point_in_rect(last_point, declared):
-        raise AnalogOdbError(f"{net_name}: final route point does not land in declared BTerm port geometry")
-    if not _rect_in_bterm(bterm, last_layer, declared):
-        raise AnalogOdbError(f"{net_name}: declared route port rectangle is absent from actual BTerm geometry")
-    if not _point_in_bterm(bterm, last_layer, last_point):
-        raise AnalogOdbError(f"{net_name}: final route point misses actual transformed BTerm geometry")
+def _validate_route_endpoints(net_name, topology, iterms, bterms):
+    for endpoint in topology.endpoints:
+        if endpoint.kind == "iterm":
+            if not _point_in_iterm(iterms[endpoint.name], endpoint.layer, endpoint.at):
+                raise AnalogOdbError(
+                    f"{net_name}: endpoint {endpoint.name} at {endpoint.at} misses the actual "
+                    f"transformed macro landing"
+                )
+            continue
+        port = topology.ports[endpoint.name]
+        bterm = bterms[endpoint.name]
+        declared = tuple(port["rect"])
+        if not _rect_in_bterm(bterm, endpoint.layer, declared):
+            raise AnalogOdbError(
+                f"{net_name}: declared route port rectangle for {endpoint.name} is absent from "
+                f"actual BTerm geometry"
+            )
+        if not _point_in_bterm(bterm, endpoint.layer, endpoint.at):
+            raise AnalogOdbError(
+                f"{net_name}: endpoint {endpoint.name} misses actual transformed BTerm geometry"
+            )
 
 
 def _bterm_rectangles(bterm):
@@ -917,6 +951,7 @@ def _check_routes(block, instances, contracts, macro_views):
     dbu = _database_units(block)
     tech = block.getTech()
     _check_distinct_net_short_circuits(block, contracts, tech)
+    _, bindings = _route_bindings(block, contracts)
     evidence = {}
     for net_name, metadata in contracts.items():
         route = metadata["routing"]
@@ -925,18 +960,19 @@ def _check_routes(block, instances, contracts, macro_views):
         net = block.findNet(net_name)
         if net is None:
             raise AnalogOdbError(f"routed net {net_name!r} is absent")
-        iterm, bterm = _route_endpoints(block, metadata, dbu)
-        _validate_route_endpoints(net_name, route, iterm, bterm, dbu)
+        topology, iterms, bterms = bindings[net_name]
+        _validate_route_endpoints(net_name, topology, iterms, bterms)
         decoded = _decode_net_wires(net, exact=True)
         if not decoded["paths"]:
             raise AnalogOdbError(f"{net_name}: no actual dbWire conductor exists")
         if _enum_name(net.getWireType()).upper() != "FIXED":
             raise AnalogOdbError(f"{net_name}: actual dbWire is not FIXED")
-        _match_decoded_route(net_name, route, decoded, dbu, iterm, bterm)
+        _match_decoded_route(net_name, topology, decoded, iterms, bterms)
         _check_route_obstructions(block, net, decoded)
         _check_route_port_status(block, metadata)
         _check_macro_obs(block, instances, decoded, macro_views, dbu)
-        _prove_metal_components(block, net, iterm, bterm, route, decoded, pya)
+        _prove_metal_components(block, net, topology, _endpoint_metal_shapes(
+            topology, iterms, bterms), decoded, pya)
         evidence[net_name] = {
             "wire_type": _enum_name(net.getWireType()),
             "segments": [
@@ -956,7 +992,8 @@ def _check_routes(block, instances, contracts, macro_views):
                 }
                 for via in decoded["vias"]
             ],
-            "ports": {"iterm": _physical_iterm_name(iterm), "bterm": bterm.getName()},
+            "endpoints": _endpoint_evidence(topology, iterms, bterms),
+            "electrical": _electrical_evidence(topology),
             "layer_metadata": _route_layer_metadata(tech, metadata, decoded),
             "component_proof": "actual OpenDB wire/via and transformed terminal geometry",
         }
@@ -1154,26 +1191,30 @@ def _check_route_obstructions(block, net, decoded):
 
 
 def _check_fixed_route_structure(block, instances, contracts, macro_views):
-    """Check route topology and persistence without claiming component proof."""
+    """Check the fixed-route graph and its persistence without claiming DRC proof."""
+    import pya
+
     dbu = _database_units(block)
     tech = block.getTech()
+    _, bindings = _route_bindings(block, contracts)
     evidence = {}
     for net_name, metadata in contracts.items():
-        route = metadata["routing"]
-        if route is None:
+        if metadata["routing"] is None:
             continue
+        topology, iterms, bterms = bindings[net_name]
         net = block.findNet(net_name)
         if net is None:
             raise AnalogOdbError(f"{net_name}: routed net is absent")
-        iterm, bterm = _route_endpoints(block, metadata, dbu)
-        _validate_route_endpoints(net_name, route, iterm, bterm, dbu)
+        _validate_route_endpoints(net_name, topology, iterms, bterms)
         decoded = _decode_net_wires(net, exact=True)
         if not decoded["paths"] or _enum_name(net.getWireType()).upper() != "FIXED":
             raise AnalogOdbError(f"{net_name}: actual fixed route was lost")
-        _match_decoded_route(net_name, route, decoded, dbu, iterm, bterm)
+        _match_decoded_route(net_name, topology, decoded, iterms, bterms)
         _check_route_obstructions(block, net, decoded)
         _check_route_port_status(block, metadata)
         _check_macro_obs(block, instances, decoded, macro_views, dbu)
+        _prove_metal_components(block, net, topology, _endpoint_metal_shapes(
+            topology, iterms, bterms), decoded, pya)
         evidence[net_name] = {
             "wire_type": _enum_name(net.getWireType()),
             "segments": [
@@ -1189,65 +1230,105 @@ def _check_fixed_route_structure(block, instances, contracts, macro_views):
                 {"name": via["name"], "at_dbu": list(via["at"]), "cut_boxes": via["cut_boxes"]}
                 for via in decoded["vias"]
             ],
-            "ports": {"iterm": _physical_iterm_name(iterm), "bterm": bterm.getName()},
+            "endpoints": _endpoint_evidence(topology, iterms, bterms),
+            "electrical": _electrical_evidence(topology),
             "layer_metadata": _route_layer_metadata(tech, metadata, decoded),
             "component_proof": None,
         }
     return evidence
 
 
+def _endpoint_evidence(topology, iterms, bterms):
+    rows = []
+    for endpoint in topology.endpoints:
+        if endpoint.kind == "iterm":
+            actual = _physical_iterm_name(iterms[endpoint.name])
+        else:
+            actual = bterms[endpoint.name].getName()
+        rows.append({
+            "kind": endpoint.kind,
+            "declared": endpoint.name,
+            "actual": actual,
+            "layer": endpoint.layer,
+            "at_dbu": list(endpoint.at),
+        })
+    return rows
+
+
+def _electrical_evidence(topology):
+    return {
+        "length_dbu": topology.length(),
+        "width_profile": [[layer, width] for layer, width in topology.width_profile()],
+        "resistance_ohm": topology.resistance(),
+        "constraints": {
+            key: (value if not isinstance(value, dict) else dict(value))
+            for key, value in topology.constraints.items()
+        },
+    }
+
+
+def _endpoint_metal_shapes(topology, iterms, bterms):
+    entries = []
+    for endpoint in topology.endpoints:
+        if endpoint.kind == "iterm":
+            iterm = iterms[endpoint.name]
+            shapes = _iterm_metal_shapes(iterm, _physical_iterm_name(iterm), required=True)
+        else:
+            shapes = _bterm_metal_shapes(bterms[endpoint.name], endpoint.name, required=True)
+        entries.append((endpoint.name, shapes, endpoint.layer))
+    return entries
+
 
 def _check_route_port_status(block, metadata):
-    name, port = next(iter(metadata["routing"]["ports"].items()))
     dbu = _database_units(block)
-    declared = tuple(_dbu_coordinate(value, dbu, f"{name} port coordinate") for value in port["rect"])
-    bterm = block.findBTerm(name)
-    if bterm is None or not _rect_in_bterm(bterm, port["layer"], declared):
-        raise AnalogOdbError(f"{metadata['contract'].name}: actual fixed BTerm port geometry was lost")
-    for layer, rect, bpin in _bterm_rectangles(bterm):
-        if layer == port["layer"] and _rect_contains(rect, declared):
-            status = _enum_name(bpin.getPlacementStatus()).upper()
-            if status not in {"FIRM", "LOCKED"}:
-                raise AnalogOdbError(f"{name}: actual BPin placement status {status!r} is not fixed")
-            return
-    raise AnalogOdbError(f"{name}: actual fixed BPin does not contain the declared port geometry")
-def _match_decoded_route(net_name, route, decoded, dbu, iterm, bterm):
-    expected_paths = []
-    for segment in route["segments"]:
-        expected_paths.append({
-            "layer": segment["layer"],
-            "width": _dbu_coordinate(segment["width"], dbu, f"{net_name} route width"),
-            "points": _dbu_points(segment["points"], dbu, net_name),
-        })
-    if len(decoded["paths"]) != len(expected_paths):
+    for name, port in metadata["routing"]["ports"].items():
+        declared = tuple(_dbu_coordinate(value, dbu, f"{name} port coordinate") for value in port["rect"])
+        bterm = block.findBTerm(name)
+        if bterm is None or not _rect_in_bterm(bterm, port["layer"], declared):
+            raise AnalogOdbError(f"{metadata['contract'].name}: actual fixed BTerm port geometry was lost")
+        found = False
+        for layer, rect, bpin in _bterm_rectangles(bterm):
+            if layer == port["layer"] and _rect_contains(rect, declared):
+                status = _enum_name(bpin.getPlacementStatus()).upper()
+                if status not in {"FIRM", "LOCKED"}:
+                    raise AnalogOdbError(f"{name}: actual BPin placement status {status!r} is not fixed")
+                found = True
+                break
+        if not found:
+            raise AnalogOdbError(f"{name}: actual fixed BPin does not contain the declared port geometry")
+
+
+def _match_decoded_route(net_name, topology, decoded, iterms, bterms):
+    expected = []
+    for chain in topology.chains():
+        for segment, points in chain:
+            expected.append((segment.layer, segment.width, tuple(points)))
+    actual = [(path["layer"], path["width"], tuple(path["points"])) for path in decoded["paths"]]
+    if sorted(actual) != sorted(expected):
         raise AnalogOdbError(
-            f"{net_name}: actual dbWire has {len(decoded['paths'])} path(s), expected exactly {len(expected_paths)}"
+            f"{net_name}: actual dbWire paths differ from the explicit fixed-route graph "
+            f"({len(actual)} path(s) in the database, {len(expected)} declared)"
         )
-    for expected, actual in zip(expected_paths, decoded["paths"]):
-        if actual["layer"] != expected["layer"] or actual["width"] != expected["width"]:
-            raise AnalogOdbError(f"{net_name}: actual dbWire layer/width differs from the fixed-route contract")
-        if actual["points"] not in (expected["points"], list(reversed(expected["points"]))):
-            raise AnalogOdbError(f"{net_name}: requested fixed segment is absent or altered in actual dbWire")
-        if actual["wire_type"].upper() != "FIXED":
+    for path in decoded["paths"]:
+        if path["wire_type"].upper() != "FIXED":
             raise AnalogOdbError(f"{net_name}: sensitive route segment lost FIXED wire type")
-    expected_vias = [
-        (via["name"], _dbu_points([via["at"]], dbu, net_name)[0])
-        for via in route["vias"]
-    ]
-    actual_vias = [(via["name"], via["at"]) for via in decoded["vias"]]
-    if actual_vias != expected_vias:
+    if Counter((via.name, via.at) for via in topology.vias) != Counter(
+        (via["name"], via["at"]) for via in decoded["vias"]
+    ):
         raise AnalogOdbError(f"{net_name}: actual via/cut sequence differs from the explicit route contract")
     if decoded.get("rects") or decoded.get("special_boxes"):
         raise AnalogOdbError(f"{net_name}: actual wire contains uncontracted RECT/SWire geometry")
-    expected_terminals = {
-        ("iterm", _physical_iterm_name(iterm)),
-        ("bterm", bterm.getName()),
-    }
+    expected_terminals = set()
+    for endpoint in topology.iterm_endpoints():
+        expected_terminals.add(("iterm", _physical_iterm_name(iterms[endpoint.name])))
+    for endpoint in topology.bterm_endpoints():
+        expected_terminals.add(("bterm", bterms[endpoint.name].getName()))
     if set(decoded["terminals"]) != expected_terminals:
         raise AnalogOdbError(
             f"{net_name}: actual dbWire terminals {sorted(decoded['terminals'])} differ from "
-            f"the bound macro/BTerm endpoints {sorted(expected_terminals)}"
+            f"the declared endpoint set {sorted(expected_terminals)}"
         )
+
 
 def _decode_net_wires(net, *, exact=False):
     decoded = {"paths": [], "vias": [], "terminals": [], "rects": [], "segment_boxes": []}
@@ -1508,25 +1589,27 @@ def _component_nodes(graph, shapes, layer_name=None):
     return nodes
 
 
-def _prove_metal_components(block, net, iterm, bterm, route, decoded, pya):
-    """Require actual route conductor to overlap both bound terminal geometries."""
+def _prove_metal_components(block, net, topology, entries, decoded, pya):
+    """Require actual route conductor to join every declared endpoint."""
     graph = _metal_component_graph(block, net, decoded, pya)
-    first_layer = route["segments"][0]["layer"]
-    final_layer = route["segments"][-1]["layer"]
-    port_name = next(iter(route["ports"]))
-    iterm_shapes = _iterm_metal_shapes(iterm, _physical_iterm_name(iterm), required=True)
-    bterm_shapes = _bterm_metal_shapes(bterm, port_name, required=True)
-    start_nodes = _component_nodes(graph, iterm_shapes, first_layer)
-    end_nodes = _component_nodes(graph, bterm_shapes, final_layer)
-    if not start_nodes:
-        raise AnalogOdbError(f"{net.getName()}: actual route conductor does not overlap macro ITerm geometry")
-    if not end_nodes:
-        raise AnalogOdbError(f"{net.getName()}: actual route conductor does not overlap BTerm port {port_name!r}")
-    start_roots = {graph["find"](node) for node in start_nodes}
-    if not any(graph["find"](node) in start_roots for node in end_nodes):
-        raise AnalogOdbError(f"{net.getName()}: actual wire/via component is disconnected from {port_name!r}")
- 
- 
+    anchored = []
+    for name, shapes, layer in entries:
+        nodes = _component_nodes(graph, shapes, layer)
+        if not nodes:
+            raise AnalogOdbError(
+                f"{net.getName()}: actual route conductor does not overlap the geometry of {name!r}"
+            )
+        anchored.append((name, {graph["find"](node) for node in nodes}))
+    if not anchored:
+        return
+    first_name, first_roots = anchored[0]
+    for name, roots in anchored[1:]:
+        if not (first_roots & roots):
+            raise AnalogOdbError(
+                f"{net.getName()}: actual wire/via component does not join {first_name!r} and {name!r}"
+            )
+
+
 def _instance_obstructions(inst, lef_path, dbu):
     """Return actual transformed macro OBS verified against its loaded LEF."""
     import odb

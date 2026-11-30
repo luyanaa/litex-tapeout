@@ -352,7 +352,7 @@ except Exception as error:
     ("wire", "expected_error"),
     [
         (None, "no actual dbWire conductor exists"),
-        ("missing_via", "actual dbWire has 1 path(s), expected exactly 2"),
+        ("missing_via", "paths differ from the explicit fixed-route graph"),
         ("fixed_extension", "extended dbWire point on explicit fixed route"),
     ],
 )
