@@ -204,6 +204,70 @@ base config 派生出两个变体：
 `ip/macro.py::ELECTRICAL_TYPES` 用的是 `supply`。现在同时接受二者，并且
 `analog*` 任意子类（`analog_output` 等）一律排除。
 
+## 7.1 把 MBIST 接进 SoC（DFT-009 的落点）
+
+`examples/gen_vexriscv_soc.py` 现在支持 `LITEX_TAPEOUT_WITH_MBIST=1`：
+两颗 SRAM 各接一个 `MbistCSR`（`litex_tapeout/ip/mbist.py`），CSR 为
+`mbist_{ram,rom}_{start,status,errors,fail}`，并另加 `mbist.json` 记录这次
+构建到底接了什么。
+
+三条设计约束是显式处理的：
+
+| 约束 | 做法 |
+|---|---|
+| BIST 端口真的连上 | `WishboneSRAM(..., bist=...)` 必须在适配器构造时传入，事后无法补 |
+| MBIST 不依赖 CPU 启动 | 除了 CSR，还有 `test_mode & mbist_start` 两个 pad 直接起跑 |
+| BIST 跑的时候 CPU 不许取指 | `cpu.reset = soc_rst \| cpu_rst \| mbist_*_cpu_hold` |
+
+第三行有个坑：SoCCore 自己就驱动 `cpu.reset`（`ctrl.soc_rst \| ctrl.cpu_rst`），
+而 Verilog 里同一组合信号的多次赋值是"后者覆盖"，所以只写 hold 会把系统复位
+整个抹掉。现在是把原两项重复出来再 or 上 hold，`test_the_core_is_held_...`
+会检查最终表达式里 `soc_rst`、`cpu_rst` 与两个 hold 都在。
+
+`tests/test_vexriscv_mbist_soc.py` 检查的是生成物：两颗宏的 `A_BIST_*`
+全部由 `mbist_*` 信号驱动（不是 `1'd0`）、CSR 寄存器/状态线存在、pad 通路
+`mbist_start & test_mode` 存在、以及 yosys 综合后没有 `Warning: Wire`
+未驱动网表且两颗宏仍在。这条测试抓到一个真 bug：`MbistCSR` 起初把
+controller 当普通属性而不是 `self.submodules.ctrl`，migen 不收集它，
+BIST 端口就成了无驱动 wire。
+
+尚未做：BIST 时钟与系统时钟仍是同一个（独立 test clock 需要单独时钟域），
+以及 ROM 的 March 会擦掉镜像（只能在 test mode 下跑，之后必须重载）。
+
+## 7.2 真正的 DFT flow 入口（`litex_tapeout/flow/dft_run.py`）
+
+```bash
+.venv/bin/python -m litex_tapeout.flow.dft_run --profile vexriscv          # 写两套 config
+.venv/bin/python -m litex_tapeout.flow.dft_run --profile vexriscv --json   # 证据记录
+```
+
+- 契约来自真实引脚：SRAM 的 blackbox 端口表（`ihp_sram._SIGNAL_PORTS`）加
+  LEF-only 的电源脚（`VDD!`/`VDDARRAY!`/`VSS!`），所以电源与
+  `A_BIST_*` 一定落在 `DFT_BSCAN_EXCLUDE_IO` 里，`A_DOUT`/`A_ADDR` 不会；
+- 输出写到 profile 自己的目录：配置用 `dir::` 相对路径引用网表，换个目录就会
+  指向不存在的文件；
+- `capabilities()` 把"这台机器能做什么"变成数据（nix-shell / openroad / 系统
+  yosys 是否有 `sdff_cut` / difetto 源码与 flake 是否存在 / `cut.py` 是否已
+  patch），`evidence()` 据此给出 `ready` 或 `blocked`，并列出缺什么；
+- **任何规则都不会因为 flow 存在就变成 pass**：`rules_proven` 在真实运行产出
+  网表、pattern、coverage 之前恒为空，`measurements` 全为 `null`。这一条是
+  针对本轮那个"X 全相等导致假通过"的直接防御。
+
+当前这台机器上的实测：`status: blocked`，缺 `openroad`（在 nix shell 里），
+其余能力（`cut.py` 已 patch、difetto/librelane 源码、插件源码）都在。
+
+### 7.2.1 一个实际的 nix 阻塞
+
+`nix-shell deps/difetto` **不可用**：`deps/difetto/default.nix` 是一个函数
+（`buildPythonPackage` 等参数靠外层注入），不是可求值的顶层表达式，直接
+`nix-shell` 会报 `cannot evaluate a function that has an argument without a value`。
+需要走它的 flake，即
+`nix --extra-experimental-features "nix-command flakes" develop ./deps/difetto`
+（注意必须是 `./deps/difetto` 路径形式，写 `deps/difetto` 会被当成 registry 里的
+flake 名）。这个 shell 首次使用要下载并构建 Rust/pyo3 相关的依赖，属于一次性成本；
+构建未在本轮对话内完成，因此 `sdff_cut` 的真实网表**本轮尚未产出**，
+`evidence()` 也就诚实地保持 `blocked`。
+
 ## 8. Coverage 报告方式
 
 不输出单一百分比。分别报告：eligible scan flop coverage、目标 fault 检测率、

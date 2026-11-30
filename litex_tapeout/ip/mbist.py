@@ -30,12 +30,15 @@ comparator and the error counters are shown to fire, since the IHP behavioral
 model cannot be made to fail.  Tie them low in anything that is fabricated.
 """
 
-from migen import Case, Constant, FSM, If, Module, Mux, NextState, Signal
+from migen import Cat, Case, Constant, FSM, If, Module, Mux, NextState, Signal
+
+from litex.soc.interconnect.csr import AutoCSR, CSRStatus, CSRStorage
 
 from .ihp_sram import ADDR_WIDTH, WIDTH, BistPorts
 
 __all__ = [
     "MarchCController",
+    "MbistCSR",
     "PHASE_READ",
     "PHASE_WRITE",
     "PHASE_DESCENDING",
@@ -223,3 +226,74 @@ class MarchCController(Module):
                    NextState("IDLE"),
                    ),
                 )
+
+
+class MbistCSR(Module, AutoCSR):
+    """CSR and pin access to a :class:`MarchCController`, plus the CPU hold.
+
+    There are two ways to start a run because they answer different questions:
+
+    * a CSR write (debug, post-boot diagnostics), and
+    * an external start pin gated by test mode, because DFT-009 asks that MBIST
+      does not depend on the CPU having booted -- and if the CPU is the one
+      fetching from the array under test, it cannot be the one starting the run
+      either.
+
+    A run takes 11N+2 cycles and owns the array for all of it, so ``cpu_hold``
+    stays asserted while the controller is busy or while the pad asks for test
+    mode: a CPU issuing fetches into an array that BIST is walking would execute
+    whatever the March pattern happened to leave there.
+
+    ``done`` is latched here.  The controller's own done is one cycle wide by
+    design (the FSM leaves DONE as soon as it can), and software polling a CSR
+    would never see it.
+    """
+
+    def __init__(self, words=1024, with_fault_inject=False):
+        # submodule, not a plain attribute: the controller's combinational
+        # drives of the BIST port only reach the netlist when migen collects it
+        self.submodules.ctrl = MarchCController(
+            words=words, fault_inject=with_fault_inject)
+        self.bist = self.ctrl.bist
+        self.dout = self.ctrl.dout
+        self.external_start = Signal()
+        self.cpu_hold = Signal()
+
+        self._start = CSRStorage(1, description=(
+            "Write 1 to run March C-. The write is taken as an edge, so a "
+            "second run needs another 0->1 transition. Status stays readable "
+            "after the run finishes."))
+        self._status = CSRStatus(3, description=(
+            "bit 0: done (latched until the next start, bit 1: failed, "
+            "bit 2: busy"))
+        self._errors = CSRStatus(16, description=(
+            "Mismatching words in the last run; a fault in one address is "
+            "reported once per phase that reads it"))
+        self._fail = CSRStatus(ADDR_WIDTH + 3, description=(
+            "First failing address and phase of the last run, 0 if none"))
+
+        prev_csr = Signal()
+        prev_pin = Signal()
+        done_sticky = Signal()
+        self.sync += [
+            prev_csr.eq(self._start.storage),
+            prev_pin.eq(self.external_start),
+            If(self.ctrl.busy,
+               done_sticky.eq(0),
+               ).Elif(self.ctrl.done,
+                     done_sticky.eq(1),
+                     ),
+        ]
+        self.comb += [
+            # edge-triggered from either source; the controller needs the
+            # assertion to be a pulse so it can leave DONE on its own
+            self.ctrl.start.eq((self._start.storage & ~prev_csr)
+                               | (self.external_start & ~prev_pin)),
+            self.cpu_hold.eq(self.ctrl.busy | self.external_start
+                             | self._start.storage),
+            self._status.status.eq(Cat(done_sticky, self.ctrl.failed,
+                                       self.ctrl.busy)),
+            self._errors.status.eq(self.ctrl.errors),
+            self._fail.status.eq(Cat(self.ctrl.first_fail_addr,
+                                     self.ctrl.first_fail_phase)),
+        ]

@@ -22,13 +22,15 @@ from litex.soc.cores.cpu.vexriscv.core import CPU_VARIANTS
 
 from litex_tapeout.build import ASICPlatform
 from litex_tapeout.ip.ihp_sram import WishboneSRAM, blackbox_verilog
+from litex_tapeout.ip.mbist import MbistCSR
 
 
 VARIANT = "minimal"
 
 
 class VexRiscvSoC(SoCCore):
-    def __init__(self, platform, clk, rst):
+    def __init__(self, platform, clk, rst, with_mbist=False, test_mode=None,
+                 mbist_start=None):
         self.clock_domains.cd_sys = ClockDomain()
         self.comb += [
             self.cd_sys.clk.eq(clk),
@@ -44,12 +46,57 @@ class VexRiscvSoC(SoCCore):
         # ASICPlatform emits no initializers, so use a constant instead.
         self.cpu.cpu_params["i_externalResetVector"] = Constant(0, 32)
 
-        self.submodules.rom = WishboneSRAM(instance="u_rom", read_only=True, rst=rst)
+        # March C- controllers first: the adapters take their BIST port at
+        # construction time, so an adapter built without one would be tied off.
+        if with_mbist:
+            self.submodules.mbist_rom = MbistCSR()
+            self.submodules.mbist_ram = MbistCSR()
+
+        self.submodules.rom = WishboneSRAM(
+            instance="u_rom", read_only=True, rst=rst,
+            bist=self.mbist_rom.bist if with_mbist else None)
         self.bus.add_slave("rom", self.rom.bus,
             region=SoCRegion(origin=self.cpu.mem_map["rom"], size=4096, mode="rx"))
-        self.submodules.ram = WishboneSRAM(instance="u_ram", read_only=False, rst=rst)
+        self.submodules.ram = WishboneSRAM(
+            instance="u_ram", read_only=False, rst=rst,
+            bist=self.mbist_ram.bist if with_mbist else None)
         self.bus.add_slave("sram", self.ram.bus,
             region=SoCRegion(origin=self.cpu.mem_map["sram"], size=4096, mode="rwx"))
+
+        if with_mbist:
+            self.mbist_controllers = {
+                "mbist_rom": ("rom", self.mbist_rom, self.rom),
+                "mbist_ram": ("ram", self.mbist_ram, self.ram),
+            }
+            self.comb += [
+                # The controller, the array and the CPU share one clock here: a
+                # separate A_BIST_CLK needs its own clock domain for the
+                # controller, which this SoC does not add (documented gap).
+                self.mbist_rom.bist.clk.eq(self.cd_sys.clk),
+                self.mbist_ram.bist.clk.eq(self.cd_sys.clk),
+                self.mbist_rom.dout.eq(self.rom.dout),
+                self.mbist_ram.dout.eq(self.ram.dout),
+            ]
+            if test_mode is not None and mbist_start is not None:
+                # a pad-driven run needs no firmware at all (DFT-009); it is
+                # gated by test mode so a functional boot cannot trigger it
+                self.comb += [ctrl.external_start.eq(mbist_start & test_mode)
+                              for _name, ctrl, _sram in
+                              self.mbist_controllers.values()]
+            else:
+                self.comb += [ctrl.external_start.eq(0)
+                              for _name, ctrl, _sram in
+                              self.mbist_controllers.values()]
+            # While an array is owned by BIST the CPU must not fetch from it:
+            # hold the core in reset for the whole run.  SoCCore already drives
+            # cpu.reset from the SoCController's soc_rst/cpu_rst, and a second
+            # assignment would replace it (the last combinational assignment
+            # wins), so the same terms are repeated here and the hold is added
+            # to them rather than substituted for them.
+            soc_reset = (getattr(getattr(self, "ctrl", None), "soc_rst", 0)
+                         | getattr(getattr(self, "ctrl", None), "cpu_rst", 0))
+            self.comb += self.cpu.reset.eq(
+                soc_reset | self.mbist_rom.cpu_hold | self.mbist_ram.cpu_hold)
 
         # Stream first/last/replace are optional LiteX signals and are left
         # undriven by the UART/PHY.  Tie them off so synthesis does not report
@@ -88,6 +135,24 @@ def _prepare_cpu(verilog_dir):
     return target
 
 
+def _write_mbist_summary(soc, build_dir):
+    """Record what the MBIST wiring actually is, for the flow and the tests."""
+
+    import json
+    summary = {"macros": [], "csrs": []}
+    for name in sorted(getattr(soc, "mbist_controllers", {})):
+        macro, _ctrl, _sram = soc.mbist_controllers[name]
+        summary["macros"].append({"controller": name, "macro": macro})
+        for csr in ("start", "status", "errors", "fail"):
+            summary["csrs"].append(f"{name}_{csr}")
+    summary["external_start"] = "test_mode & mbist_start" if summary["macros"] else None
+    summary["cpu_hold"] = "cpu.reset held while any controller is busy" if summary["macros"] else None
+    summary["bist_clock"] = "sys (no separate test clock in this SoC)"
+    path = build_dir / "mbist.json"
+    path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 def main():
     io = [
         ("sys_clk", 0, Pins(1)),
@@ -98,11 +163,23 @@ def main():
         "LITEX_TAPEOUT_VEXRISCV_DIR", "build/ihp130/vexriscv")).resolve()
     build_dir.mkdir(parents=True, exist_ok=True)
 
+    with_mbist = os.environ.get("LITEX_TAPEOUT_WITH_MBIST", "0").lower() in (
+        "1", "true", "yes")
+    if with_mbist:
+        # pads, not firmware: a March run has to be startable before boot
+        io += [
+            ("test_mode", 0, Pins(1)),
+            ("mbist_start", 0, Pins(1)),
+        ]
+
     platform = ASICPlatform(io=io, name="vexriscv")
     clk = platform.request("sys_clk")
     rst = platform.request("sys_rst")
     platform.add_period_constraint(clk, 20, name="sys")
-    soc = VexRiscvSoC(platform, clk, rst)
+    soc = VexRiscvSoC(
+        platform, clk, rst, with_mbist=with_mbist,
+        test_mode=platform.request("test_mode") if with_mbist else None,
+        mbist_start=platform.request("mbist_start") if with_mbist else None)
 
     platform.build(soc, build_dir=str(build_dir), build_name="vexriscv", run=False)
     cpu_file = _prepare_cpu(build_dir)
@@ -110,6 +187,8 @@ def main():
     print(f"generated {build_dir / 'vexriscv.v'}")
     print(f"generated {cpu_file}")
     print(f"generated {build_dir / 'sram_bb.v'}")
+    if with_mbist:
+        print(f"generated {_write_mbist_summary(soc, build_dir)}")
 
 
 if __name__ == "__main__":

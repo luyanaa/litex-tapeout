@@ -1,0 +1,260 @@
+"""Generate a profile's DFT variant and report honestly whether it can run.
+
+`variants.py` derives the two configurations; this module is the part that knows
+which *design* they are for and what the machine can actually do.  Two rules it
+keeps:
+
+* the contract is built from the real macro pins (the SRAM blackbox port list
+  plus the LEF power pins), not from a hand-typed list, so a pin that changes in
+  the macro changes what gets excluded from boundary scan;
+* nothing is reported as verified because a flow exists.  ``evidence()`` says
+  ``ready`` when the tools are present and the configurations were written, and
+  every DFT rule stays ``unproven`` until an actual run produces a netlist,
+  patterns and coverage.  This repository already has one example of a vacuous
+  pass (an X-filled array comparing equal); a status field that can only say
+  "ready to try" is the cheap defence against a second one.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+from ..ip.ihp_sram import _SIGNAL_PORTS  # the macro's blackbox port list
+from ..ip.ihp_sram import MACRO as SRAM_MACRO
+from ..pdk import DEFAULT_PROCESS, pdk_root
+from . import dft, variants
+
+__all__ = [
+    "PROFILES",
+    "Pin",
+    "Definition",
+    "Instance",
+    "sram_pins",
+    "sram_definition",
+    "sram_instances",
+    "library_cells",
+    "contract",
+    "prepare",
+    "capabilities",
+    "yosys_pass_available",
+    "evidence",
+    "main",
+]
+
+ROOT = Path(__file__).resolve().parents[2]
+
+#: Profiles that have a LibreLane configuration in the repository.
+PROFILES = {"vexriscv": Path("flow/ihp130/vexriscv/config.yaml")}
+
+STDCELL_LIBRARY = "sg13cmos5l_stdcell"
+SRAM_LIBRARY = "sg13cmos5l_sram"
+
+#: Pins that exist on the macro but not in the synthesis blackbox: they are real
+#: supply connections, and they must never receive a boundary scan register.
+POWER_PINS = {"VDD!": "supply", "VDDARRAY!": "supply", "VSS!": "ground"}
+
+#: The macro's own test access port, as named by IHP.
+TEST_PIN_PREFIX = "A_BIST_"
+
+
+@dataclass(frozen=True)
+class Pin:
+    name: str
+    electrical: str
+
+
+@dataclass(frozen=True)
+class Definition:
+    name: str
+    pins: tuple
+
+
+@dataclass(frozen=True)
+class Instance:
+    instance: str
+    definition: Definition
+
+
+def sram_pins():
+    """Every pin of the SRAM macro, classified the way the DFT contract reads it."""
+
+    pins = []
+    for _direction, name, _width in _SIGNAL_PORTS:
+        if name == "CLK":
+            electrical = "clock"
+        elif name.startswith(TEST_PIN_PREFIX):
+            electrical = "test"
+        else:
+            electrical = "digital"
+        pins.append(Pin(name, electrical))
+    pins.extend(Pin(name, electrical) for name, electrical in POWER_PINS.items())
+    return tuple(pins)
+
+
+def sram_definition():
+    return Definition(SRAM_MACRO, sram_pins())
+
+
+def sram_instances(names=("u_rom", "u_ram")):
+    """One instance per SRAM macro the generated SoC contains."""
+
+    definition = sram_definition()
+    return tuple(Instance(name, definition) for name in names)
+
+
+def _library_dir(library, process=DEFAULT_PROCESS, root=None):
+    directory = (Path(root) if root is not None else pdk_root()) / process / "libs.ref" / library
+    if not directory.is_dir():
+        raise FileNotFoundError(f"{process}/{library} is not installed at {directory}")
+    return directory
+
+
+def library_cells(process=DEFAULT_PROCESS, root=None):
+    """The standard cell library the scan mapping must be valid against."""
+
+    lef = _library_dir(STDCELL_LIBRARY, process, root) / "lef"
+    lefs = sorted(lef.glob("*.lef"))
+    if not lefs:
+        raise FileNotFoundError(f"no LEF under {lef}")
+    cells = set()
+    for path in lefs:
+        try:
+            cells |= dft.read_library_cells(path)
+        except dft.DftError:
+            # the technology LEF carries layers, not cells; it is not an error
+            continue
+    if not cells:
+        raise dft.DftError(f"no cells found in the LEF of {lef}")
+    return cells  # the LEF of the IHP library is the authoritative list
+
+
+def contract(instances=None, process=DEFAULT_PROCESS, root=None, **kwargs):
+    return dft.dft_contract(
+        sram_instances() if instances is None else instances,
+        library_cells(process, root), STDCELL_LIBRARY,
+        reset_pins=kwargs.pop("reset_pins", ("sys_rst",)),
+        clock_pins=kwargs.pop("clock_pins", ("sys_clk",)),
+        **kwargs)
+
+
+def prepare(out_dir, profile="vexriscv", root=None, contract_obj=None):
+    """Write the DFT-off and DFT-on configurations of one profile."""
+
+    try:
+        relative = PROFILES[profile]
+    except KeyError:
+        raise ValueError(f"unknown profile {profile}; known: "
+                         f"{', '.join(sorted(PROFILES))}") from None
+    base = yaml.safe_load((ROOT / relative).read_text(encoding="utf-8"))
+    c = contract(root=root) if contract_obj is None else contract_obj
+    paths = variants.write_variants(base, Path(out_dir), c)
+    return {
+        "profile": profile,
+        "base": paths["base"],
+        "dft": paths["dft"],
+        "mapping": Path(out_dir) / variants.MAPPING_NAME,
+        "contract": c,
+    }
+
+
+def yosys_pass_available(pass_name="sdff_cut", timeout=30):
+    """Does the yosys on PATH know the pass?  Off by default: the plugin is
+    built by difetto's own environment, not by the system yosys."""
+
+    yosys = shutil.which("yosys")
+    if yosys is None:
+        return False
+    try:
+        result = subprocess.run([yosys, "-p", f"help {pass_name}"],
+                                text=True, capture_output=True, timeout=timeout,
+                                check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return pass_name in (result.stdout + result.stderr)
+
+
+def capabilities(root=None):
+    """What this machine can actually do, as data rather than prose."""
+
+    root = ROOT if root is None else Path(root)
+    checks = {
+        "nix-shell": shutil.which("nix-shell"),
+        "openroad": shutil.which("openroad"),
+        "yosys": shutil.which("yosys"),
+        "librelane flake": (root / "deps/librelane/flake.nix").is_file(),
+        "difetto flake": (root / "deps/difetto/flake.nix").is_file(),
+        "difetto yosys plugin sources": (root / "deps/difetto/yosys-plugin/src").is_dir(),
+        "cut.py honours DFT_MACRO_CUT_LIST": dft.cut_script_supports_macro(root / "deps/difetto"),
+        "system yosys has sdff_cut": yosys_pass_available(),
+    }
+    return {
+        "checks": {key: bool(value) if value is not None else None
+                   for key, value in checks.items()},
+        "missing": sorted(key for key, value in checks.items() if not value),
+    }
+
+
+def evidence(out_dir, profile="vexriscv", caps=None, root=None):
+    """A record of what was produced and what is still unproven."""
+
+    prepared = prepare(out_dir, profile, root=root)
+    caps = capabilities(root) if caps is None else caps
+    recorded = [{"path": str(prepared[key]), "exists": prepared[key].is_file(),
+                 "bytes": prepared[key].stat().st_size if prepared[key].is_file() else 0}
+                for key in ("base", "dft", "mapping")]
+    rules = {rule.id: {"status": rule.status, "detail": rule.detail}
+             for rule in prepared["contract"].rules.values()}
+    proven = sorted(key for key, value in rules.items() if value["status"] == "pass")
+    return {
+        "profile": profile,
+        "status": "blocked" if caps["missing"] else "ready",
+        "missing": list(caps["missing"]),
+        "capabilities": caps["checks"],
+        "artifacts": recorded,
+        "blockers": list(prepared["contract"].blockers),
+        "rules": rules,
+        "rules_proven": proven,
+        # measurements a real run must produce; `None` until one exists
+        "measurements": {"atpg_fault_coverage": None, "scan_chains": None,
+                         "scan_flops": None, "sdff_cut_netlist": None,
+                         "mbist_run": None},
+        "next": ("nix-shell deps/librelane --run 'librelane "
+                 f"{prepared['dft']} --pdk {DEFAULT_PROCESS} "
+                 f"--scl {STDCELL_LIBRARY}'"),
+    }
+
+
+def main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", default="vexriscv", choices=sorted(PROFILES))
+    parser.add_argument("--out", default="build/ihp130/vexriscv/dft")
+    parser.add_argument("--json", action="store_true",
+                        help="print the evidence record instead of a summary")
+    args = parser.parse_args(argv)
+
+    record = evidence(args.out, args.profile)
+    if args.json:
+        print(json.dumps(record, indent=2))
+    else:
+        print(f"profile: {record['profile']}")
+        print(f"status: {record['status']}")
+        for artifact in record["artifacts"]:
+            state = "written" if artifact["exists"] else "MISSING"
+            print(f"  {state}: {artifact['path']} ({artifact['bytes']} bytes)")
+        if record["missing"]:
+            print("missing: " + ", ".join(record["missing"]))
+        print(f"rules proven: {len(record['rules_proven'])}/{len(record['rules'])}")
+        print(f"next: {record['next']}")
+    return 0 if record["status"] == "ready" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
