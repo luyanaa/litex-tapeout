@@ -5,6 +5,9 @@ Two harnesses are provided:
 - ``sram_harness`` (kind="single"): an RTL Wishbone master fixture drives
   one ``WishboneSRAM`` (read-write or read-only) directly.  The bus is also
   exposed through ``obs_*`` top-level ports for the cocotb monitor.
+- ``bist_harness`` (kind="bist"): the master stays attached while an
+  independent BIST access port drives the macro's ``A_BIST_*`` interface, so
+  the March tests run through the same macro as the Wishbone tests.
 - ``soc_harness`` (kind="soc"): the master drives a real LiteX
   ``wishbone.Decoder`` with a read-only ROM SRAM at 0x00000000, a
   read-write RAM SRAM at 0x10000000, a CSR-like register slave at
@@ -24,7 +27,7 @@ from migen import ClockDomain, If, Module, Signal  # noqa: E402
 from litex.gen.fhdl import verilog  # noqa: E402
 from litex.soc.interconnect import wishbone  # noqa: E402
 
-from litex_tapeout.ip.ihp_sram import WishboneSRAM  # noqa: E402
+from litex_tapeout.ip.ihp_sram import BistPorts, WishboneSRAM  # noqa: E402
 
 ROM_BASE = 0x00000000
 RAM_BASE = 0x10000000
@@ -229,6 +232,34 @@ class SoCHarness(Module):
         ])
 
 
+class BistHarness(Module):
+    """SRAM adapter with a live BIST access port plus a Wishbone master.
+
+    The macro muxes its whole interface onto ``A_BIST_*`` while ``A_BIST_EN``
+    is high -- including the clock -- so this harness gives the BIST port its
+    own clock and leaves the Wishbone master attached.  That combination is
+    what makes the functional/BIST exclusion property (DFT-008) testable
+    rather than assumed.
+    """
+
+    def __init__(self):
+        self.clock_domains.cd_sys = ClockDomain()
+        self.bist = BistPorts()
+        self.submodules.master = WishboneMasterFixture()
+        self.submodules.sram = WishboneSRAM(instance="u_sram", rst=self.cd_sys.rst,
+                                            bist=self.bist)
+        self.comb += _wire(self.master.bus, self.sram.bus)
+        self.bist_clk = self.bist.clk
+        self.obs_ack = Signal()
+        self.obs_err = Signal()
+        self.obs_dout = Signal(32)
+        self.comb += [
+            self.obs_ack.eq(self.sram.bus.ack),
+            self.obs_err.eq(self.sram.bus.err),
+            self.obs_dout.eq(self.sram.bus.dat_r),
+        ]
+
+
 def _ios(harness):
     m = harness.master
     signals = {
@@ -236,6 +267,12 @@ def _ios(harness):
         m.cmd_valid, m.cmd_ready, m.cmd_adr, m.cmd_we, m.cmd_dat, m.cmd_sel,
         m.cmd_abort, m.cmd_hold_cyc, m.done, m.aborted, m.resp_err, m.resp_dat,
     }
+    if hasattr(harness, "bist"):
+        b = harness.bist
+        signals |= {
+            harness.bist_clk, b.en, b.men, b.wen, b.ren, b.adr, b.din, b.bm,
+            harness.obs_ack, harness.obs_err, harness.obs_dout,
+        }
     if hasattr(harness, "obs_cyc"):
         signals |= {
             harness.obs_cyc, harness.obs_stb, harness.obs_ack, harness.obs_err,
@@ -253,6 +290,9 @@ def harness_verilog(kind, read_only=False, build_dir=None):
     elif kind == "soc":
         harness = SoCHarness()
         name = "soc_harness"
+    elif kind == "bist":
+        harness = BistHarness()
+        name = "bist_harness"
     else:
         raise ValueError(kind)
     output = verilog.convert(harness, ios=_ios(harness), name=name)

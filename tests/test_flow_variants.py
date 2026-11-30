@@ -1,0 +1,136 @@
+"""One flow family, two variants: structural DFT off and on."""
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+import yaml
+
+from litex_tapeout.flow import dft, variants
+
+LIBRARY = "sg13cmos5l_stdcell"
+ROOT = Path(__file__).resolve().parents[1]
+
+CELLS = {
+    "sg13cmos5l_dfrbp_1", "sg13cmos5l_sdfrbp_1",
+    "sg13cmos5l_dfrbp_2", "sg13cmos5l_sdfrbp_2",
+    "sg13cmos5l_inv_1",
+}
+
+
+@dataclass
+class Pin:
+    name: str
+    electrical: str
+
+
+@dataclass
+class Definition:
+    name: str
+    pins: list = field(default_factory=list)
+
+
+@dataclass
+class Instance:
+    instance: str
+    definition: Definition
+
+
+SRAM = Instance("u_sram", Definition("RM_IHPSG13_1P_1024x32_c2_bm_bist", [
+    Pin("CLK", "clock"), Pin("A_ADDR", "digital"), Pin("A_DOUT", "digital"),
+    Pin("VDD!", "supply"), Pin("VSS!", "ground"),
+    Pin("A_BIST_CLK", "digital"), Pin("A_BIST_EN", "digital"),
+    Pin("A_BIST_MEN", "digital"), Pin("A_BIST_ADDR", "digital"),
+]))
+
+SECOND = Instance("u_ram", SRAM.definition)
+# an analog macro is only accepted by the contract when it declares its test
+# access port; without one it must be excluded from ATPG with a stated reason
+BGP = Instance("u_bandgap", Definition("bandgap_top", [
+    Pin("AVDD", "supply"), Pin("AVSS", "ground"), Pin("VREF", "analog"),
+    Pin("VREF_BUF", "analog_output"), Pin("EN", "digital"),
+    Pin("TEST_EN", "digital"),
+]))
+
+
+def contract(instances=(SRAM,)):
+    return dft.dft_contract(instances, CELLS, LIBRARY,
+                            reset_pins=["sys_rst"], clock_pins=["sys_clk"])
+
+
+def test_real_vexriscv_flow_is_the_dft_free_base():
+    base = yaml.safe_load((ROOT / "flow/ihp130/vexriscv/config.yaml").read_text())
+    assert variants.dft_keys(base) == []
+    off, on = variants.variants(base, contract((SRAM, SECOND)))
+    assert off.enabled is False and on.enabled is True
+    # the disabled variant is the file that is already in the repository
+    assert off.config == base
+    assert off.filename == variants.BASE_NAME
+    assert on.filename == variants.DFT_NAME
+
+
+def test_disabled_variant_has_no_dft_keys():
+    base = {"DESIGN_NAME": "vexriscv", "CLOCK_PERIOD": 20}
+    off, _ = variants.variants(base, contract())
+    assert variants.dft_keys(off.config) == []
+    assert "DFT_" not in off.as_yaml()
+
+
+def test_enabled_variant_carries_the_contract_not_a_handwritten_list():
+    base = {"DESIGN_NAME": "vexriscv"}
+    c = contract()
+    _, on = variants.variants(base, c)
+    expected = dft.difetto_config(c)
+    for key, value in expected.items():
+        assert on.config[key] == value
+    assert on.config["DFT_BSCAN_EXCLUDE_IO"] == list(c.excluded_io)
+    assert on.config["DFT_MACRO_CUT_LIST"] == list(c.macro_cut_list)
+
+
+def test_analog_pins_can_never_reach_boundary_scan():
+    """The enabled variant inherits the contract's exclusions, supplies included."""
+
+    c = contract((SRAM, BGP))
+    _, on = variants.variants({"DESIGN_NAME": "vexriscv"}, c)
+    excluded = on.config["DFT_BSCAN_EXCLUDE_IO"]
+    for pin in ("u_bandgap/AVDD", "u_bandgap/AVSS", "u_bandgap/VREF",
+                "u_sram/VDD!", "u_sram/VSS!"):
+        assert pin in excluded, f"{pin} would get a boundary scan register"
+    # an analog macro still has to be cuttable or its ATPG story is undeclared
+    assert {entry["instance"] for entry in on.config["DFT_MACRO_CUT_LIST"]} == {
+        "u_sram", "u_bandgap"}
+
+
+def test_mbist_entry_matches_the_implemented_march_sequence():
+    _, on = variants.variants({"DESIGN_NAME": "vexriscv"}, contract((SRAM, SECOND)))
+    mbist = on.config["DFT_MBIST"]
+    assert mbist["algorithm"] == "march-c-minus"
+    assert mbist["words"] == 1024
+    assert mbist["operations_per_macro"] == 10_240
+    assert mbist["operations_total"] == 20_480
+    assert mbist["macros"] == ["u_ram", "u_sram"]
+
+
+def test_enabled_variant_requires_a_contract():
+    with pytest.raises(dft.DftError, match="needs a DftContract"):
+        variants.variants({"DESIGN_NAME": "vexriscv"}, None)
+
+
+def test_base_with_dft_keys_is_refused():
+    with pytest.raises(dft.DftError, match="already carries DFT keys"):
+        variants.variants({"DESIGN_NAME": "vexriscv", "DFT_BSCAN_EXCLUDE_IO": ["a"]},
+                          contract())
+
+
+def test_variants_differ_only_in_dft(tmp_path):
+    base = {"DESIGN_NAME": "vexriscv", "CLOCK_PERIOD": 20, "VDD_NETS": ["VDD"]}
+    paths = variants.write_variants(base, tmp_path, contract((SRAM, SECOND)))
+    off = yaml.safe_load(paths["base"].read_text())
+    on = yaml.safe_load(paths["dft"].read_text())
+    assert paths["base"].name == "config.yaml"
+    assert paths["dft"].name == "config.dft.yaml"
+    assert off == base
+    added = set(on) - set(off)
+    assert added <= variants.DFT_KEYS
+    assert {key: on[key] for key in off} == off
+    assert on["DESIGN_NAME"] == off["DESIGN_NAME"]

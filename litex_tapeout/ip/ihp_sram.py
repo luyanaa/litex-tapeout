@@ -56,6 +56,31 @@ _SIGNAL_PORTS = (
 )
 
 
+class BistPorts:
+    """The macro's BIST access port group.
+
+    The IHP ``_bm_bist`` macros mux the whole memory interface (address, data,
+    bit mask, MEN/WEN/REN and even the clock) onto ``A_BIST_*`` when
+    ``A_BIST_EN`` is high, so a controller that drives these signals takes the
+    array away from the Wishbone port entirely.  Exposing them as a record is
+    what lets an MBIST engine exist at all; leaving them tied to zero, as before,
+    made the BIST feature of the macro unreachable.
+    """
+
+    def __init__(self):
+        # Explicit names: these leave the module as top-level ports in test
+        # harnesses, where bare ``adr``/``en``/``clk`` would be ambiguous with
+        # the Wishbone and system signals.
+        self.clk = Signal(name="bist_clk")
+        self.en = Signal(name="bist_en")
+        self.men = Signal(name="bist_men")
+        self.wen = Signal(name="bist_wen")
+        self.ren = Signal(name="bist_ren")
+        self.adr = Signal(ADDR_WIDTH, name="bist_adr")
+        self.din = Signal(WIDTH, name="bist_din")
+        self.bm = Signal(WIDTH, name="bist_bm")
+
+
 class WishboneSRAM(Module):
     """One 1024x32 macro behind a word-addressed Wishbone slave.
 
@@ -66,7 +91,7 @@ class WishboneSRAM(Module):
     mapped window.
     """
 
-    def __init__(self, instance, read_only=False, rst=None):
+    def __init__(self, instance, read_only=False, rst=None, bist=None):
         self.bus = wishbone.Interface(data_width=WIDTH, address_width=32, addressing="word")
         self.instance = instance
         self.read_only = read_only
@@ -123,6 +148,7 @@ class WishboneSRAM(Module):
             ]
         self.comb += self.bus.dat_r.eq(dout)
 
+        self.bist = bist
         self.specials += Instance(
             MACRO,
             name=instance,
@@ -135,14 +161,16 @@ class WishboneSRAM(Module):
             i_A_DLY=1,
             o_A_DOUT=dout,
             i_A_BM=bit_mask,
-            i_A_BIST_CLK=0,
-            i_A_BIST_EN=0,
-            i_A_BIST_MEN=0,
-            i_A_BIST_WEN=0,
-            i_A_BIST_REN=0,
-            i_A_BIST_ADDR=Constant(0, ADDR_WIDTH),
-            i_A_BIST_DIN=Constant(0, WIDTH),
-            i_A_BIST_BM=Constant(0, WIDTH),
+            # BIST access is opt-in: without a controller the ports stay tied
+            # off, exactly as before, so an existing design is unchanged.
+            i_A_BIST_CLK=(bist.clk if bist is not None else 0),
+            i_A_BIST_EN=(bist.en if bist is not None else 0),
+            i_A_BIST_MEN=(bist.men if bist is not None else 0),
+            i_A_BIST_WEN=(bist.wen if bist is not None else 0),
+            i_A_BIST_REN=(bist.ren if bist is not None else 0),
+            i_A_BIST_ADDR=(bist.adr if bist is not None else Constant(0, ADDR_WIDTH)),
+            i_A_BIST_DIN=(bist.din if bist is not None else Constant(0, WIDTH)),
+            i_A_BIST_BM=(bist.bm if bist is not None else Constant(0, WIDTH)),
         )
 
 

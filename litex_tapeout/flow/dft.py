@@ -55,10 +55,15 @@ SCAN_CELL_SUFFIXES = {
     "dfrbpq_2": "sdfrbpq_2",
 }
 
-#: Pin classifications that must never receive a boundary scan register.
+#: Pin classifications that must never receive a boundary scan register.  The
+#: vocabulary here is the one ``litex_tapeout.ip.macro.ELECTRICAL_TYPES``
+#: actually uses (``digital``/``analog``/``supply``/``ground``) plus the
+#: modelling classes the analog objects add; anything unrecognised is refused
+#: rather than assumed digital, so a supply pin spelled ``supply`` cannot slip
+#: past as a scannable IO.
 EXCLUDED_ELECTRICAL = frozenset({
-    "power", "ground", "analog", "reference", "bias", "clock", "reset",
-    "test", "jtag", "highz",
+    "power", "supply", "ground", "analog", "reference", "bias", "clock",
+    "reset", "test", "jtag", "highz",
 })
 
 DEFAULT_RULES = {
@@ -194,6 +199,16 @@ def scan_mapping(library_cells, library):
                        missing_scan_cells=missing)
 
 
+def is_excluded_electrical(classification):
+    """True when a pin of this class must stay out of the boundary scan chain."""
+
+    if not classification:
+        return False
+    classification = classification.lower()
+    return (classification in EXCLUDED_ELECTRICAL
+            or classification.startswith("analog"))
+
+
 def _electrical(pin):
     for attribute in ("electrical", "electrical_type", "kind", "direction"):
         value = getattr(pin, attribute, None)
@@ -237,7 +252,7 @@ def dft_contract(instances, library_cells, library, *, test_mode_pin="test_mode"
                 raise DftError(
                     f"{name}/{pin_name}: no electrical class, so it cannot be decided "
                     f"whether a boundary scan register is safe")
-            if electrical in EXCLUDED_ELECTRICAL or pin in test_pins:
+            if is_excluded_electrical(electrical) or pin in test_pins:
                 excluded.append(f"{name}/{pin_name}")
         if not test_pins:
             raise DftError(

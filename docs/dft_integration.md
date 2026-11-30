@@ -65,18 +65,53 @@ C++ plugin（`sdff_cut`）、Pyosys、nl2bench、Quaigh、cocotb。导入时不�
 devShell，而是把每一项作为 overlay 输入，避免与我们已锁定的 PDK/librelane
 版本冲突；`deps/difetto/default.nix` 应作为 override 的起点，而不是替换我们的环境。
 
-## 6. MBIST（比 Scan 更容易先落地）
+## 6. MBIST（已落地并通过官方模型验证）
 
-`RM_IHPSG13_1P_1024x32_c2_bm_bist` 已有 BIST 访问端口，`ihp_sram.py` 目前把
-`A_BIST_*` 全接 0。BIST 端口 ≠ MBIST controller：还需要序列生成、结果比较、
-错误记录。计划：
+`RM_IHPSG13_1P_1024x32_c2_bm_bist` 已有 BIST 访问端口，此前 `ihp_sram.py`
+把 `A_BIST_*` 全接 0，等于让宏的这个能力不可达。现在：
 
-1. `ihp_sram.py`：把 `A_BIST_*` 提升为可选端口组（默认常量 0 保持现有行为）；
-2. March C-（10N）先做，两个 1024×32 = **20,480** 次 word 级操作；
-3. `autoMBIST` 生成 controller 与 March 序列，但 BIST 端口时序仍以 IHP 官方
-   behavioral model 为准做 cocotb 校验（现有 `sim/sram` harness 可直接复用）。
+1. `ihp_sram.py` 新增 `BistPorts`（`bist_clk/en/men/wen/ren/adr/din/bm`），
+   `WishboneSRAM(..., bist=None)` 默认仍接常量 0，现有设计不变；
+2. `sim/sram/march.py` 实现 March C-（10N）：6 个 phase、`10*words` 次操作，
+   两个 1024×32 宏共 **20,480** 次；另含 March C+（11N）；
+3. `sim/sram/test_sram_bist.py` 在官方 behavioral model 上跑完整 March C-，
+   并单独验证：BM 生效（`0x12345678` + BM=0x0000FF00 → `0x1234A578`，BM=0
+   不写入）、DFT-008（`A_BIST_EN=1` 时 Wishbone 写入不落在阵列上）。
 
-## 7. Coverage 报告方式
+运行：`.venv/bin/python sim/sram/run_sram_tb.py --only bist`（3 passed）。
+
+需要注意的两点（已记录在测试文档串里）：
+
+- 宏在 `A_BIST_EN=1` 时连时钟一起切到 `A_BIST_CLK`，所以 BIST 访问与功能访问
+  天然互斥；测试 harness 因此给 BIST 端口独立时钟。
+- `A_DOUT` 是 `dr_r` 的一级寄存输出；读操作在采样边沿后立即有效，未写过的
+  位置仍是 X，scoreboard 不能把 X 当成 0。
+
+`deps/autoMBIST`（submodule）用于后续生成 RTL controller 与序列；
+序列与判据仍以本仓库的 `march.py` + 官方 behavioral model 为准，不以 generator
+的输出为准——generator 产生的 March 时序尚未对过宏的真实时序。
+
+## 7. 两套 flow（DFT 关闭 / 开启），同一份生成源
+
+不做两份 Classic flow 副本。`litex_tapeout/flow/variants.py` 从一份 DFT-free
+base config 派生出两个变体：
+
+| 文件 | 内容 |
+| --- | --- |
+| `config.yaml` | 现有 flow，不含任何 `DFT_*` key |
+| `config.dft.yaml` | base + `difetto_config(contract)` + `DFT_MBIST` |
+
+强制约束（都有测试）：base 里若已经有 `DFT_*` key 直接报错（避免两个真相源）；
+开启变体必须给 `DftContract`，其 `DFT_BSCAN_EXCLUDE_IO` 就是 contract 的排除
+列表，所以模拟/电源/参考 pin 无法通过手写列表进入 boundary scan reg；
+两个变体除 DFT key 外完全一致；`DFT_MBIST` 的操作数直接来自 `march.py`，
+配置和实际测试不会互相漂移。
+
+顺带修掉一个分类错误：`EXCLUDED_ELECTRICAL` 原来写的是 `power`，而本仓库
+`ip/macro.py::ELECTRICAL_TYPES` 用的是 `supply`。现在同时接受二者，并且
+`analog*` 任意子类（`analog_output` 等）一律排除。
+
+## 8. Coverage 报告方式
 
 不输出单一百分比。分别报告：eligible scan flop coverage、目标 fault 检测率、
 testable fault coverage、excluded/aborted/undetected/untestable 数量、SRAM

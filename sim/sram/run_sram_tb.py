@@ -69,6 +69,8 @@ SIMS = {
            "test_module": "test_wishbone_sram", "env": {"SRAM_TB_MODE": "rw"}},
     "ro": {"kind": "single", "read_only": True, "toplevel": "sram_harness",
            "test_module": "test_wishbone_sram", "env": {"SRAM_TB_MODE": "ro"}},
+    "bist": {"kind": "bist", "read_only": False, "toplevel": "bist_harness",
+             "test_module": "test_sram_bist", "env": {}},
     "soc": {"kind": "soc", "read_only": False, "toplevel": "soc_harness",
             "test_module": "test_wishbone_decoder", "env": {}},
 }
