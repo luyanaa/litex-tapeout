@@ -15,7 +15,7 @@ import json
 import math
 from pathlib import Path
 
-from litex_tapeout.ip.macro import load_instances
+from litex_tapeout.ip.macro import is_body_bias_pin, load_instances
 from litex_tapeout.ip.views.lef import lef_obs_rects
 from litex_tapeout.ip.views.technology import physical_layers
 from litex_tapeout.flow.analog_topology import (
@@ -229,21 +229,36 @@ def _collect_contracts(instances):
                 raise ValueError(f"conflicting canonical NetContract for {net.name!r}")
             bindings[net.name].append((instance, pin))
             if pin.electrical_type in {"supply", "ground"}:
-                pair = domains.setdefault((instance.name, pin.supply_domain), {})
-                previous_name = pair.setdefault(pin.electrical_type, net.name)
-                if previous_name != net.name:
-                    raise ValueError(
-                        f"supply_domain {pin.supply_domain!r} maps {pin.electrical_type} to multiple nets"
-                    )
-    for domain, pair in domains.items():
-        if set(pair) != {"supply", "ground"} or pair["supply"] == pair["ground"]:
-            raise ValueError(f"supply_domain {domain!r} must use distinct supply and ground nets")
+                role = "body" if is_body_bias_pin(pin) else pin.electrical_type
+                domains.setdefault((instance.name, pin.supply_domain),
+                                   {"supply": [], "ground": [], "body": []})[role].append(
+                                       (pin.name, net.name))
+    for domain, pins_by_role in domains.items():
+        supply_nets = {net for _, net in pins_by_role["supply"]}
+        ground_nets = {net for _, net in pins_by_role["ground"]}
+        if not supply_nets or not ground_nets:
+            raise ValueError(
+                f"supply_domain {domain!r} needs at least one supply and one ground net"
+            )
+        shared = supply_nets & ground_nets
+        if shared:
+            raise ValueError(
+                f"supply_domain {domain!r} uses {sorted(shared)} as both supply and ground"
+            )
     for left_domain, left in domains.items():
         for right_domain, right in domains.items():
             if left_domain[0] != right_domain[0] or left_domain >= right_domain:
                 continue
-            if set(left.values()).intersection(right.values()):
-                raise ValueError(f"distinct supply domains {left_domain!r} and {right_domain!r} share a net")
+            # A ground may be shared between domains (an SRAM with VDD!/VDDARRAY!
+            # and one VSS!), a supply may not: that would short two rails.
+            left_supply = {net for _, net in left["supply"]}
+            right_supply = {net for _, net in right["supply"]}
+            shared = left_supply & right_supply
+            if shared:
+                raise ValueError(
+                    f"distinct supply domains {left_domain!r} and {right_domain!r} share "
+                    f"supply net(s) {sorted(shared)}"
+                )
 
     result = {}
     for net_name, net in contracts.items():

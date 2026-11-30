@@ -8,6 +8,7 @@ from pathlib import Path
 
 from litex_tapeout.ip.macro import (
     CANONICAL_VIEWS,
+    is_body_bias_pin,
     _check_master_consistency,
     _instance_errors,
     _view_path_values,
@@ -19,6 +20,11 @@ _LIBRELANE_VIEW_NAMES = {
     "lef": "lef",
     "verilog_blackbox": "vh",
     "liberty": "lib",
+    # A transistor-level netlist is what LVS and SPICE simulation consume, and a
+    # hard macro such as the IHP SRAM ships one as CDL.  Both canonical netlist
+    # views map onto LibreLane's single ``spice`` slot.
+    "schematic_spice": "spice",
+    "cdl": "spice",
 }
 
 
@@ -57,6 +63,12 @@ def emit_librelane(instances, views=None):
 
         entry = macros.get(macro.cell)
         if entry is None:
+            netlists = [name for name in ("schematic_spice", "cdl") if name in macro_views]
+            if len(netlists) > 1:
+                raise ValueError(
+                    f"{macro.cell}: both {netlists} views are declared but LibreLane consumes one "
+                    f"``spice`` netlist; declare the one used for LVS and SPICE"
+                )
             entry = {}
             for canonical_name, librelane_name in _LIBRELANE_VIEW_NAMES.items():
                 if canonical_name not in macro_views:
@@ -111,23 +123,31 @@ def _instance_pdn_connections(instance):
     supplies = {}
     for pin in instance.macro.pins:
         if pin.electrical_type in {"supply", "ground"}:
-            pair = supplies.setdefault(pin.supply_domain, {})
-            pair[pin.electrical_type] = pin
+            role = "body" if is_body_bias_pin(pin) else pin.electrical_type
+            supplies.setdefault(pin.supply_domain,
+                                {"supply": [], "ground": [], "body": []})[role].append(pin)
 
     result = []
-    for domain, pair in supplies.items():
-        supply_pin = pair["supply"]
-        ground_pin = pair["ground"]
-        supply_net = instance.connections[supply_pin.name]
-        ground_net = instance.connections[ground_pin.name]
-        if supply_net.name == ground_net.name:
-            raise ValueError(f"{instance.name}: supply_domain {domain!r} binds supply and ground to one net")
-        if any(any(character.isspace() for character in token) for token in (
-            instance.name, supply_net.name, ground_net.name, supply_pin.lef_name(), ground_pin.lef_name(),
-        )):
-            raise ValueError(f"{instance.name}: LibreLane PDN tokens cannot contain whitespace")
-        result.append(
-            f"{re.escape(instance.name)} {supply_net.name} {ground_net.name} "
-            f"{re.escape(supply_pin.lef_name())} {re.escape(ground_pin.lef_name())}"
-        )
+    for domain, pins_by_role in supplies.items():
+        # One hook per supply (and body-bias) pin against each ground pin, so a
+        # macro with VDD!/VDDARRAY! and a single shared VSS! is expressible.
+        rails = list(pins_by_role["supply"]) + list(pins_by_role["body"])
+        for supply_pin in rails:
+            for ground_pin in pins_by_role["ground"]:
+                supply_net = instance.connections[supply_pin.name]
+                ground_net = instance.connections[ground_pin.name]
+                if supply_net.name == ground_net.name:
+                    raise ValueError(
+                        f"{instance.name}: supply_domain {domain!r} binds "
+                        f"{supply_pin.name} and {ground_pin.name} to one net"
+                    )
+                if any(any(character.isspace() for character in token) for token in (
+                    instance.name, supply_net.name, ground_net.name,
+                    supply_pin.lef_name(), ground_pin.lef_name(),
+                )):
+                    raise ValueError(f"{instance.name}: LibreLane PDN tokens cannot contain whitespace")
+                result.append(
+                    f"{re.escape(instance.name)} {supply_net.name} {ground_net.name} "
+                    f"{re.escape(supply_pin.lef_name())} {re.escape(ground_pin.lef_name())}"
+                )
     return result

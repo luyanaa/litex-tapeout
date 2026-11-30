@@ -12,6 +12,16 @@ PIN_DIRECTIONS = frozenset({"input", "output", "inout"})
 IMPLEMENTATION_POLICIES = frozenset({
     "autoroute", "shielded", "fixed", "differential", "no_buffer", "no_tie", "cts_allowed",
 })
+def is_body_bias_pin(pin):
+    """True for a supply/ground pin that exists to bias the well or bulk.
+
+    Such pins belong to a supply domain but are not its power or ground rail, so
+    they are validated separately instead of forcing every hard macro with a
+    body terminal into a special case.
+    """
+    return "body" in (pin.role or "").lower() or "bulk" in (pin.role or "").lower()
+
+
 CANONICAL_VIEWS = frozenset({
     "verilog_blackbox",
     "behavioral_verilog",
@@ -158,12 +168,20 @@ class MacroDefinition:
         domains = {}
         for pin in pins:
             if pin.electrical_type in {"supply", "ground"}:
-                domain = domains.setdefault(pin.supply_domain, {"supply": [], "ground": []})
-                domain[pin.electrical_type].append(pin.name)
-        for domain, pair in domains.items():
-            if len(pair["supply"]) != 1 or len(pair["ground"]) != 1:
+                domain = domains.setdefault(
+                    pin.supply_domain, {"supply": [], "ground": [], "body": []})
+                domain["body" if is_body_bias_pin(pin) else pin.electrical_type].append(pin.name)
+        for domain, pins_by_role in domains.items():
+            # A hard macro such as an SRAM legitimately has several supplies
+            # (VDD!/VDDARRAY!) and body-bias pins; what it may not have is a
+            # domain without a supply or without a ground reference.
+            if not pins_by_role["supply"]:
                 raise ValueError(
-                    f"{self.name}: supply_domain {domain!r} requires exactly one supply and one ground pin"
+                    f"{self.name}: supply_domain {domain!r} requires at least one supply pin"
+                )
+            if not pins_by_role["ground"]:
+                raise ValueError(
+                    f"{self.name}: supply_domain {domain!r} requires at least one ground pin"
                 )
 
         differential_pairs = {}
