@@ -189,3 +189,93 @@ def test_pex_netlist_is_not_emitted_as_the_lvs_netlist(tmp_path):
     macro = sram_macro(sram_pins(), views={"pex_spice": str(pex)})
     entry = emit_librelane([sram_instance(macro)])["mapping"]["MACROS"][macro.cell]
     assert "spice" not in entry
+
+
+# -- PowerDomain as a first-class object -------------------------------------
+
+from litex_tapeout.ip.macro import PowerDomain  # noqa: E402
+
+
+def sram_macro_with_domains(domains, **pin_kwargs):
+    return MacroDefinition(
+        name="sram",
+        cell="RM_IHPSG13_1P_1024x32_c2_bm_bist",
+        gds_cell="RM_IHPSG13_1P_1024x32_c2_bm_bist",
+        pdk="ihp-sg13cmos5l",
+        pins=sram_pins(**pin_kwargs),
+        views={},
+        keepout_um=0,
+        power_domains=domains,
+    )
+
+
+def test_declared_power_domain_carries_the_electrical_intent():
+    macro = sram_macro_with_domains(
+        (PowerDomain("core", voltage_v=1.2, purpose="memory", shared_ground=True),))
+    domain = macro.power_domains[0]
+    assert (domain.name, domain.voltage_v, domain.purpose, domain.shared_ground) == (
+        "core", 1.2, "memory", True)
+    emitted = emit_librelane([sram_instance(macro)])["power_domains"]
+    assert emitted == [{
+        "cell": "RM_IHPSG13_1P_1024x32_c2_bm_bist",
+        "name": "core",
+        "voltage_v": 1.2,
+        "purpose": "memory",
+        "shared_ground": True,
+        "body_bias": "none",
+    }]
+
+
+def test_pins_may_not_use_an_undeclared_power_domain():
+    with pytest.raises(ValueError, match="undeclared power domain"):
+        sram_macro_with_domains((PowerDomain("io", voltage_v=3.3),))
+
+
+def test_declared_power_domain_must_have_pins():
+    with pytest.raises(ValueError, match="declares no pins"):
+        sram_macro_with_domains((PowerDomain("core"), PowerDomain("io")))
+    with pytest.raises(ValueError, match="declares no pins"):
+        sram_macro_with_domains((PowerDomain("core"), PowerDomain("ghost")))
+
+
+def test_separate_body_bias_requires_a_body_pin():
+    with pytest.raises(ValueError, match="has no body/bulk pin"):
+        sram_macro_with_domains((PowerDomain("core", body_bias="separate"),))
+    macro = sram_macro_with_domains((PowerDomain("core", body_bias="separate"),), body=True)
+    assert macro.power_domains[0].body_bias == "separate"
+
+
+def test_body_pin_with_body_bias_none_is_rejected():
+    with pytest.raises(ValueError, match="declares body_bias='none'"):
+        sram_macro_with_domains((PowerDomain("core"),), body=True)
+
+
+def test_shared_ground_must_be_declared_when_domains_are_declared():
+    pins = (
+        Pin("VDD!", "inout", "supply", "core-supply", SUPPLY, supply_domain="core"),
+        Pin("VDDIO!", "inout", "supply", "io-supply", SUPPLY, supply_domain="io"),
+        Pin("VSS!", "inout", "ground", "core-ground", SUPPLY, supply_domain="core"),
+        Pin("VSSIO!", "inout", "ground", "io-ground", SUPPLY, supply_domain="io"),
+    )
+    shared = NetContract("VSS", "ground", "shared-ground")
+    connections = {
+        "VDD!": NetContract("VDD", "supply", "core-supply"),
+        "VDDIO!": NetContract("VDDIO", "supply", "io-supply"),
+        "VSS!": shared,
+        "VSSIO!": shared,
+    }
+
+    def build(domains):
+        return MacroDefinition(
+            name="sram", cell="RM", gds_cell="RM", pdk="ihp-sg13cmos5l",
+            pins=pins, views={}, keepout_um=0, power_domains=domains,
+        )
+
+    undeclared_share = build((PowerDomain("core", voltage_v=1.2),
+                              PowerDomain("io", voltage_v=3.3, purpose="io")))
+    with pytest.raises(ValueError, match="without declaring shared_ground"):
+        _collect_contracts([MacroInstance(undeclared_share, "u_sram", connections, (0.0, 0.0))])
+
+    allowed = build((PowerDomain("core", voltage_v=1.2, shared_ground=True),
+                     PowerDomain("io", voltage_v=3.3, purpose="io")))
+    _collect_contracts([MacroInstance(allowed, "u_sram", connections, (0.0, 0.0))])

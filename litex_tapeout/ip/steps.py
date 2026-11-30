@@ -97,6 +97,24 @@ def emit_librelane(instances, views=None):
         "config": json.dumps(mapping, indent=2) + "\n",
         "analog_pdn_complete": False,
         "pdn_connections": pdn_connections,
+        # The declared electrical intent travels with the emitted config, so a
+        # downstream check can compare it with the rails it actually built.
+        "power_domains": [
+            {
+                "cell": cell,
+                "name": domain.name,
+                "voltage_v": domain.voltage_v,
+                "purpose": domain.purpose,
+                "shared_ground": domain.shared_ground,
+                "body_bias": domain.body_bias,
+            }
+            for cell, domain in sorted(
+                (cell, domain)
+                for cell in {instance.macro.cell for instance in instances}
+                for instance in instances if instance.macro.cell == cell
+                for domain in instance.macro.power_domains
+            )
+        ],
     }
 
 

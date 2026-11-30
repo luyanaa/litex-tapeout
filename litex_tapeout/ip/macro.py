@@ -34,6 +34,8 @@ CANONICAL_VIEWS = frozenset({
 })
 _LEGACY_VIEW_NAMES = frozenset({"vh", "lib", "schematic", "pex", "verilog", "layout"})
 _INTEGRATION_MODES = frozenset({"flat", "island", "hierarchical"})
+POWER_DOMAIN_PURPOSES = frozenset({"core", "io", "array", "memory", "analog"})
+BODY_BIAS_MODES = frozenset({"none", "grounded", "separate"})
 
 _MACRO_FIELDS = frozenset({
     "name",
@@ -48,6 +50,7 @@ _MACRO_FIELDS = frozenset({
     "evidence",
     "kind",
     "integration",
+    "power_domains",
     "keepout_um",
     "behavioral_source",
     "characterization",
@@ -114,6 +117,44 @@ class EvidenceRecord:
 
 
 @dataclass(frozen=True)
+class PowerDomain:
+    """One supply domain, declared once instead of re-derived from pin strings.
+
+    A pin carries a ``supply_domain`` *name*; the electrical intent of that
+    domain (nominal voltage, purpose, whether its ground may be shared with
+    another domain, how its body/bulk is biased) lives here, so an SRAM with
+    ``VDD!``/``VDDARRAY!`` and an analog island with ``AVDD`` are described by
+    the same object instead of by provider-specific YAML.
+    """
+
+    name: str
+    voltage_v: float | None = None
+    purpose: str = "core"
+    shared_ground: bool = False
+    body_bias: str = "none"
+
+    def __post_init__(self):
+        if not self.name or not isinstance(self.name, str):
+            raise ValueError("power domain name must be a non-empty string")
+        if self.voltage_v is not None:
+            try:
+                voltage = float(self.voltage_v)
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"{self.name}: voltage_v must be a number") from error
+            if voltage <= 0:
+                raise ValueError(f"{self.name}: voltage_v must be positive")
+            object.__setattr__(self, "voltage_v", voltage)
+        if self.purpose not in POWER_DOMAIN_PURPOSES:
+            raise ValueError(
+                f"{self.name}: purpose must be one of {sorted(POWER_DOMAIN_PURPOSES)}"
+            )
+        if self.body_bias not in BODY_BIAS_MODES:
+            raise ValueError(
+                f"{self.name}: body_bias must be one of {sorted(BODY_BIAS_MODES)}"
+            )
+
+
+@dataclass(frozen=True)
 class MacroDefinition:
     """Facts and view interfaces for one reusable hard IP."""
 
@@ -134,6 +175,7 @@ class MacroDefinition:
     characterization: dict | None = None
     electrical: dict = field(default_factory=dict)
     provenance: dict = field(default_factory=dict)
+    power_domains: tuple[PowerDomain, ...] = ()
 
     def __post_init__(self):
         for field_name in ("name", "cell", "gds_cell", "pdk"):
@@ -171,6 +213,32 @@ class MacroDefinition:
                 domain = domains.setdefault(
                     pin.supply_domain, {"supply": [], "ground": [], "body": []})
                 domain["body" if is_body_bias_pin(pin) else pin.electrical_type].append(pin.name)
+        object.__setattr__(self, "power_domains", tuple(self.power_domains or ()))
+        declared = {domain.name: domain for domain in self.power_domains}
+        if len(declared) != len(self.power_domains):
+            raise ValueError(f"{self.name}: duplicate power domain declarations")
+        if declared:
+            undeclared = sorted(set(domains) - set(declared))
+            if undeclared:
+                raise ValueError(
+                    f"{self.name}: pins use undeclared power domain(s) {undeclared}"
+                )
+            for name, domain in declared.items():
+                pins_by_role = domains.get(name)
+                if pins_by_role is None:
+                    raise ValueError(f"{self.name}: power domain {name!r} declares no pins")
+                has_body = bool(pins_by_role["body"])
+                if domain.body_bias == "separate" and not has_body:
+                    raise ValueError(
+                        f"{self.name}: power domain {name!r} declares a separate body bias but "
+                        f"has no body/bulk pin"
+                    )
+                if domain.body_bias == "none" and has_body:
+                    raise ValueError(
+                        f"{self.name}: power domain {name!r} has a body/bulk pin but declares "
+                        f"body_bias='none'"
+                    )
+
         for domain, pins_by_role in domains.items():
             # A hard macro such as an SRAM legitimately has several supplies
             # (VDD!/VDDARRAY!) and body-bias pins; what it may not have is a

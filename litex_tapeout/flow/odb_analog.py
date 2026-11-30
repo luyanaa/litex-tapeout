@@ -231,7 +231,8 @@ def _collect_contracts(instances):
             if pin.electrical_type in {"supply", "ground"}:
                 role = "body" if is_body_bias_pin(pin) else pin.electrical_type
                 domains.setdefault((instance.name, pin.supply_domain),
-                                   {"supply": [], "ground": [], "body": []})[role].append(
+                                   {"supply": [], "ground": [], "body": [],
+                                    "macro": instance.macro})[role].append(
                                        (pin.name, net.name))
     for domain, pins_by_role in domains.items():
         supply_nets = {net for _, net in pins_by_role["supply"]}
@@ -258,6 +259,14 @@ def _collect_contracts(instances):
                 raise ValueError(
                     f"distinct supply domains {left_domain!r} and {right_domain!r} share "
                     f"supply net(s) {sorted(shared)}"
+                )
+            left_ground = {net for _, net in left["ground"]}
+            right_ground = {net for _, net in right["ground"]}
+            shared_ground = left_ground & right_ground
+            if shared_ground and not _ground_may_be_shared(left_domain, right_domain, domains):
+                raise ValueError(
+                    f"distinct supply domains {left_domain!r} and {right_domain!r} share "
+                    f"ground net(s) {sorted(shared_ground)} without declaring shared_ground"
                 )
 
     result = {}
@@ -307,6 +316,34 @@ def _validate_route_schema(net_name, route):
         validate_route_schema(net_name, route)
     except AnalogTopologyError as error:
         raise ValueError(str(error)) from None
+
+
+def _declared_domain(macro, instance_name, domain_name):
+    for domain in getattr(macro, "power_domains", ()):
+        if domain.name == domain_name:
+            return domain
+    return None
+
+
+def _ground_may_be_shared(left_domain, right_domain, domains):
+    """A shared ground needs at least one domain to declare it.
+
+    Macros without a ``power_domains`` declaration keep the historical
+    permissive behaviour; once the contract is declared, sharing a ground is an
+    explicit decision rather than an accident.
+    """
+    declared = {}
+    for (instance_name, domain_name), pins_by_role in domains.items():
+        declared[(instance_name, domain_name)] = pins_by_role
+    for domain_key in (left_domain, right_domain):
+        pins_by_role = declared.get(domain_key) or {}
+        macro = pins_by_role.get("macro")
+        domain = _declared_domain(macro, domain_key[0], domain_key[1]) if macro else None
+        if domain is not None and domain.shared_ground:
+            return True
+        if domain is None and macro is not None and not getattr(macro, "power_domains", ()):
+            return True  # no declaration at all: keep the old permissive rule
+    return False
 
 
 def _validate_actual_instances(block, instances):
