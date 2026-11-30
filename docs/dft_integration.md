@@ -29,6 +29,33 @@ sg13g2 mapping 里有 `dfbbp_1` 一项，照抄到这个库会产生一个指向
 `scan_mapping()` 只在**两侧都存在**时生成配对，并把缺口记录在
 `missing_scan_cells`，测试会断言这条规则。
 
+### 1.1 `dfbbp_1` 能不能从 sg13g2 移植过来？——donor 里也没有
+
+donor 确认是 `ihp-sg13g2`（同一份 ciel revision 里就有，`libs.ref/sg13g2_stdcell`）。
+逐个 view 读过之后的结论是：**没有东西可移植**，因为 sg13g2 同样没有普通
+`dfbbp_1`。`litex_tapeout/flow/cell_port.py`（`tests/test_cell_port.py` 覆盖）：
+
+| 事实 | 证据 |
+|---|---|
+| 两个库各 84 个 cell（LEF），集合完全相同 | `compare()` → `donor_only == target_only == ()`，common 84 |
+| 两个库的 LEF / Liberty / CDL 视图互相一致 | `view_gaps() == {}`；唯一被跳过的 MACRO 记录是 `CatenaDesignType` |
+| 时序单元清单相同（17 个，含 `sdfbbp_1`） | `sequential_inventory()` 两侧相等；两库都**没有** `dfbbp_1` |
+| `sdfbbp_1` 的 LEF 引脚在两侧完全相同 | `RESET_B/SET_B/SCD/SCE/CLK/D/Q/Q_N` 等逐项相等 |
+
+也就是说 `dfbbp_1` 是**整个家族**都没有的单元（`dfrbp/dfrbpq` 有、`b` 变体只有扫描
+版），不是 cmos5l 单独缺；HBT / BEOL 的差异在这件事上不起作用。剩下的三条合法路径
+（`dfbbp_1_verdict()["routes"]`）：
+
+1. 需要「带 async set + reset 的触发器」时直接用 `sdfbbp_1`，把 `SCE=0`、`SCD=0`
+   把扫描 mux 关掉——现有综合网表本来就只出现 `sg13cmos5l_sdfbbp_1`
+   （`flow/ihp130/vexriscv/runs/.../06-yosys-synthesis/vexriscv.nl.v.json`），
+   所以这并不是新做法，只是把既有事实写清楚；
+2. 真的要在 CMOS5L 上做一颗 `dfbbp_1`（= `sdfbbp_1` 去掉扫描 mux），那是版图工作：
+   需要在 CMOS5L 的金属栈上重画并过 DRC/LVS/PEX。**引脚相同 ≠ 版图可直接复制**，
+   sg13g2 的 GDS 不能字节拷贝（BEOL 不同）；
+3. 向库维护方提需求。在这三条落地之前，它必须留在 `missing_scan_cells` 里，
+   而不是变成 mapping 表的一行。
+
 ## 2. SRAM macro 与 `-macro`（2.3）
 
 `sdff_cut` 有 `-macro`，但 `librelane_plugin_difetto` 没有把 instance 列表传下去。
