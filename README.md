@@ -87,6 +87,87 @@ partially dropped image cannot pass.  `tests/test_rom_lowering.py` includes
 negative controls: flipping one word in the emitted RTL is rejected at the
 exact address, and feeding a corrupted image makes the SAT proof fail.
 
+## Booting without a ROM macro: SPI-flash XIP and a hardware SRAM loader
+
+There is no ROM macro in IHP SG13G2, so code arrives from outside the die.
+`examples/gen_litespi_soc.py` builds a VexRiscv SoC with both mechanisms:
+
+**(A) External SPI flash, memory mapped (LiteSPI XIP).** `LiteSPI` from
+litex-hub/litespi (pinned under `deps/litespi`) is instantiated with
+`with_mmap=True` and its Wishbone slave is placed at the CPU reset vector, so
+instruction fetches read the flash directly:
+
+| Property | Value |
+| --- | --- |
+| flash part / pads | `GD25Q16` (2 MiB), `READ_1_1_1`, x1 pads |
+| region | `0x00000000`, `rx` — the reset vector, no integrated ROM |
+| PHY | `LiteSPIPHY(device="generic")`, SDR, `default_divisor=4` (SCK = sys/4) |
+| programming | `with_master=True` (LiteSPI register interface, flash CSRs) |
+| mmap writes | disabled (`with_mmap_write=False`); program through the master |
+
+The MMAP core keeps chip select asserted across sequential words, and the
+whole image is `synth`-clean: `tests/test_litespi_soc.py` checks the mapped
+region, the reset vector tie-off, that no `u_rom` or `$readmemh` survives, and
+that Yosys keeps the IHP SRAM macro through `synth -top litespi`.
+
+**(B) A hardware SRAM loader over a byte stream.** `WishboneStreamLoader`
+(`litex_tapeout/ip/loader.py`) is a Wishbone *classic master* driven by a byte
+stream.  In the SoC a dedicated `RS232PHY` (the LiteX UART core that the
+standalone LiteUART project wraps) feeds it, so a host can fill the SRAM macro
+with no CPU, firmware, or `litex_server`:
+
+```
+host -> loader   0xA5 | cmd | adr[3:0] | data[3:0]      (10 bytes, LE)
+loader -> host   0x5A | status | [data[3:0]]            (2 or 6 bytes)
+cmd = 0x01 WRITE, 0x02 READ     status = 0x06 ACK, 0x15 ERR
+adr = word address (driven on bus.adr unchanged)
+```
+
+Three properties are deliberate rather than incidental, and each one is covered
+by a test in `sim/loader/`:
+
+- **Reply FIFO (`REPLY_FIFO_DEPTH = 8`).**  Replies pass through a synchronous
+  FIFO.  Without it, an ACK produced while the host was not sampling was
+  silently dropped; with it a host may pipeline frames, and once the FIFO is
+  full the loader backpressures the byte stream instead of losing a reply.
+- **Frame abort (`flush`).**  A transport window boundary is a frame boundary:
+  the SPI front-end pulses `flush` on chip-select assert, so a master that
+  aborted a frame mid-way cannot leave the loader waiting for the rest of it.
+  An in-flight transaction is cancelled by dropping CYC/STB, which the SRAM
+  adapter already treats as a CYC abort (no write, no ACK).
+- **No `read_only` lie.**  The loader reports `0x15 ERR` when the slave answers
+  with ERR (a write into a read-only region), instead of ACKing a write that
+  never happened.
+
+The byte stream has two front-ends: plain stream ports (UART PHY) and
+`SPISlaveByteStream`, a mode-0 SPI slave.  For SPI, a chip-select window is
+either a *command* window or a *reply* window — it is a reply window only when
+a reply byte is already pending at chip-select assert, otherwise the last
+falling SCLK edge of a command window would consume a byte the master never
+clocks out.
+
+`sim/loader/` runs both front-ends against the official IHP
+`RM_IHPSG13_1P_1024x32_c2_bm_bist` model through `WishboneSRAM`, so a pass means
+byte framing, Wishbone master, adapter, macro, and read-back all agree:
+
+```
+.venv/bin/python sim/loader/run_loader_tb.py            # stream + spi
+```
+
+Covered: write/read-back of a word pattern, 30 random transactions against a
+dict scoreboard, resynchronisation after line noise, an unknown command that
+must not touch the bus, pipelined frames with concurrent reply draining, reply
+FIFO backpressure (a full FIFO rejects the next frame instead of dropping an
+ACK), a reset in the middle of a frame, and pin-level SPI writes/reads plus
+chip-select framing.  Modes that do not apply are marked `skipped`, and the
+runner fails on an empty or all-skipped run.
+
+Still open, and the next step for this path: a pin-level XIP *simulation* that
+drives `LiteSPINORFlashModel` through the real PHY and checks instruction
+fetches word by word (today XIP is verified structurally and by synthesis), and
+memory-mapped boot of the loader (a `flush`-free host-side `litex_server`
+protocol) so the SRAM image and the XIP image share one transport.
+
 ## Mixed-signal core integration
 
 The default `core` target uses `ihp-sg13cmos5l`: a real LiteX CSR peripheral
