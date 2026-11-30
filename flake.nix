@@ -39,6 +39,23 @@
         difetto.overlays.default
       ]);
 
+    # `yosys-difetto` is the plugin (`share/yosys/plugins/difetto.so`), not a
+    # yosys binary: the plugin has to match the yosys that loads it, and the
+    # system yosys does not (undefined symbol: Yosys::Pass::formatted_help()).
+    # Joining the two derivations in one prefix is what nixpkgs expects for a
+    # yosys plugin, and it needs neither LibreLane nor OpenROAD -- so this is the
+    # cheap way to run `sdff_cut` (minutes, not a patched-OpenROAD rebuild).
+    # It reuses difetto's whole overlay because the plugin's derivation needs
+    # `quaigh` and friends from it; that overlay also patches OpenROAD, but a
+    # shell that only names yosys never builds it, so the cheap path stays cheap.
+    mkYosys = system: let
+      pkgs = mkPkgs system;
+    in
+      pkgs.symlinkJoin {
+        name = "yosys-difetto";
+        paths = [pkgs.yosys pkgs.yosys-difetto];
+      };
+
     mkShell = system: let
       pkgs = mkPkgs system;
     in
@@ -55,8 +72,14 @@
         librelane-plugins = ps: with ps; [librelane-plugin-difetto];
       };
   in {
-    devShells = nix-eda.forAllSystems (system: {
+    devShells = nix-eda.forAllSystems (system: let
+      pkgs = mkPkgs system;
+    in {
       default = mkShell system;
+      # only what `sdff_cut` needs: a matching yosys with the plugin
+      cut = pkgs.mkShell {
+        packages = [(mkYosys system) pkgs.python3];
+      };
     });
 
     # The two artefacts worth naming individually: the Yosys that has `sdff_cut`
@@ -66,6 +89,8 @@
       pkgs = mkPkgs system;
     in {
       inherit (pkgs) yosys-difetto;
+      # yosys with the plugin in one prefix: what actually runs the pass
+      yosys-difetto-bin = mkYosys system;
     });
 
     formatter = nix-eda.forAllSystems (system:

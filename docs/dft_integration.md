@@ -293,9 +293,20 @@ nix --extra-experimental-features "nix-command flakes" develop . -c librelane fl
 唯一描述，这正是"反向组合"想达到的效果。
 
 成本提醒：`difetto.overlays.default` 会给 OpenROAD 打 scan-optimisation 补丁，
-而补丁过的 openroad 必须**从源码重建**，所以进完整 shell 比只取 yosys 贵得多。
-只做 `sdff_cut` 时走 `nix build .#yosys-difetto`（`packages` 里已经单独导出）即可，
-不需要等 OpenROAD 编完。
+而补丁过的 openroad 必须**从源码重建**，所以进完整 shell（`.#default`）比只取 yosys
+贵得多。只做 `sdff_cut` 用另一个 shell：
+
+```bash
+nix --extra-experimental-features "nix-command flakes" develop .#cut   # yosys + 插件，秒级
+nix build .#yosys-difetto-bin                                          # 同上，作为产物
+```
+
+`.#cut` 与 `packages.yosys-difetto-bin` 都是 `symlinkJoin [yosys yosys-difetto]`。
+这一步是必要的：`yosys-difetto` 产物里**只有插件**
+（`share/yosys/plugins/difetto.so`），没有 yosys 可执行文件；而用系统 yosys 加载它会
+直接 ABI 失败（`undefined symbol: _ZN5Yosys4Pass14formatted_helpEv`），
+因为插件是按 nixpkgs 里那个 yosys 编的。把两者合并到同一个 prefix 后，yosys 会在
+自己的 datadir 下找到插件，不再需要 `-m`。
 
 已实测：`nix eval .#devShells.x86_64-linux.default.drvPath` 成功（EXIT=0，返回一个
 `devshell.drv`），说明组合可求值；真正进 shell 需要构建 yosys-difetto/pyo3 这一大坨
