@@ -19,7 +19,14 @@ Frame format (all multi-byte fields little endian)::
 ``cmd`` is ``CMD_WRITE`` (0x01) or ``CMD_READ`` (0x02); ``adr`` is a **word**
 address, i.e. it is driven on ``bus.adr`` unchanged, matching a LiteX
 ``wishbone.Interface(addressing="word")`` slave such as
-:class:`litex_tapeout.ip.ihp_sram.WishboneSRAM`.  ``data`` is ignored for a
+:class:`litex_tapeout.ip.ihp_sram.WishboneSRAM`.
+
+The frame carries four address bytes, but a LiteX 32-bit byte address space is a
+30-bit *word* address, so the top two bits of the fourth byte must be zero.  All
+four bytes are loaded (a 24-bit load would silently wrap a real SRAM base such as
+``0x10000000`` byte = ``0x04000000`` word back onto address 0), and a frame whose
+padding bits are set, or whose word address exceeds ``adr_limit``, is answered
+with ``STATUS_ERR`` and **no** bus transaction instead of being truncated.  ``data`` is ignored for a
 read.  ``status`` is ``STATUS_ACK`` (0x06) or ``STATUS_ERR`` (0x15, e.g. a
 write into a read-only region); a read returns its data after the status byte.
 
@@ -76,11 +83,21 @@ class WishboneStreamLoader(Module):
         is what ``WishboneSRAM`` also expects (the SRAM is not written).
     """
 
-    def __init__(self, bus, rst=None, flush=None):
+    def __init__(self, bus, rst=None, flush=None, adr_limit=None):
         self.bus = bus
         # Frame abort input: created here so callers can always drive it, even
         # if the transport needs no abort (tie it to 0).
         self.flush = flush = Signal() if flush is None else flush
+        #: Highest word address the loader may touch.  Driving this from the SoC
+        #: (e.g. the SRAM aperture, or 0 while the CPU owns the bus) is the
+        #: access-control point; a lower value than the bus width rejects a frame
+        #: with STATUS_ERR instead of performing it.
+        self.adr_limit = adr_limit = Signal(len(bus.adr),
+                                            reset=(2 ** len(bus.adr) - 1)
+                                            if adr_limit is None else adr_limit)
+        #: High while a frame is being executed, so the SoC can hold the CPU and
+        #: keep other masters off the bus.
+        self.loader_active = Signal()
         self.source = stream.Endpoint([("data", 8)])  # host -> loader
         self.sink = stream.Endpoint([("data", 8)])    # loader -> host
 
@@ -96,6 +113,7 @@ class WishboneStreamLoader(Module):
         wdata = Signal(len(bus.dat_w))
         rdata = Signal(len(bus.dat_r))
         status = Signal(8, reset=STATUS_ACK)
+        err_frame = Signal()
         self.ridx = ridx = Signal(3)
         cyc = Signal()
         stb = Signal()
@@ -135,7 +153,9 @@ class WishboneStreamLoader(Module):
             self.reply_fifo.sink.data.eq(reply_byte),
         ]
 
-        last = Mux(cmd == CMD_READ, 5, 1)
+        last = Mux(err_frame, 1, Mux(cmd == CMD_READ, 5, 1))
+        adr_bytes = (len(adr) + 7) // 8
+        pad_bits = adr_bytes * 8 - len(adr)
 
         body = []
         body.append(Case(state, {
@@ -159,11 +179,23 @@ class WishboneStreamLoader(Module):
             _ADR: [
                 If(self.source.valid & self.source.ready,
                     Case(cnt, {
-                        **{i: adr[8 * i:8 * (i + 1)].eq(self.source.data)
-                           for i in range(min(4, len(adr) // 8))},
+                        # One byte per cycle for the whole address, including the
+                        # short last byte: a 30-bit word address needs four frame
+                        # bytes and the top two bits of the fourth belong to the
+                        # bus width, not to the address.
+                        **{i: adr[8 * i:8 * i + min(8, len(adr) - 8 * i)].eq(
+                            self.source.data[0:min(8, len(adr) - 8 * i)])
+                           for i in range(adr_bytes)},
                         "default": [adr.eq(adr)],
                     }),
-                    If(cnt == 3,
+                    # A truncated address is a wrong transaction, not a wrapped
+                    # one: latch the error and let the frame finish (the data
+                    # bytes still have to be consumed to keep the stream in sync).
+                    If((cnt == adr_bytes - 1) & (pad_bits > 0) &
+                       (self.source.data[8 - pad_bits:8] != 0),
+                        err_frame.eq(1),
+                    ),
+                    If(cnt == adr_bytes - 1,
                         cnt.eq(0),
                         state.eq(_DAT),
                     ).Else(
@@ -179,10 +211,19 @@ class WishboneStreamLoader(Module):
                     }),
                     If(cnt == 3,
                         cnt.eq(0),
-                        we.eq(cmd == CMD_WRITE),
-                        cyc.eq(1),
-                        stb.eq(1),
-                        state.eq(_WB),
+                        If(err_frame | (adr > adr_limit),
+                            # Refuse before touching the bus: an out-of-window or
+                            # truncated address must not become a transaction.
+                            err_frame.eq(1),
+                            status.eq(STATUS_ERR),
+                            ridx.eq(0),
+                            state.eq(_REPLY),
+                        ).Else(
+                            we.eq(cmd == CMD_WRITE),
+                            cyc.eq(1),
+                            stb.eq(1),
+                            state.eq(_WB),
+                        ),
                     ).Else(
                         cnt.eq(cnt + 1),
                     ),
@@ -218,12 +259,16 @@ class WishboneStreamLoader(Module):
         # come last so they win over the state transition of the Case.
         body.append(If(flush,
             state.eq(_IDLE), cyc.eq(0), stb.eq(0), we.eq(0),
-            cnt.eq(0), ridx.eq(0)))
+            cnt.eq(0), ridx.eq(0), err_frame.eq(0)))
         if rst is not None:
             body.append(If(rst,
                 state.eq(_IDLE), cyc.eq(0), stb.eq(0), we.eq(0),
-                cnt.eq(0), ridx.eq(0)))
+                cnt.eq(0), ridx.eq(0), err_frame.eq(0)))
         self.sync += body
+
+        # err_frame is cleared as soon as the frame that set it finishes.
+        self.sync += If(state == _IDLE, err_frame.eq(0))
+        self.comb += self.loader_active.eq(state != _IDLE)
 
 
 class SPISlaveByteStream(Module):

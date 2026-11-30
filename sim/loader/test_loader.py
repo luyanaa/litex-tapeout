@@ -317,6 +317,56 @@ async def stream_reply_backpressure(dut):
     assert value == 0xDEAD0000
 
 
+@cocotb.test(skip=(MODE != "stream"))
+async def stream_full_address_reaches_the_bus(dut):
+    """All four address bytes must reach the bus, not just the low three.
+
+    A LiteX 32-bit byte address space is a 30-bit word address.  Loading only
+    24 bits would wrap a real SRAM aperture such as 0x10000000 byte
+    (0x04000000 word) back onto address 0 and still answer ACK, which looks like
+    a passing loader from the outside.
+    """
+    await reset_dut(dut)
+    adr = 0x04000000
+    status = await deadline(wb_write(dut, adr, 0x5EED1234))
+    assert status == STATUS_ACK, f"write status {status:#04x}"
+    assert int(dut.obs_adr.value) == adr, f"bus adr {int(dut.obs_adr.value):#010x} != {adr:#010x}"
+
+
+@cocotb.test(skip=(MODE != "stream"))
+async def stream_truncated_address_is_refused(dut):
+    """An address above the 30-bit word space must be refused, not truncated."""
+    await reset_dut(dut)
+    adr = 0x40000000  # bit 30 set: not representable in 30-bit word space
+    await deadline(send_bytes(dut, frame(CMD_READ, adr)))
+    # an error reply is two bytes (sync, status); the data bytes are not sent
+    reply = await deadline(recv_bytes(dut, 2))
+    assert reply[0] == STATUS_SYNC, f"bad reply sync: {reply[0]:#04x}"
+    assert reply[1] == STATUS_ERR, f"expected STATUS_ERR, got {reply[1]:#04x}"
+    assert int(dut.obs_cyc.value) == 0, "a refused frame must not reach the bus"
+
+
+@cocotb.test(skip=(MODE != "window"))
+async def window_write_and_read_back(dut):
+    await reset_dut(dut)
+    dut.out_ready.value = 1
+    status = await deadline(wb_write(dut, 0x10, 0xCAFEF00D))
+    assert status == STATUS_ACK, f"write status {status:#04x}"
+    status, value = await deadline(wb_read(dut, 0x10))
+    assert status == STATUS_ACK, f"read status {status:#04x}"
+    assert value == 0xCAFEF00D, f"{value:#010x}"
+
+
+@cocotb.test(skip=(MODE != "window"))
+async def window_outside_the_limit_is_refused(dut):
+    """adr_limit is the loader's access-control point; outside it, no transaction."""
+    await reset_dut(dut)
+    dut.out_ready.value = 1
+    status = await deadline(wb_write(dut, 0x200, 0xFFFFFFFF))
+    assert status == STATUS_ERR, f"expected STATUS_ERR, got {status:#04x}"
+    assert int(dut.obs_cyc.value) == 0, "an out-of-window frame must not reach the bus"
+
+
 @cocotb.test(skip=(MODE != "spi"))
 async def spi_write_readback(dut):
     """Write and read back words over real SPI pins, CS framed per frame."""

@@ -54,6 +54,10 @@ def check_results(results_xml):
     skipped = [c for c in cases if c.find("skipped") is not None]
     print(f"  {len(cases)} testcases: {len(cases) - len(failed) - len(skipped)} passed, "
           f"{len(skipped)} skipped, {len(failed)} failed (results: {results_xml})")
+    if not any(c.find("skipped") is None for c in cases):
+        # Every testcase skipped means nothing was verified; an all-skip run must
+        # never be reported as a pass.
+        raise RuntimeError(f"every cocotb testcase was skipped; see {results_xml}")
     if failed:
         for case in failed:
             print(f"  FAILED: {case.get('classname')}.{case.get('name')}")

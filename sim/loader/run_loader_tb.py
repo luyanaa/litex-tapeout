@@ -60,6 +60,8 @@ def check_results(results_xml):
 MODES = {
     "stream": {"toplevel": "loader_stream_harness", "env": {"LOADER_TB_MODE": "stream"}},
     "spi": {"toplevel": "loader_spi_harness", "env": {"LOADER_TB_MODE": "spi"}},
+    "window": {"toplevel": "loader_window_harness",
+               "env": {"LOADER_TB_MODE": "window"}},
 }
 
 

@@ -37,25 +37,29 @@ def _wire(master_bus, slave_bus):
 
 
 class _LoaderBase(Module):
-    def __init__(self):
+    def __init__(self, *, adr_limit=None):
         self.clock_domains.cd_sys = ClockDomain()
         rst = self.cd_sys.rst
         self.bus = wishbone.Interface(data_width=32, address_width=32, addressing="word")
         self.flush = Signal()  # driven by the SPI front-end, 0 for the stream port
-        self.submodules.loader = WishboneStreamLoader(self.bus, rst=rst, flush=self.flush)
+        self.submodules.loader = WishboneStreamLoader(self.bus, rst=rst, flush=self.flush,
+                                                      adr_limit=adr_limit)
         self.submodules.sram = WishboneSRAM(instance="u_sram", read_only=False, rst=rst)
         self.comb += _wire(self.bus, self.sram.bus)
 
 
 class LoaderStreamHarness(_LoaderBase):
-    def __init__(self):
-        _LoaderBase.__init__(self)
+    def __init__(self, *, adr_limit=None):
+        _LoaderBase.__init__(self, adr_limit=adr_limit)
         # Observation ports: the loader FSM state and the Wishbone handshake,
         # so a failing cocotb test can report where the transaction stopped.
         self.obs_state = Signal(3)
         self.obs_ridx = Signal(3)
         self.obs_cyc = Signal()
         self.obs_ack = Signal()
+        # The word address the loader actually drove: the only way to prove that
+        # all four frame address bytes reached the bus instead of wrapping.
+        self.obs_adr = Signal(32)
         self.in_valid = Signal()
         self.in_data = Signal(8)
         self.in_ready = Signal()
@@ -73,6 +77,7 @@ class LoaderStreamHarness(_LoaderBase):
             self.obs_ridx.eq(self.loader.ridx),
             self.obs_cyc.eq(self.bus.cyc),
             self.obs_ack.eq(self.bus.ack),
+            self.obs_adr.eq(self.bus.adr),
         ]
 
 
@@ -101,13 +106,16 @@ class LoaderSPIHarness(_LoaderBase):
 
 def harness_verilog(kind, build_dir=None):
     """Elaborate a loader harness and write <build_dir>/<toplevel>.v."""
-    if kind == "stream":
-        harness = LoaderStreamHarness()
-        name = "loader_stream_harness"
+    if kind in ("stream", "window"):
+        # "window" is the same toplevel with the loader's address limit driven
+        # down, so the access-control path is exercised through real RTL.
+        harness = LoaderStreamHarness(adr_limit=0x100 if kind == "window" else None)
+        name = "loader_stream_harness" if kind == "stream" else "loader_window_harness"
         ios = {harness.cd_sys.clk, harness.cd_sys.rst,
                harness.in_valid, harness.in_data, harness.in_ready,
                harness.out_valid, harness.out_data, harness.out_ready,
-               harness.obs_state, harness.obs_ridx, harness.obs_cyc, harness.obs_ack}
+               harness.obs_state, harness.obs_ridx, harness.obs_cyc, harness.obs_ack,
+               harness.obs_adr}
     elif kind == "spi":
         harness = LoaderSPIHarness()
         name = "loader_spi_harness"

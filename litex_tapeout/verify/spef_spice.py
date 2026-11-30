@@ -1,27 +1,33 @@
-"""Lower a real SPEF interconnect network into a SPICE subcircuit.
+"""Lower a boundary SPEF into SPICE, keeping the cross-net coupling real.
 
-``boundary.py`` already selects the boundary SPEF and proves that the extracted
-R/C network connects the actual terminals.  That file is still not something a
-simulator can use: it is SPEF.  This module converts it without throwing the
-topology away -- total R and total C are not enough, because the point of using
-extracted parasitics is to keep *which* node couples to *which* node (reference
-kickback, RC delay, and coupling into the reference all depend on it).
+``boundary.py`` already selects the boundary SPEF and proves the extracted R/C
+network connects the actual terminals.  This module turns that file into
+something a simulator can use, without throwing the topology away.
 
-What is handled explicitly:
+**One subcircuit for the whole selection, not one per net.**  A coupling
+capacitor joins a node of one net to a node of another; if each net became its
+own ``.subckt``, both sides would be *local* nodes of different scopes and no
+electrical connection would exist at all, while the report would still claim the
+coupling had been preserved.  So every selected net is emitted into a single
+``analog_interconnect`` subcircuit with globally unique node names, and coupling
+between two selected nets becomes a real two-node capacitor.
 
-* units (``*R_UNIT``/``*C_UNIT``, ``1 OHM``/``1 KOHM``, ``1 PF``/``1 FF``),
+Handled explicitly, each with a failure mode instead of a silent approximation:
+
+* units (``*R_UNIT``/``*C_UNIT``; ``1 OHM``/``1 KOHM``, ``1 PF``/``1 FF``),
 * ``*NAME_MAP`` indirection and the ``*DELIMITER`` in terminal names,
 * ground capacitors (one node) versus coupling capacitors (two nodes),
-* coupling to a node of another *lowered* net (kept exact, one node per net),
-* coupling to a net that is not part of the simulation (folded onto the ground
-  node and counted in the report, never silently dropped),
-* duplicate coupling entries, which some writers emit once per net,
-* macro-internal device PEX, which is *not* part of this network: the caller
-  passes ``exclude_instances`` and the report states what was excluded so the
-  same capacitance is not counted twice.
-
-The output is one ``.subckt`` per net, with the terminals as ports, so it can be
-combined with per-macro PEX netlists and driven from a testbench.
+* coupling to a selected net: exact, both nodes in one scope,
+* coupling to a net that is *not* selected: folded onto ``foreign_ground`` and
+  listed, never silently dropped,
+* duplicate records of the same coupling (some writers emit one per net) are
+  dropped and listed, while several capacitors on the same pair with different
+  values are kept -- those are genuine parallel capacitance,
+* negative R or C: refused, because an extracted network cannot have them and a
+  negative element usually means a mis-parsed table,
+* node-name collisions after sanitising: renamed deterministically and reported,
+* macro-internal device PEX: ``exclude_instances`` refuses it, so the same
+  capacitance is not counted twice.
 """
 
 from __future__ import annotations
@@ -34,71 +40,34 @@ from pathlib import Path
 _RESISTANCE_SCALE = {"OHM": 1.0, "KOHM": 1e3, "MOHM": 1e6, "MEGAOHM": 1e6}
 _CAPACITANCE_SCALE = {"PF": 1e-12, "FF": 1e-15, "NF": 1e-9, "UF": 1e-6}
 
+DEFAULT_SUBCKT = "analog_interconnect"
+
 
 class SpefSpiceError(ValueError):
     """The SPEF cannot be lowered into a faithful SPICE network."""
 
 
 @dataclass
-class NetNetwork:
-    """One lowered net: namespaced nodes, resistors and capacitors."""
+class NetSummary:
+    """What one SPEF net contributed to the interconnect."""
 
     name: str
-    subckt: str
     ports: list = field(default_factory=list)
-    resistors: list = field(default_factory=list)   # (node_a, node_b, value_ohm)
-    capacitors: list = field(default_factory=list)  # (node_a, node_b|None, farads)
-    nodes: set = field(default_factory=set)
-
-    def to_spice(self, ground):
-        def resistor_name(index):
-            return f"R{index}"
-
-        def capacitor_name(index):
-            return f"C{index}"
-
-        lines = [f".subckt {self.subckt} {' '.join(self.ports)}"]
-        for index, (left, right, value) in enumerate(self.resistors, start=1):
-            lines.append(f"{resistor_name(index)} {left} {right} {value:.6e}")
-        for index, (left, right, value) in enumerate(self.capacitors, start=1):
-            if right is None:
-                lines.append(f"{capacitor_name(index)} {left} {ground} {value:.6e}")
-            else:
-                lines.append(f"{capacitor_name(index)} {left} {right} {value:.6e}")
-        lines.append(".ends")
-        return lines
-
-    def total_resistance(self):
-        return sum(value for _, _, value in self.resistors)
-
-    def total_capacitance(self):
-        # A coupling capacitor is written once per pair; count it once.
-        seen = set()
-        total = 0.0
-        for left, right, value in self.capacitors:
-            key = (frozenset((left, right or "")), value)
-            if key in seen:
-                continue
-            seen.add(key)
-            total += value
-        return total
+    resistors: int = 0
+    capacitors: int = 0
+    total_resistance_ohm: float = 0.0
+    total_capacitance_f: float = 0.0
 
 
-def lower(spef, output, *, nets=None, ground="0", subckt_prefix="", foreign_ground=None,
-          exclude_instances=()):
-    """Convert a boundary SPEF into SPICE subcircuits and a JSON-ready report.
-
-    ``nets`` restricts the lowering to those SPEF nets (``None`` lowers all of
-    them).  ``foreign_ground`` overrides the node used for coupling capacitors
-    whose far end belongs to a net that is not lowered; by default that node is
-    the declared ``ground``.
-    """
+def lower(spef, output, *, nets=None, ground="0", subckt=DEFAULT_SUBCKT,
+          foreign_ground=None, exclude_instances=()):
+    """Convert a boundary SPEF into one SPICE subcircuit plus a report."""
     spef = Path(spef)
     text = spef.read_text(encoding="utf-8")
     units = _units(text)
     delimiter = _delimiter(text)
     name_map = _name_map(text)
-    ground_node = ground if foreign_ground is None else foreign_ground
+    foreign_node = ground if foreign_ground is None else foreign_ground
 
     def expand(name):
         name = name.strip()
@@ -111,8 +80,6 @@ def lower(spef, output, *, nets=None, ground="0", subckt_prefix="", foreign_grou
 
     requested = None if nets is None else {expand(name) for name in nets}
     excluded = {expand(name) for name in exclude_instances}
-    # Every net declared in the file, so a coupling node can be attributed to
-    # the net that owns it instead of guessing from the delimiter.
     declared = sorted({expand(match.group(1))
                        for match in re.finditer(r"^\*D_NET\s+(\S+)", text, re.MULTILINE)},
                       key=len, reverse=True)
@@ -123,158 +90,206 @@ def lower(spef, output, *, nets=None, ground="0", subckt_prefix="", foreign_grou
                 return candidate
         return None
 
-    networks = {}
-    coupling_folded = []
-    coupling_exact = []
-    coupling_duplicates = []
-    seen_coupling = set()
+    # -- global node registry ------------------------------------------------
+    nodes = {}          # global name -> (net, raw)
+    renamed = []
+
+    def node(net, raw, owner):
+        expanded = expand(raw)
+        if any(expanded == prefix or expanded.startswith(prefix + delimiter)
+               for prefix in excluded):
+            raise SpefSpiceError(
+                f"{owner}: node {expanded} belongs to excluded instance(s) {sorted(excluded)}; "
+                f"macro-internal PEX must not be lowered twice")
+        base = f"{_sanitize(net)}__{_sanitize(expanded)}"
+        candidate, suffix = base, 1
+        while candidate in nodes and nodes[candidate] != (net, expanded):
+            suffix += 1
+            candidate = f"{base}_{suffix}"
+        if candidate != base:
+            renamed.append({"requested": base, "assigned": candidate,
+                            "net": net, "node": expanded})
+        nodes[candidate] = (net, expanded)
+        return candidate
+
+    summaries = {}
+    resistors, capacitors = [], []
+    coupling_exact, coupling_folded = [], []
+    duplicates, parallel = [], []
+    seen_coupling = {}
+    seen_passive = set()
+
     for block in re.finditer(r"^\*D_NET\s+(\S+)\s+(\S+)[^\n]*\n(.*?)^\*END\s*$",
                              text, re.M | re.DOTALL):
         name = expand(block.group(1))
         if requested is not None and name not in requested:
             continue
+        begin = block.start(3)
         body = block.group(3)
-        # SPEF net bodies are line-oriented sections; only the section header
-        # starts with '*', the entries are "index value..." lines.
-        sections = {}
-        current = None
-        for line in body.splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if stripped.startswith("*"):
-                head = stripped.split(None, 1)[0][1:].upper()
-                if head in ("CONN", "CAP", "RES", "INDUC", "POWER", "GROUND"):
-                    current = head
-                    sections.setdefault(current, [])
-                elif current == "CONN" and head in ("P", "I", "C", "N"):
-                    # "*P" / "*I" / "*C" / "*N" are *CONN entries, not sections.
-                    sections["CONN"].append(stripped)
-                continue
-            if current is not None:
-                sections[current].append(stripped)
+        sections = _sections(body)
 
         ports = []
         for entry in sections.get("CONN", []):
             fields = entry.split()
             if fields[0] in ("*P", "*I") and len(fields) >= 2:
-                identifier = _sanitize(expand(fields[1]))
-                if identifier not in ports:
-                    ports.append(identifier)
+                ports.append(fields[1])
         if not ports:
             raise SpefSpiceError(f"{name}: SPEF net has no *CONN terminal to become a port")
-        subckt = f"{subckt_prefix}{_sanitize(name)}"
-        network = NetNetwork(name=name, subckt=subckt, ports=ports)
-        for port in ports:
-            network.nodes.add(port)
-
-        def node(raw, owner):
-            expanded = expand(raw)
-            identifier = _sanitize(expanded)
-            if any(expanded == prefix or expanded.startswith(prefix + delimiter)
-                   for prefix in excluded):
-                raise SpefSpiceError(
-                    f"{owner}: node {expanded} belongs to excluded instance(s) {sorted(excluded)}; "
-                    f"macro-internal PEX must not be lowered twice"
-                )
-            network.nodes.add(identifier)
-            return identifier
+        summary = NetSummary(name=name)
+        summaries[name] = summary
+        for raw in ports:
+            identifier = node(name, raw, f"{name} *CONN")
+            if identifier not in summary.ports:
+                summary.ports.append(identifier)
 
         for entry in sections.get("RES", []):
             fields = entry.split()
             if len(fields) != 4:
                 raise SpefSpiceError(f"{name}: unsupported *RES entry {entry!r}")
-            left = node(fields[1], f"{name} *RES")
-            right = node(fields[2], f"{name} *RES")
+            left = node(name, fields[1], f"{name} *RES")
+            right = node(name, fields[2], f"{name} *RES")
             if left == right:
                 raise SpefSpiceError(f"{name}: resistor with identical nodes {left}")
-            network.resistors.append((left, right, _value(fields[3], units["R"], name)))
+            value = _value(fields[3], units["R"], name)
+            resistors.append((left, right, value, name))
+            summary.resistors += 1
+            summary.total_resistance_ohm += value
 
         for entry in sections.get("CAP", []):
             fields = entry.split()
             if len(fields) == 3:
-                left = node(fields[1], f"{name} *CAP")
-                network.capacitors.append((left, None, _value(fields[2], units["C"], name)))
+                left = node(name, fields[1], f"{name} *CAP")
+                value = _value(fields[2], units["C"], name)
+                if (left, None, value) in seen_passive:
+                    summary.capacitors += 1
+                    summary.total_capacitance_f += value
+                    continue
+                seen_passive.add((left, None, value))
+                capacitors.append((left, None, value, name))
+                summary.capacitors += 1
+                summary.total_capacitance_f += value
             elif len(fields) == 4:
-                left = node(fields[1], f"{name} *CAP")
+                left = node(name, fields[1], f"{name} *CAP")
                 value = _value(fields[3], units["C"], name)
                 expanded_right = expand(fields[2])
                 key = (frozenset((expand(fields[1]), expanded_right)), value)
-                # Some writers emit the same coupling once per net.
-                if key in seen_coupling:
-                    coupling_duplicates.append(name)
+                previous_net = seen_coupling.get(key)
+                if previous_net is not None:
+                    # the same capacitor written twice (some writers do it per net)
+                    duplicates.append({"net": name, "also_reported_by": previous_net,
+                                       "far_node": expanded_right, "farads": value})
                     continue
-                seen_coupling.add(key)
+                seen_coupling[key] = name
                 right_net = owning_net(expanded_right)
-                # A far node that belongs to no declared net is an internal node
-                # of this same net: keep it, it is real topology and not coupling.
                 internal = right_net is None or right_net == name
                 if internal or requested is None or right_net in requested:
-                    right = _sanitize(expanded_right)
-                    network.nodes.add(right)
-                    network.capacitors.append((left, right, value))
+                    # The far node is already net-qualified in the SPEF
+                    # ("aggressor:n2"); strip that prefix, otherwise the global
+                    # name would carry the net twice and silently create a
+                    # second, unconnected node.
+                    owner = right_net or name
+                    local = (expanded_right[len(owner) + 1:]
+                             if expanded_right.startswith(owner + delimiter) else expanded_right)
+                    right = node(owner, local, f"{name} *CAP")
+                    if (left, right, value) in seen_passive or (right, left, value) in seen_passive:
+                        continue
+                    seen_passive.add((left, right, value))
+                    capacitors.append((left, right, value, name))
                     if not internal:
-                        coupling_exact.append(name)
+                        coupling_exact.append({"net": name, "node": left,
+                                               "far_net": right_net, "far_node": right,
+                                               "farads": value})
                 else:
-                    network.capacitors.append((left, None, value))
-                    coupling_folded.append((name, left, expanded_right))
+                    if (left, foreign_node, value) in seen_passive:
+                        continue
+                    seen_passive.add((left, foreign_node, value))
+                    capacitors.append((left, foreign_node, value, name))
+                    coupling_folded.append({"net": name, "node": left,
+                                            "far_net": right_net,
+                                            "far_node": expanded_right, "farads": value})
+                summary.capacitors += 1
+                summary.total_capacitance_f += value
             else:
                 raise SpefSpiceError(f"{name}: unsupported *CAP entry {entry!r}")
+        del begin
 
-        if not network.resistors and not network.capacitors:
-            raise SpefSpiceError(f"{name}: SPEF net has no RC to lower")
-        networks[name] = network
-
-    if not networks:
+    if not summaries:
         raise SpefSpiceError("no SPEF net was selected for lowering")
 
-    lines = ["* lowered from " + str(spef)]
-    for name in networks:
-        lines.extend(networks[name].to_spice(ground))
-        lines.append("")
-    output = Path(output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    # Several capacitors on the same pair are real parallel capacitance; report
+    # them so a reviewer can see it was intended and not double counted.
+    pairs = {}
+    for left, right, value, net in capacitors:
+        pairs.setdefault(frozenset((left, right or foreign_node)), []).append(
+            {"net": net, "farads": value})
+    for pair, entries in pairs.items():
+        if len(entries) > 1:
+            parallel.append({"nodes": sorted(pair), "capacitors": entries})
 
-    for name, network in networks.items():
+    ports = [port for summary in summaries.values() for port in summary.ports]
+    for summary in summaries.values():
         unreferenced = [
-            port for port in network.ports
-            if not any(port in (left, right) for left, right, _ in network.resistors)
-            and not any(port == left for left, _, _ in network.capacitors)
+            port for port in summary.ports
+            if not any(port in (left, right) for left, right, _, _ in resistors)
+            and not any(port == left for left, _, _, _ in capacitors)
         ]
         if unreferenced:
             raise SpefSpiceError(
-                f"{name}: port(s) {unreferenced} are not part of the lowered RC network"
-            )
+                f"{summary.name}: port(s) {unreferenced} are not part of the lowered RC network")
+
+    lines = [f"* lowered from {spef}", f"* one scope: cross-net coupling is a real capacitor",
+             f".subckt {subckt} {' '.join(ports)}"]
+    for index, (left, right, value, _) in enumerate(resistors, start=1):
+        lines.append(f"R{index} {left} {right} {value:.6e}")
+    for index, (left, right, value, _) in enumerate(capacitors, start=1):
+        lines.append(f"C{index} {left} {right or foreign_node} {value:.6e}")
+    lines.append(".ends")
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     return {
         "spef": str(spef),
         "sha256": hashlib.sha256(spef.read_bytes()).hexdigest(),
         "output": str(output),
+        "subckt": subckt,
         "units": units,
         "ground": ground,
-        "nets": {
-            name: {
-                "subckt": network.subckt,
-                "ports": list(network.ports),
-                "nodes": len(network.nodes),
-                "resistors": len(network.resistors),
-                "capacitors": len(network.capacitors),
-                "total_resistance_ohm": network.total_resistance(),
-                "total_capacitance_f": network.total_capacitance(),
-            }
-            for name, network in networks.items()
-        },
-        # Anything the conversion had to fold is reported, not hidden.
-        "coupling_exact_nets": sorted(set(coupling_exact)),
-        "coupling_folded_to_ground": [
-            {"net": name, "node": node, "far_node": far}
-            for name, node, far in coupling_folded
-        ],
-        "coupling_duplicates_dropped": sorted(set(coupling_duplicates)),
-        "ground_node": ground_node,
+        "foreign_ground": foreign_node,
+        "ports": ports,
+        "nodes": len(nodes),
+        "renamed_nodes": renamed,
+        "nets": {name: {"ports": summary.ports,
+                        "resistors": summary.resistors,
+                        "capacitors": summary.capacitors,
+                        "total_resistance_ohm": summary.total_resistance_ohm,
+                        "total_capacitance_f": summary.total_capacitance_f}
+                 for name, summary in summaries.items()},
+        "coupling_exact": coupling_exact,
+        "coupling_folded_to_ground": coupling_folded,
+        "coupling_duplicates_dropped": duplicates,
+        "parallel_capacitors": parallel,
         "excluded_instances": sorted(excluded),
     }
+
+
+def _sections(body):
+    sections, current = {}, None
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("*"):
+            head = stripped.split(None, 1)[0][1:].upper()
+            if head in ("CONN", "CAP", "RES", "INDUC", "POWER", "GROUND"):
+                current = head
+                sections.setdefault(current, [])
+            elif current == "CONN" and head in ("P", "I", "C", "N"):
+                sections["CONN"].append(stripped)
+            continue
+        if current is not None:
+            sections[current].append(stripped)
+    return sections
 
 
 def _units(text):
@@ -297,8 +312,7 @@ def _delimiter(text):
 
 
 def _name_map(text):
-    mapping = {}
-    section = False
+    mapping, section = {}, False
     for line in text.splitlines():
         if line.strip() == "*NAME_MAP":
             section = True
@@ -314,12 +328,15 @@ def _name_map(text):
 
 def _value(text, scale, net):
     try:
-        value = float(text)
+        value = float(text) * scale
     except ValueError:
         raise SpefSpiceError(f"{net}: invalid extracted value {text!r}") from None
-    value *= scale
     if value != value or value in (float("inf"), float("-inf")):
         raise SpefSpiceError(f"{net}: nonfinite extracted value")
+    if value <= 0:
+        raise SpefSpiceError(
+            f"{net}: non-positive extracted value {text!r}; a negative or zero R/C "
+            f"cannot come from a physical network and usually means a mis-parsed table")
     return value
 
 
