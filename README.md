@@ -174,27 +174,54 @@ inconsistency and the pad cells are treated as verified hard IP.
 `sim/sram` verifies `litex_tapeout.ip.ihp_sram.WishboneSRAM` functionally
 against the **official IHP behavioral model**
 (`RM_IHPSG13_1P_1024x32_c2_bm_bist` compiled with `FUNCTIONAL`, from the
-pinned PDK) using cocotb + Icarus Verilog:
+pinned PDK) using cocotb + Icarus Verilog, driven by a **synchronous
+Wishbone master implemented in RTL** (`harness.WishboneMasterFixture`), not
+a Python BFM:
 
 ```sh
-.venv/bin/python sim/sram/run_sram_tb.py          # rw + read-only modes, 2000 random txns each
+.venv/bin/python sim/sram/run_sram_tb.py       # three sims, 2000 random txns each
 python -m pytest tests/test_sram_functional.py
 ```
 
-A scoreboard keeps a reference memory, applies each accepted write at the
-cycle the macro samples it, and checks every ACK/ERR: response exactly two
-rising edges after CYC/STB with stable `A_DOUT`, all 16 SEL byte-write
-masks, back-to-back transactions, CYC abort (no response), read-only writes
-terminated with ERR (never ACK, content unchanged), word-address wrap modulo
-1024, reset (no macro access, no spurious ACK/ERR), and random Wishbone
-traffic mixed with aborts and reset pulses.  BIST pins are elaboration-time
-constants tied to 0 (`A_BIST_EN=0` selects the normal port) and `A_DLY` is
-tied to 1 as the PDK datasheet mandates.  A write whose request edge was
-already sampled still lands in the macro even if the master aborts
-afterwards; the scoreboard models this explicitly.
+Three sims are built and run:
 
-The adapter contract is: one outstanding transaction; if the master drops
-CYC before ACK the transaction completes silently; `rst` (wired to
-`sys_rst` in `examples/gen_vexriscv_soc.py`) clears the bridge and blocks
-macro access during reset; `read_only` instances never assert `A_WEN` and
-answer writes with ERR (the SoC ROM region is additionally declared `rx`).
+- `rw` / `ro` — one `WishboneSRAM` (read-write / read-only) behind the master
+- `soc` — the master through a real LiteX `wishbone.Decoder` with a read-only
+  ROM SRAM at `0x00000000`, a read-write RAM SRAM at `0x10000000`, a CSR-like
+  register slave at `0x20000000`, and an error slave for unmapped addresses
+
+Timing contract (checked by the two-phase monitor: signals are sampled at the
+falling edge — what the next rising edge and the SRAM actually see — and
+registered state is checked after the rising edge): the macro samples a
+request at edge E, `ack`/`err` is driven on the bus from edge E+2, and a
+synchronous master samples it at edge E+3, so CYC is high for 3 cycles per
+transaction.  "2-cycle ACK" in comments always means "2 edges after the
+request edge".
+
+Covered behavior: response latency and `A_DOUT` stability; all 16 SEL byte
+masks against a freshly restored base value; rapid sequential transactions;
+CYC abort (no ACK/ERR); STB dropped while CYC stays high (no ACK/ERR, so a
+deselected slave cannot disturb another slave through the decoder's ACK/ERR
+OR); read-only writes terminated with ERR and content unchanged; word-address
+wrap modulo 1024; reset (no macro access, no response during or after it);
+decoder byte-address mapping (`RAM_BASE`, `+4`, `+4092`, `+4096` outside the
+region, ROM, CSR); and random traffic with random SEL, aborts, and reset
+pulses.  The scoreboard keeps a per-word known-bit mask, so a word that was
+only partially written must return X on the untouched bits.
+
+The adapter contract is: one outstanding transaction; `bus.adr` is a 30-bit
+word address (`address_width=32` selects a 32-bit byte space with
+`addressing="word"`); ACK/ERR are gated by `response_valid = ack & cyc & stb
+(& ~rst)` because a LiteX `wishbone.Decoder` ORs the ACK/ERR of all slaves;
+if the master drops CYC before the response the transaction completes
+silently; `rst` (wired to `sys_rst` in `examples/gen_vexriscv_soc.py`) clears
+the bridge and blocks macro access; `read_only` instances never assert
+`A_WEN` and answer writes with ERR (the SoC ROM region is also declared
+`rx`).  BIST pins are elaboration-time constants tied to 0 (`A_BIST_EN=0`
+selects the normal port) and `A_DLY` is tied to 1 as the PDK datasheet
+mandates.  A write whose request edge was already sampled still lands in the
+macro even if the master aborts afterwards; the scoreboard models this.
+
+Test results are parsed from the JUnit `testcase` elements (not summary
+attributes), a run with zero testcases is an error, and tests that do not
+apply to a mode are marked skipped rather than passed.

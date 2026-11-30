@@ -18,9 +18,14 @@ and blocks new requests, so the macro sees no access while the SoC is in
 reset.  A ``read_only`` instance never asserts ``A_WEN``; a write
 transaction is terminated with ERR instead of ACK, per the Wishbone
 protocol (the SoC region should also be declared read-only).
+
+The ACK/ERR outputs are gated by ``response_valid = ack & cyc & stb
+(& ~rst)``: a LiteX ``wishbone.Decoder`` ORs the ACK/ERR of *all* slaves,
+so a deselected or aborted slave must never drive a stale response onto
+the shared bus.
 """
 
-from migen import Cat, ClockSignal, If, Instance, Module, Replicate, Signal
+from migen import Cat, ClockSignal, Constant, If, Instance, Module, Replicate, Signal
 
 from litex.soc.interconnect import wishbone
 
@@ -54,9 +59,11 @@ _SIGNAL_PORTS = (
 class WishboneSRAM(Module):
     """One 1024x32 macro behind a word-addressed Wishbone slave.
 
-    ``adr`` is a 32-bit word address; only ``adr[:10]`` reaches the macro,
-    so word addresses wrap modulo 1024 (the SoC region decoder is
-    responsible for keeping accesses inside the mapped window).
+    ``bus.adr`` is a 30-bit word address (``address_width=32`` selects a
+    32-bit *byte* address space with ``addressing="word"``); only
+    ``adr[:10]`` reaches the macro, so word addresses wrap modulo 1024.
+    The SoC region decoder is responsible for keeping accesses inside the
+    mapped window.
     """
 
     def __init__(self, instance, read_only=False, rst=None):
@@ -81,8 +88,8 @@ class WishboneSRAM(Module):
                 pending_we.eq(self.bus.we),
             ).Elif(pending,
                 pending.eq(0),
-                # Abort: if the master dropped CYC, finish without ACK.
-                If(self.bus.cyc, ack.eq(1)),
+                # Abort: if the master dropped CYC/STB, finish without ACK.
+                If(self.bus.cyc & self.bus.stb, ack.eq(1)),
             ).Else(
                 ack.eq(0),
             ),
@@ -97,15 +104,21 @@ class WishboneSRAM(Module):
         else:
             self.comb += bit_mask.eq(Cat(*[Replicate(self.bus.sel[index], 8)
                                            for index in range(WIDTH // 8)]))
+        # Gate the response with CYC/STB (and reset): a LiteX wishbone
+        # Decoder ORs all slave ACK/ERR, so a deselected or aborted slave
+        # must never drive a stale response onto the shared bus.
+        response_valid = ack & self.bus.cyc & self.bus.stb
+        if rst is not None:
+            response_valid = response_valid & ~rst
         if read_only:
             # A write to a read-only macro is a bus error, not an ACK.
             self.comb += [
-                self.bus.ack.eq(ack & ~pending_we),
-                self.bus.err.eq(ack & pending_we),
+                self.bus.ack.eq(response_valid & ~pending_we),
+                self.bus.err.eq(response_valid & pending_we),
             ]
         else:
             self.comb += [
-                self.bus.ack.eq(ack),
+                self.bus.ack.eq(response_valid),
                 self.bus.err.eq(0),
             ]
         self.comb += self.bus.dat_r.eq(dout)
@@ -127,9 +140,9 @@ class WishboneSRAM(Module):
             i_A_BIST_MEN=0,
             i_A_BIST_WEN=0,
             i_A_BIST_REN=0,
-            i_A_BIST_ADDR=0,
-            i_A_BIST_DIN=0,
-            i_A_BIST_BM=0,
+            i_A_BIST_ADDR=Constant(0, ADDR_WIDTH),
+            i_A_BIST_DIN=Constant(0, WIDTH),
+            i_A_BIST_BM=Constant(0, WIDTH),
         )
 
 
