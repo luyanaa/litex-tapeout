@@ -56,6 +56,18 @@
         paths = [pkgs.yosys pkgs.yosys-difetto];
       };
 
+    # The ATPG half of the chain is not in LibreLane's package set: `quaigh`
+    # (analytic ATPG) and `nl2bench` (cutaway netlist -> BENCH) live in
+    # difetto's own `legacyPackages`, which is also where the pyosys version
+    # matching the plugin's yosys (0.62) comes from. Pulling them from there
+    # means the cut shell runs exactly the tools difetto's flow runs.
+    mkDftTools = system: let
+      pkgs' = difetto.legacyPackages.${system};
+    in {
+      inherit (pkgs') quaigh;
+      python = pkgs'.python3.withPackages (ps: [ps.nl2bench ps.pyosys]);
+    };
+
     mkShell = system: let
       pkgs = mkPkgs system;
     in
@@ -80,15 +92,22 @@
           export DIFETTO_PLUGIN="$(dirname "$(command -v yosys)")/../share/yosys/plugins/difetto.so"
         '';
       });
-      # only what `sdff_cut` needs: a matching yosys with the plugin.
+      # Everything the DFT chain needs and nothing else: the matching yosys with
+      # the difetto passes (`boundary_scan`/`scan_replace`/`sdff_cut`), quaigh,
+      # and the python that carries nl2bench + pyosys for the BENCH export.
       # The plugin has to be named explicitly: `plugin -i difetto` looks under
       # the datadir compiled into the yosys binary (its own store path), not the
       # merged prefix, so the pass would appear to be missing.
       cut = pkgs.mkShell {
-        packages = [(mkYosys system) pkgs.python3];
+        packages = [
+          (mkYosys system)
+          (mkDftTools system).quaigh
+          (mkDftTools system).python
+        ];
         shellHook = ''
           export DIFETTO_PLUGIN="$(dirname "$(command -v yosys)")/../share/yosys/plugins/difetto.so"
           echo "yosys + difetto: yosys -m \$DIFETTO_PLUGIN -p 'help sdff_cut'"
+          echo "ATPG: nl2bench --msb-first cut.v --lib-file <liberty> --output cut.bench && quaigh atpg --output tvs.txt cut.bench"
         '';
       };
     });

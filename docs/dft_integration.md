@@ -337,9 +337,68 @@ sdff_cut -json_mapping scan_mapping.json -test_mode test_mode -clock sys_clk \
 所以它证明的是"宏切除"这一环，还不是完整 DFT flow，也没有 ATPG coverage。
 
 已实测：`nix eval .#devShells.x86_64-linux.default.drvPath` 成功（EXIT=0，返回一个
-`devshell.drv`），说明组合可求值；真正进 shell 需要构建 yosys-difetto/pyo3 这一大坨
-Rust 依赖，属于一次性成本，本轮仍在后台构建中，因此 `sdff_cut` 的网表与 ATPG
-coverage 仍未产出，`evidence()` 保持 `blocked` 且 `measurements` 全为 `null`。
+`devshell.drv`），说明组合可求值。但完整 shell（`.#default`）会强制**从源码重建打过补丁的
+OpenROAD**（小时级）；跑 DFT 链条不需要它，因为 `sdff_cut` 只需要 yosys，ATPG 只需要
+quaigh/nl2bench。所以 `.#cut` 现在同时带上这三样：
+
+| 工具 | 来自 | 用途 |
+|---|---|---|
+| `yosys` + `difetto.so` | `symlinkJoin [yosys yosys-difetto]` | `scan_replace` / `sdff_cut` |
+| `yosys-abc` | 同一个 yosys 产物 | `abc -liberty` 工艺映射 |
+| `quaigh` 0.0.6 | `difetto.legacyPackages.<system>.quaigh` | 解析式 ATPG |
+| `nl2bench` + `pyosys` 0.62 | `difetto.legacyPackages.<system>.python3` | cutaway → BENCH |
+
+`quaigh` / `nl2bench` 不在 LibreLane 的 package set 里（`librelane.legacyPackages.<system>.quaigh`
+报 `attribute 'quaigh' missing`），只在 difetto 自己的 `legacyPackages` 里，所以从那里取；
+`pyosys` 版本必须与插件所对应的 yosys 一致，实测两边都是 0.62。
+
+### 7.2.2 Scan / ATPG 链条：三遍 pass 和它们的顺序
+
+`litex_tapeout/flow/scan_chain.py` 把整条链写成一个可复现的 Yosys 脚本
+（`chain_script()` / `command()`），并用 `measure()` 从产物里**读回**结果。三遍 pass：
+
+| 顺序 | 命令 | 依赖它成立的原因 |
+|---|---|---|
+| map | `synth -flatten` → `abc -liberty` → `dfflibmap -liberty` → `techmap` → `opt -fast` → `abc -liberty` | `scan_replace` 按 cell **类型名**替换，网表没映射到库单元就什么都看不到 |
+| scan | `scan_replace -json_mapping <mapping>` | 映射文件由实际使用的库生成（4 对：`dfrbp_1/2`、`dfrbpq_1/2` → `sdfrbp*`） |
+| cut | `sdff_cut -json_mapping … -test_mode … -clock … -macro u_ram -macro u_rom` | 每个 scan flop 变成一个输入/输出对，两颗宏变成管脚组 |
+
+两个**实测**出来的坑，都不是靠读文档能看出来的：
+
+1. **顺序错了不会报错，只会静默地什么都不做。** 在没做工艺映射的网表上跑
+   `scan_replace`，替换数是 **0**（网表里还是 `$dff`/`$dffe`/`$sdffe`），`sdff_cut`
+   随后写出一个 4 端口、flop 还在里面的 "cutaway" —— 文件存在、语法正确、毫无意义。
+   映射之后同一份网表是 **2602 / 2602**。
+2. **`synth` 自己不做 liberty 映射**：它的 `map` 段结尾是 `abc -fast`，而且**从不调用
+   `dfflibmap`**。所以 `abc -liberty` 与 `dfflibmap -liberty` 必须显式写。
+   更隐蔽的是 `dfflibmap` 会把**带 enable 的 flip-flop 变成 flop + `$mux`**
+   （这个库没有 enable 库单元），于是网表里重新出现 RTLIL 单元；`write_verilog` 把它们
+   写成三元 `assign`，`nl2bench` 读回来就是 `$mux`，直接
+   `AssertionError: Unknown cell $mux- are you sure the design is combinational?`。
+   修法是 `dfflibmap` 之后再 `techmap` + `abc -liberty` 一次。
+
+真实 VexRiscv SoC（`build/ihp130/vexriscv`，`sg13cmos5l_stdcell_typ_1p20V_25C`）实测全链：
+
+| 指标 | 实测值 |
+|---|---|
+| 映射后 flip-flop | 2602（全部 `sg13cmos5l_dfrbpq_1`），未映射 0 |
+| `scan_replace` 替换 | 2602 / 2602 → `sg13cmos5l_sdfrbpq_1` |
+| cutaway 端口 | 2607 输入 / 2635 输出 |
+| cutaway 残存时序单元 | **0**（组合网表） |
+| `nl2bench` | 30136 gates，2669 输入 → BENCH 成功 |
+| quaigh faults | possible 160968 / unique 47998 |
+| 随机图样 | 384 条 → 87.22% |
+| **压缩后** | **1882 条 → 99.26%（47641/47998）** |
+
+所以 `dft_run.evidence()` 里 `measurements` 现在是有数的（`atpg_fault_coverage` 取
+quaigh **最后**一行，前面那个 87.22% 只是随机图样的中间结果；`scan_flops`、`cutaway_*`
+由 `scan_chain.measure()` 从网表里数出来）。仍然保持 `rules_proven: []`：覆盖率不等于
+DFT-001（normal-mode LEC）、DFT-003（chain 顺序）、DFT-005（capture timing）等规则
+已经证明，`status` 也仍然只说明"工具齐了、配置写出来了"。
+
+还没做的：真正的 scan chain stitching（`Difetto.TopologicalChain` 的 `chain.yml` 未被
+读取，所以 `scan_chains` 仍是 `null`）、Quaigh 的 golden 仿真（`quaigh sim` + cocotb）、
+以及把这套网表交给 PnR 的那一半。
 
 ## 8. Coverage 报告方式
 

@@ -18,6 +18,7 @@ keeps:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -28,7 +29,7 @@ import yaml
 from ..ip.ihp_sram import _SIGNAL_PORTS  # the macro's blackbox port list
 from ..ip.ihp_sram import MACRO as SRAM_MACRO
 from ..pdk import DEFAULT_PROCESS, pdk_root
-from . import dft, variants
+from . import dft, scan_chain, variants
 
 __all__ = [
     "PROFILES",
@@ -179,16 +180,24 @@ def prepare(out_dir, profile="vexriscv", root=None, contract_obj=None):
 
 
 def yosys_pass_available(pass_name="sdff_cut", timeout=30):
-    """Does the yosys on PATH know the pass?  Off by default: the plugin is
-    built by difetto's own environment, not by the system yosys."""
+    """Does the yosys on PATH know the pass?
+
+    Two ways to know it: the yosys build carries the plugin itself, or the shell
+    exported ``DIFETTO_PLUGIN`` and the pass appears after ``-m``.  The plugin
+    cannot be loaded by name -- ``plugin -i difetto`` looks under the datadir
+    compiled into the yosys binary (its own store path, not the merged prefix) --
+    so the explicit ``-m`` is what a working shell actually uses.
+    """
 
     yosys = shutil.which("yosys")
     if yosys is None:
         return False
+    plugin = os.environ.get("DIFETTO_PLUGIN")
+    argv = [yosys] + (["-m", plugin] if plugin and Path(plugin).is_file() else [])
+    argv += ["-p", f"help {pass_name}"]
     try:
-        result = subprocess.run([yosys, "-p", f"help {pass_name}"],
-                                text=True, capture_output=True, timeout=timeout,
-                                check=False)
+        result = subprocess.run(argv, text=True, capture_output=True,
+                                timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return pass_name in (result.stdout + result.stderr)
@@ -204,11 +213,16 @@ def capabilities(root=None):
         "nix-shell": shutil.which("nix-shell"),
         "openroad": shutil.which("openroad"),
         "yosys": shutil.which("yosys"),
+        # the ATPG half of the chain: `quaigh` generates the patterns,
+        # `nl2bench` writes the BENCH file it reads
+        "quaigh": shutil.which("quaigh"),
+        "nl2bench": shutil.which("nl2bench"),
         "librelane flake": (root / "deps/librelane/flake.nix").is_file(),
         "difetto flake": (root / "deps/difetto/flake.nix").is_file(),
         "difetto yosys plugin sources": (root / "deps/difetto/yosys-plugin/src").is_dir(),
         "cut.py honours DFT_MACRO_CUT_LIST": dft.cut_script_supports_macro(root / "deps/difetto"),
-        "system yosys has sdff_cut": yosys_pass_available(),
+        "system yosys has sdff_cut": yosys_pass_available("sdff_cut"),
+        "system yosys has scan_replace": yosys_pass_available("scan_replace"),
     }
     return {
         "checks": {key: bool(value) if value is not None else None
@@ -228,6 +242,11 @@ def evidence(out_dir, profile="vexriscv", caps=None, root=None):
     rules = {rule.id: {"status": rule.status, "detail": rule.detail}
              for rule in prepared["contract"].rules.values()}
     proven = sorted(key for key, value in rules.items() if value["status"] == "pass")
+    # What the artefacts in `out_dir` say.  Parsed, not inferred: an artefact
+    # that is missing yields `None`, which is how "this was never run" stays
+    # distinguishable from "this ran and found nothing".
+    measured = scan_chain.measure(out_dir)
+    cut_netlist = Path(out_dir) / scan_chain.ARTIFACTS["cutaway"]
     return {
         "profile": profile,
         "status": "blocked" if caps["missing"] else "ready",
@@ -237,10 +256,21 @@ def evidence(out_dir, profile="vexriscv", caps=None, root=None):
         "blockers": list(prepared["contract"].blockers),
         "rules": rules,
         "rules_proven": proven,
-        # measurements a real run must produce; `None` until one exists
-        "measurements": {"atpg_fault_coverage": None, "scan_chains": None,
-                         "scan_flops": None, "sdff_cut_netlist": None,
-                         "mbist_run": None},
+        "measurements": {
+            # the keys a real DFT run has to fill in
+            "atpg_fault_coverage": measured["atpg_fault_coverage"],
+            "scan_chains": None,  # stitching writes the chains; not read yet
+            "scan_flops": measured["scan_flops"],
+            "sdff_cut_netlist": str(cut_netlist) if cut_netlist.is_file() else None,
+            "mbist_run": None,
+            # and what the chain can already say about itself
+            "mapped_flops": measured["mapped_flops"],
+            "mapped_flops_unmapped": measured["mapped_flops_unmapped"],
+            "cutaway_inputs": measured["cutaway_inputs"],
+            "cutaway_outputs": measured["cutaway_outputs"],
+            "cutaway_sequential_cells": measured["cutaway_sequential_cells"],
+            "test_vectors": measured["test_vectors"],
+        },
         "next": shell_command(
             f"librelane {prepared['dft']} --pdk {DEFAULT_PROCESS} "
             f"--scl {STDCELL_LIBRARY}"),
@@ -268,6 +298,9 @@ def main(argv=None):
             print(f"  {state}: {artifact['path']} ({artifact['bytes']} bytes)")
         if record["missing"]:
             print("missing: " + ", ".join(record["missing"]))
+        for key, value in record["measurements"].items():
+            if value is not None:
+                print(f"  measured {key}: {value}")
         print(f"rules proven: {len(record['rules_proven'])}/{len(record['rules'])}")
         print(f"next: {record['next']}")
     return 0 if record["status"] == "ready" else 1
