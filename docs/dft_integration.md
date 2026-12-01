@@ -56,18 +56,41 @@ donor 确认是 `ihp-sg13g2`（同一份 ciel revision 里就有，`libs.ref/sg1
 3. 向库维护方提需求。在这三条落地之前，它必须留在 `missing_scan_cells` 里，
    而不是变成 mapping 表的一行。
 
-## 2. SRAM macro 与 `-macro`（2.3）——已 patch
+## 2. SRAM macro 与 `-macro`（2.3）——已在我们的 fork 里
 
 `sdff_cut` 本来就有 `-macro <instance>`（可重复）和
 `-exclude_io <instance>/<port>`（`!` 前缀表示拉高），缺的是 LibreLane wrapper
-没有把 instance 列表传下去。patch 落在 `deps/difetto` 的两个文件，并作为
-`patches/difetto-macro-cut-list.patch` 一起入库（`git submodule update` 之后需要
-重新 `git -C deps/difetto apply ../../patches/difetto-macro-cut-list.patch`）：
+没有把 instance 列表传下去。这个改动现在是一个真正的 commit，不再是 patch：
+
+| 项 | 值 |
+|---|---|
+| fork | `https://github.com/luyanaa/difetto.git`（submodule 的 `origin`） |
+| 我们维护的分支 | `litex-tapeout` |
+| 分支基线 | upstream `b1add98`（`cocotb timescales, better escaping, write logical netlist`） |
+| 我们的 commit | `31d8889` |
+| 过去的手工 patch | `patches/difetto-macro-cut-list.patch`，已删除（内容即下面三个文件） |
+
+`git submodule update` 之后改动直接就在了，不需要再 `apply` 任何 patch。改动内容：
 
 | 文件 | 改动 |
 |---|---|
 | `scripts/pyosys/cut.py` | 从 config 的 `DFT_MACRO_CUT_LIST` 生成 `-macro <instance>`，与 `-exclude_io` 一起传给 `sdff_cut`；空 entry 直接报错，不静默 |
 | `steps.py` | 声明 `Variable("DFT_MACRO_CUT_LIST", Optional[List[str]])` 与 `Variable("DFT_MACRO_TEST_PORTS", ...)` |
+| `tech/sg13cmos5l_stdcell_mapping.json` | SG13CMOS5L 的 scan DFF mapping（4 个 DFF → `sdfrbp/sdfrbpq`），与已有的 sky130 / gf180mcu / sg13g2 mapping 同形 |
+
+日常维护（`origin` 是 fork，upstream 用 URL 直接取，不加第二个 remote）：
+
+```bash
+# 跟进 upstream
+git -C deps/difetto fetch https://github.com/donn/difetto.git main
+git -C deps/difetto rebase FETCH_HEAD        # 在 litex-tapeout 分支上
+# 推送（这一步由人来做）
+git -C deps/difetto push origin litex-tapeout
+```
+
+submodule 的 gitlink 指向 `litex-tapeout` 上的 commit，所以在把该分支推到 fork
+之前，别人 clone 会取不到那个 commit——这是 submodule 的常规状态，不是本地
+patch 那种"patch 与 worktree 可能不同步"的风险。
 
 第二行是必须的：LibreLane 会拒绝插件没有声明的配置键，所以"只改 cut.py"跑不通。
 `tests/test_dft_macro_cut.py::test_every_dft_key_we_emit_is_declared_by_the_plugin`
