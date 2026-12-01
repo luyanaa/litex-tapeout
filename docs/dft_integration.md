@@ -352,30 +352,45 @@ quaigh/nl2bench。所以 `.#cut` 现在同时带上这三样：
 报 `attribute 'quaigh' missing`），只在 difetto 自己的 `legacyPackages` 里，所以从那里取；
 `pyosys` 版本必须与插件所对应的 yosys 一致，实测两边都是 0.62。
 
-### 7.2.2 Scan / ATPG 链条：三遍 pass 和它们的顺序
+### 7.2.2 Scan / ATPG 链条：五步、边界和顺序
 
-`litex_tapeout/flow/scan_chain.py` 把整条链写成一个可复现的 Yosys 脚本
-（`chain_script()` / `command()`），并用 `measure()` 从产物里**读回**结果。三遍 pass：
+`litex_tapeout/flow/scan_chain.py` 把整条链描述成数据（`STAGES`）并生成可复现的命令
+（`command()`）；`measure()` 从产物里**读回**结果。五步，其中两步不是 yosys pass：
 
-| 顺序 | 命令 | 依赖它成立的原因 |
-|---|---|---|
-| map | `synth -flatten` → `abc -liberty` → `dfflibmap -liberty` → `techmap` → `opt -fast` → `abc -liberty` | `scan_replace` 按 cell **类型名**替换，网表没映射到库单元就什么都看不到 |
-| scan | `scan_replace -json_mapping <mapping>` | 映射文件由实际使用的库生成（4 对：`dfrbp_1/2`、`dfrbpq_1/2` → `sdfrbp*`） |
-| cut | `sdff_cut -json_mapping … -test_mode … -clock … -macro u_ram -macro u_rom` | 每个 scan flop 变成一个输入/输出对，两颗宏变成管脚组 |
+| 顺序 | 工具 | 命令 | 依赖它成立的原因 |
+|---|---|---|---|
+| map | yosys | `synth -flatten` → `abc -liberty` → `dfflibmap -liberty` → `techmap` → `opt -fast` → `abc -liberty` | `scan_replace` 按 cell **类型名**替换，网表没映射到库单元就什么都看不到 |
+| ports | python/pyosys | `add -input scan_enable 1` / `add -input scan_in 1` / `add -output scan_out 1` | 链要有入口和出口；功能 RTL 里没有这些端口 |
+| scan | yosys | `scan_replace -json_mapping <mapping>` | 映射文件由实际使用的库生成（4 对：`dfrbp_1/2`、`dfrbpq_1/2` → `sdfrbp*`） |
+| stitch | python/pyosys | 按实例名排序串 `SCD←上一级 Q`、`SCE←scan_enable`、末级 `Q→scan_out`，写 `chain.yml` | 链是"每个 scan cell 恰好一次"可检查的前提 |
+| cut | yosys | `sdff_cut … -macro u_ram -macro u_rom` | 每个 scan flop 变成一个输入/输出对，两颗宏变成管脚组 |
 
-两个**实测**出来的坑，都不是靠读文档能看出来的：
+然后 `nl2bench`（cutaway → BENCH）与 `quaigh atpg`（BENCH → 图样 + coverage）
+各是一步。三个 yosys 调用是**三个进程**，因为端口只能在"综合之后、scan 之前"加进去，
+而那不是 yosys pass；边界也正是真实 flow 的 step 边界，落在边界上的网表是可以被人检查的。
+
+四个**实测**出来的坑，都不是靠读文档能看出来的：
 
 1. **顺序错了不会报错，只会静默地什么都不做。** 在没做工艺映射的网表上跑
    `scan_replace`，替换数是 **0**（网表里还是 `$dff`/`$dffe`/`$sdffe`），`sdff_cut`
    随后写出一个 4 端口、flop 还在里面的 "cutaway" —— 文件存在、语法正确、毫无意义。
    映射之后同一份网表是 **2602 / 2602**。
 2. **`synth` 自己不做 liberty 映射**：它的 `map` 段结尾是 `abc -fast`，而且**从不调用
-   `dfflibmap`**。所以 `abc -liberty` 与 `dfflibmap -liberty` 必须显式写。
-   更隐蔽的是 `dfflibmap` 会把**带 enable 的 flip-flop 变成 flop + `$mux`**
-   （这个库没有 enable 库单元），于是网表里重新出现 RTLIL 单元；`write_verilog` 把它们
-   写成三元 `assign`，`nl2bench` 读回来就是 `$mux`，直接
+   `dfflibmap`**。更隐蔽的是 `dfflibmap` 会把**带 enable 的 flop 变成 flop + `$mux`**
+   （这个库没有 enable 单元），于是网表里重新出现 RTLIL 单元；`write_verilog` 把它们写成
+   三元 `assign`，`nl2bench` 读回来就是 `$mux`，直接
    `AssertionError: Unknown cell $mux- are you sure the design is combinational?`。
    修法是 `dfflibmap` 之后再 `techmap` + `abc -liberty` 一次。
+3. **LiteX 会丢掉没有用到的 pad。** 实测：三个 pad 只 `platform.request()` 一个输入，
+   生成的 `vexriscv.v` 里只有 `scan_in` 留下；`scan_out`（输出）因为没人驱动而消失。
+   所以三个扫描端口不在 RTL 里申请，而是在**即将被扫描的网表**里加 —— 那里才是它们
+   物理上存在的位置。而且必须用 `add -input/-output`：`addWire` + `port_input` 只把
+   wire 写进模块体、不写进模块头，下一个 reader 直接报
+   `ERROR: Module port \`scan_enable' is not declared in module header.`
+4. **宏的 blackbox 定义不会跟着网表走。** 分三个 yosys 进程之后，`sdff_cut` 在只读
+   `3-scanned.v` 的会话里报 `ERROR: Macro \u_rom's type … has no definition.`，
+   因此 `definitions=`（`sram_bb.v`）在每个 phase 都要重新读一次 —— 这与真实 flow 把宏
+   作为独立 view 提供给每个 step 是同一件事。
 
 真实 VexRiscv SoC（`build/ihp130/vexriscv`，`sg13cmos5l_stdcell_typ_1p20V_25C`）实测全链：
 
@@ -383,22 +398,51 @@ quaigh/nl2bench。所以 `.#cut` 现在同时带上这三样：
 |---|---|
 | 映射后 flip-flop | 2602（全部 `sg13cmos5l_dfrbpq_1`），未映射 0 |
 | `scan_replace` 替换 | 2602 / 2602 → `sg13cmos5l_sdfrbpq_1` |
-| cutaway 端口 | 2607 输入 / 2635 输出 |
+| 扫描端口 | `scan_enable`(in)、`scan_in`(in)、`scan_out`(out)，由 ports 步加入 |
+| chain | 1 条，长度 2602，**每个 scan cell 恰好一次**（missing 0 / duplicate 0） |
+| chain 连线 | 头接 `scan_in`、逐级 `SCD←上一级 Q`、`SCE` 共用、末级接 `scan_out`，全部为真 |
+| cutaway 端口 | 2609 输入 / 2636 输出 |
 | cutaway 残存时序单元 | **0**（组合网表） |
-| `nl2bench` | 30136 gates，2669 输入 → BENCH 成功 |
-| quaigh faults | possible 160968 / unique 47998 |
-| 随机图样 | 384 条 → 87.22% |
-| **压缩后** | **1882 条 → 99.26%（47641/47998）** |
+| quaigh faults | unique 47998 |
+| **压缩后覆盖** | **99.25%（1951 条图样；随机图样阶段是 87% 左右）** |
 
-所以 `dft_run.evidence()` 里 `measurements` 现在是有数的（`atpg_fault_coverage` 取
-quaigh **最后**一行，前面那个 87.22% 只是随机图样的中间结果；`scan_flops`、`cutaway_*`
-由 `scan_chain.measure()` 从网表里数出来）。仍然保持 `rules_proven: []`：覆盖率不等于
-DFT-001（normal-mode LEC）、DFT-003（chain 顺序）、DFT-005（capture timing）等规则
-已经证明，`status` 也仍然只说明"工具齐了、配置写出来了"。
+### 7.2.3 chain.yml 与"链是对的"这件事
 
-还没做的：真正的 scan chain stitching（`Difetto.TopologicalChain` 的 `chain.yml` 未被
-读取，所以 `scan_chains` 仍是 `null`）、Quaigh 的 golden 仿真（`quaigh sim` + cocotb）、
-以及把这套网表交给 PnR 的那一半。
+`chain.yml` 用的是 difetto 的 schema：
+
+```yaml
+- name: chain_0
+  partitions:
+  - name: default
+    scan_lists:
+    - insts:
+      - _15410_
+      - _15411_
+```
+
+谁是**权威**：网表。`chain_report()` 拿 `3-scanned.v`（有哪些 scan cell）与
+`4-chains.yaml`（链声称包含谁）对照，再解析 `4-chained.v` 里每个 cell 的 `SCD/SCE/Q`
+连接，得到三个彼此独立的事实：
+
+| 事实 | 缺了它会怎样 |
+|---|---|
+| `complete` | 链里少一个 flop → 它永远不被 shift，任何工具都不会报错 |
+| `connected`：head / 逐级连接 / 共用 `SCE` / sink | 链在文件里"看起来"完整，网表里可能根本没接上 |
+| `scan_ports` | 链没有出口（LiteX 就会这样）时先暴露出来，而不是等到缝合失败 |
+
+`connected` 在没有 `4-chained.v` 时是 `None`（**未知**，不是通过）。这一条是被实测出来
+才写进去的：最初的 stitcher 自己比较 `SigSpec` 字符串来判断"我接好了"，那个比较在真实
+网表上返回 false（pyosys 的 `SigSpec` 表示不同），于是报告说没接上、而网表其实是接上的。
+把检查搬到"解析写出来的网表"之后，写的和检查的是同一个东西。
+
+剩下的 gap（都是下一批，且都不需要 `.#default` 那个小时级 shell）：
+
+| 缺口 | 说明 |
+|---|---|
+| 物理链 | `Difetto.Chain`（OpenROAD `chain.tcl`）在 PnR 里按位置/线长优化后缝合；同一份 `chain.yml` 解析器直接可读 |
+| 链的功能仿真 | `Difetto.ValidateChain`（cocotb）用 `chain.yml` + 网表 shift 一遍；需要 cocotb + iverilog 的 testbench |
+| 图样装配与回放 | `Difetto.AssemblePatterns` / `SimulateTestVectors`：把 quaigh 的 cutaway 图样映射回 `chain.yml` 顺序，再仿真 |
+| SRAM 内部测试 | 宏已被 cut 出 ATPG 网表，内部故障模型仍要靠 MBIST（已实现，见 §6） |
 
 ## 8. Coverage 报告方式
 

@@ -259,11 +259,17 @@ def evidence(out_dir, profile="vexriscv", caps=None, root=None):
         "measurements": {
             # the keys a real DFT run has to fill in
             "atpg_fault_coverage": measured["atpg_fault_coverage"],
-            "scan_chains": None,  # stitching writes the chains; not read yet
+            "scan_chains": measured["scan_chains"],
             "scan_flops": measured["scan_flops"],
             "sdff_cut_netlist": str(cut_netlist) if cut_netlist.is_file() else None,
             "mbist_run": None,
-            # and what the chain can already say about itself
+            # and what the chain can already say about itself: membership
+            # against the netlist (`complete`), the wiring the stitcher checked,
+            # and the ports the chain enters and leaves through
+            "scan_ports": measured["scan_ports"],
+            "scan_chain_flops": measured["scan_chain_flops"],
+            "scan_chain_complete": measured["scan_chain_complete"],
+            "scan_chain_connected": measured["scan_chain_connected"],
             "mapped_flops": measured["mapped_flops"],
             "mapped_flops_unmapped": measured["mapped_flops_unmapped"],
             "cutaway_inputs": measured["cutaway_inputs"],
