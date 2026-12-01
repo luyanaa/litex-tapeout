@@ -15,6 +15,7 @@ where, because a mistake there looks exactly like a broken chain:
 """
 
 import json
+import re
 
 from litex_tapeout.flow import chain_sim
 
@@ -144,6 +145,26 @@ def test_the_testbench_compares_both_ends_of_the_chain(tmp_path):
     assert plan_file["patterns"] == 1
     # with a limit the second vector is never looked at, so nothing is skipped
     assert plan_file["skipped_reset"] == 0
+
+
+def test_no_vector_the_testbench_reads_is_declared_backwards(tmp_path):
+    """Measured: `$readmemb` fills the leftmost character into the leftmost bit.
+
+    A `[1:0] primary` therefore put the vector's `serial_rx` bit on `sys_rst`,
+    which mismatched 440 of 2602 captured values while the netlist and the
+    golden file agreed with each other perfectly.  Index 0 has to be the first
+    character for every array the testbench loads, so no range may descend.
+    """
+
+    built = chain_sim.write(tmp_path, BENCH, _tv(), _golden(), ("_1_", "_2_"), limit=1)
+    tb = (tmp_path / chain_sim.ARTIFACTS["testbench"]).read_text(encoding="utf-8")
+    arrays = re.findall(r"reg \[([\w-]+):([\w-]+)\]\s+(\w+)\s+\[0:PATTERNS-1\];", tb)
+    assert len(arrays) == 5, arrays       # shift_in, capture, drive, expect, primary
+    for high, low, name in arrays:
+        assert high == "0" and low != "0", f"{name} is [{high}:{low}]"
+    # the two-bit vector is the one that was wrong: keep it under its own name
+    assert "reg [0:1] primary [0:PATTERNS-1];" in tb
+    assert built.patterns == 1
 
 
 def test_the_sram_model_drives_its_output_from_a_register(tmp_path):

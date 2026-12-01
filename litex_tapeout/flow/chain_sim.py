@@ -363,13 +363,16 @@ def testbench(plan_, drive_pins, expect_pins, *, clock_period_ns=20):
         "    .scan_out(scan_out)",
         "  );",
         "",
-        # ascending ranges: `$readmemb` then fills index 0 with the first
-        # character, so an index in the plan string is an index here
+        # ascending ranges, every one of them: `$readmemb` fills the leftmost
+        # character into the leftmost bit of a vector, so only an ascending
+        # range makes string index == bit index.  `[1:0]` here once drove
+        # `sys_rst` from the vector's `serial_rx` bit and turned every
+        # reset-sensitive cone into a mismatch.
         "  reg [0:CHAIN-1] shift_in [0:PATTERNS-1];",
         "  reg [0:CHAIN-1] capture  [0:PATTERNS-1];",
-        "  reg [0:", f"{max(drive_bits - 1, 0)}] macro_drive [0:PATTERNS-1];",
-        "  reg [0:", f"{max(expect_bits - 1, 0)}] macro_expect [0:PATTERNS-1];",
-        "  reg [1:0] primary [0:PATTERNS-1];",
+        f"  reg [0:{max(drive_bits - 1, 0)}] macro_drive [0:PATTERNS-1];",
+        f"  reg [0:{max(expect_bits - 1, 0)}] macro_expect [0:PATTERNS-1];",
+        "  reg [0:1] primary [0:PATTERNS-1];",
         "  reg po [0:PATTERNS-1];",
         "",
         "  integer k, i, mismatches, checks;",
