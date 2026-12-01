@@ -435,14 +435,51 @@ quaigh/nl2bench。所以 `.#cut` 现在同时带上这三样：
 网表上返回 false（pyosys 的 `SigSpec` 表示不同），于是报告说没接上、而网表其实是接上的。
 把检查搬到"解析写出来的网表"之后，写的和检查的是同一个东西。
 
-剩下的 gap（都是下一批，且都不需要 `.#default` 那个小时级 shell）：
+剩下的 gap（下一批；物理链需要 `.#default` 那个小时级 shell，其余都不需要）：
 
 | 缺口 | 说明 |
 |---|---|
 | 物理链 | `Difetto.Chain`（OpenROAD `chain.tcl`）在 PnR 里按位置/线长优化后缝合；同一份 `chain.yml` 解析器直接可读 |
-| 链的功能仿真 | `Difetto.ValidateChain`（cocotb）用 `chain.yml` + 网表 shift 一遍；需要 cocotb + iverilog 的 testbench |
-| 图样装配与回放 | `Difetto.AssemblePatterns` / `SimulateTestVectors`：把 quaigh 的 cutaway 图样映射回 `chain.yml` 顺序，再仿真 |
+| 回放的残差 | 见 §7.2.4：`.d` 对照还有约 5% 不一致，尚不能作为通过项 |
 | SRAM 内部测试 | 宏已被 cut 出 ATPG 网表，内部故障模型仍要靠 MBIST（已实现，见 §6） |
+
+### 7.2.4 把图样真的 shift 过链：`chain_sim`
+
+`chain_sim` 把 quaigh 的图样在**缝合后的网表**上回放，用库自带的 Verilog 模型仿真：
+
+| 阶段 | 做什么 | 对照什么 |
+|---|---|---|
+| load | `scan_enable=1`，把 `.q` 状态按链序 shift 进去（2602 拍） | — |
+| settle | 云逻辑稳定后采样 `serial_tx` 与宏引脚 | golden 输出 |
+| capture | `scan_enable=0`，一拍 | — |
+| shift out | 2602 拍移出，逐级比较 | 图样的 `.d` 值 |
+
+golden 输出来自 `quaigh sim`（图样文件里只有输入，没有输出）。三个**实测**出来的坑：
+
+1. **PDK 库模型在 iverilog 下全是 x。** 模型把行为挂在 `delayed_CLK`/`delayed_D` 这些
+   网上，由 `specify` 段驱动；iverilog 明确说
+   `Timing checks are not supported and delayed signal ... will not be driven`。
+   实测：单颗 `sdfrbpq_1` 加任何激励都保持 x —— 头几轮"回放 mismatch"因此毫无意义。
+   `prepare_models()` 把这些网系回源信号（只丢时序、不丢逻辑）；之后同一颗 flop 的
+   行为是 SCE=1 走 SCD、SCE=0 走 D、RESET_B=0 清零。
+2. **总线位序。** 字符串按升序放（位置 `offset+bit` 就是引脚 bit），TB 用
+   `[offset +: width]` 驱动、`[offset+bit]` 比较。一开始按 MSB 优先放，整条
+   `A_ADDR`/`A_DOUT` 全错位，表现正好是"宏引脚全不匹配、flop 全匹配"。
+3. **时钟不能由向量给。** 回放自己驱动 `sys_clk`，所以 `u_ram/A_CLK = BUF(sys_clk)`
+   这类输出无法用图样里那一位对照，必须显式排除，否则永远记成 mismatch。
+
+实测（12 条图样 × 2919 个对照点 = 35028）：
+
+| 指标 | 实测值 |
+|---|---|
+| 图样 | 12 条（另有 4 条因 `sys_rst=1` 跳过：异步复位会清掉链，无法 shift） |
+| 链载入/移出 | 12 × 2602 拍，`scan_out` 逐级比较 |
+| 宏引脚 + `serial_tx` | **全部匹配**（修掉位序之后） |
+| 捕获的 `.d` | 35028 中 **1561 不匹配**（≈5%，集中在每条约 130 个 flop） |
+
+所以这一步现在**还不是通过项**：`pattern_mismatches` 照实写进 evidence。残差的下一步
+是先按支撑集把"依赖宏输入/时钟"的 flop 分类，再判断是回放漏了某个宏输出，还是图样
+本身带 don't-care。
 
 ## 8. Coverage 报告方式
 

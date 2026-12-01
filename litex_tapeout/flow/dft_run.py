@@ -276,6 +276,11 @@ def evidence(out_dir, profile="vexriscv", caps=None, root=None):
             "cutaway_outputs": measured["cutaway_outputs"],
             "cutaway_sequential_cells": measured["cutaway_sequential_cells"],
             "test_vectors": measured["test_vectors"],
+            # the replay: how many ATPG vectors were shifted through the chain,
+            # how many comparisons that took, and how many disagreed
+            "patterns_replayed": measured["patterns_replayed"],
+            "patterns_checked": measured["patterns_checked"],
+            "pattern_mismatches": measured["pattern_mismatches"],
         },
         "next": shell_command(
             f"librelane {prepared['dft']} --pdk {DEFAULT_PROCESS} "

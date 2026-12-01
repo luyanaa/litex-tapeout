@@ -40,7 +40,11 @@ The five steps, and why the order is not a matter of taste:
     treat as a truth table.  ``-test_mode``/``-clock`` are accepted and ignored.
 
 Then ``nl2bench`` writes BENCH and ``quaigh atpg`` writes vectors; the only
-number that means anything there is the coverage in its log.
+number that means anything there is the coverage in its log.  Finally
+``chain_sim`` replays those vectors on the *chained* netlist: load the state
+through the chain, compare what the design drives, capture, shift out and
+compare the captured ``.d`` values -- which is the only step that proves the
+chain carries a test through the real cells.
 
 The readers below exist because a step that silently does nothing is the failure
 mode worth engineering against: ``measure()`` reports the mapped flop count, the
@@ -96,7 +100,13 @@ ARTIFACTS = {
     "cutaway": "5-cutaway.v",
     "bench": "6-cutaway.bench",
     "test_vectors": "7-test-vectors.txt",
+    # `quaigh sim`: the outputs each vector must produce, which is also what
+    # the replay compares against
+    "golden": "7-golden.txt",
     "atpg_log": "atpg.log",
+    # what `chain_sim` writes: the replayed vectors and the simulator's verdict
+    "sim_results": "8-chain-sim.json",
+    "sim_log": "8-chain-sim.log",
 }
 
 #: The test access ports a scan chain needs.  ``scan_out`` is an output and is
@@ -501,6 +511,9 @@ def command(out_dir, *, liberty, mapping, sources, top="vexriscv",
         # the coverage only exists in quaigh's own output, so the run keeps it
         f"quaigh atpg --output {out / ARTIFACTS['test_vectors']} "
         f"{out / ARTIFACTS['bench']} > {out / ARTIFACTS['atpg_log']} 2>&1",
+        # and the vectors' own outputs: a vector file has inputs only
+        f"quaigh sim --output {out / ARTIFACTS['golden']} "
+        f"--input {out / ARTIFACTS['test_vectors']} {out / ARTIFACTS['bench']}",
     ]
     return "\n".join(steps) + "\n"
 
@@ -827,6 +840,28 @@ class Cutaway:
         return self.sequential_count == 0
 
 
+def _replay(sim_json, sim_log, key):
+    """One field of the replay result: the JSON first, the log as a fallback.
+
+    The log is what the simulator printed; the JSON is that line parsed and
+    written down by the step.  Reading both means a crashed run leaves ``None``
+    instead of a number nobody produced.
+    """
+
+    if sim_json:
+        try:
+            return json.loads(sim_json).get(key)
+        except json.JSONDecodeError:
+            pass
+    if not sim_log:
+        return None
+    match = re.search(r"CHAIN_SIM patterns=(\d+) checks=(\d+) mismatches=(\d+)",
+                      sim_log)
+    if not match:
+        return None
+    return int(match.group({"patterns": 1, "checks": 2, "mismatches": 3}[key]))
+
+
 def measure(out_dir):
     """What the artefacts in ``out_dir`` actually say.
 
@@ -843,6 +878,8 @@ def measure(out_dir):
     chained_text = _text(out / ARTIFACTS["chained"])
     atpg_log = _text(out / ARTIFACTS["atpg_log"])
     vectors = _text(out / ARTIFACTS["test_vectors"])
+    sim_log = _text(out / ARTIFACTS["sim_log"])
+    sim_json = _text(out / ARTIFACTS["sim_results"])
 
     mapped = None
     if mapped_text is not None:
@@ -880,6 +917,9 @@ def measure(out_dir):
         "cutaway_sequential_cells": (None if cutaway is None
                                      else cutaway.sequential_count),
         "atpg_fault_coverage": atpg_coverage(atpg_log),
+        "patterns_replayed": _replay(sim_json, sim_log, "patterns"),
+        "patterns_checked": _replay(sim_json, sim_log, "checks"),
+        "pattern_mismatches": _replay(sim_json, sim_log, "mismatches"),
         "test_vectors": None if vectors is None else sum(
             1 for line in vectors.splitlines() if line.strip()),
         "artifacts": {key: (out / name).is_file()
