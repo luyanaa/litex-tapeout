@@ -477,7 +477,7 @@ quaigh/nl2bench。所以 `.#cut` 现在同时带上这三样：
 | capture | `scan_enable=0`，一拍 | — |
 | shift out | 2602 拍移出，逐级比较 | 图样的 `.d` 值 |
 
-golden 输出来自 `quaigh sim`（图样文件里只有输入，没有输出）。四个**实测**出来的坑：
+golden 输出来自 `quaigh sim`（图样文件里只有输入，没有输出）。五个**实测**出来的坑：
 
 1. **PDK 库模型在 iverilog 下全是 x。** 模型把行为挂在 `delayed_CLK`/`delayed_D` 这些
    网上，由 `specify` 段驱动；iverilog 明确说
@@ -498,6 +498,15 @@ golden 输出来自 `quaigh sim`（图样文件里只有输入，没有输出）
    `test_no_vector_the_testbench_reads_is_declared_backwards`：TB 里每个 `$readmemb`
    数组都必须是 `[0:N]`。
 
+5. **驱动时不能和采样边沿同拍（本轮修掉的第二个测试台 bug）。** 原来自 `posedge` 返回后
+   立刻赋值 `scan_in` / `scan_enable`，测试台与 DUT 的采样位于同一个 active region。改成
+   一律在 `negedge` 驱动、`posedge` 采样之后再到下一个 `negedge` 取稳定点，capture 只保留
+   唯一一个 `scan_enable=0` 的上升沿，`scan_enable` 到下一个下降沿才复位。守卫是
+   `test_the_testbench_drives_on_the_falling_edge`。实测：改前逐 cell dump Q 会看到状态
+   整体错位一格（`state[p] == expected[p+1]`，2601/2602），改后 L1 为 0（见下表）。
+   改后 12 条图样的总数仍是 213/35028——所以这个 race 在本例里没有改变结论，但它让测量
+   不再依赖事件顺序，下面那张表才有意义。
+
 实测（12 条图样 × 2919 个对照点 = 35028）：
 
 | 指标 | 实测值 |
@@ -517,10 +526,33 @@ golden 输出来自 `quaigh sim`（图样文件里只有输入，没有输出）
 | 197 个是捕获值，且是**精确取反** | 逐级打印 `scan_out`（第 1 条图样 26 个例外）：`got` 全都等于 `1 - exp`；集中在少数 id 区间（`_17978_`–`_18009_`、`_17214_`–`_17228_`、`_15419_`–`_15436_`），这些单元的 D 由 `a21oi`/`oai` 这类取反门直接驱动 |
 | 16 个是时钟引脚 | `u_ram/A_CLK[0]` / `u_rom/A_CLK[0]` 各 8 条：坑 3，应由 TB 显式排除，而不是记成 mismatch |
 
-下一步不是继续改 TB，而是把 `4-chained.v` 与 `5-cutaway.v` 的同一个 D 锥逐门比较（已核对
-`a21oi_1` 的库模型与 bench 表达式是同一个函数，所以怀疑点落在 `sdff_cut` 对个别锥的极性
-处理上）。在那之前，`chain_sim` 的结论只能是"宏引脚与 `serial_tx` 全部一致、链能完整
-shift，捕获值 99.4% 一致"。
+### 残差四级定位（本轮做完前三级）
+
+不再靠最终 `scan_out` 猜，而是在同一次仿真里把每一级都 dump 出来（2602 个 cell 各一位）：
+
+| 级 | 比较 | 含义 | 实测（第 1 条图样） |
+|---|---|---|---|
+| L1 | 装载后的 Q vs 图样的 `.q` | 装载/链序 | **0/2602 不一致** |
+| L2 | 仿真里每个 cell 的 D 网 vs 由 L1 状态算出的 bench `.d` | 组合逻辑与极性 | **26/2602 不一致** |
+| L3 | capture 后的 Q vs L2 的 D | scan cell / 时钟 / mux | **0/2602 不一致** |
+| L4 | 移出流 vs capture 后的 Q | 链序与采样 | 0（L3 与移出流一致） |
+
+三条结论，都是测出来的，不是推断的：
+
+1. 装载和链序是对的（L1 为 0），cell 模型与 capture 也是对的（L3 为 0）——所以问题不在
+   TB 的 shift 方向、也不在 `sg13cmos5l_sdfrbpq_1` 的 SCE/SCD/RESET_B 处理；
+2. 差异已经收敛到 **26 个 flop 的组合 D 输入**：`4-chained.v` 仿真给出的 D 与 golden 的
+   `.d` 不同，而 `5-cutaway.v`（用同一套库模型、同一份状态驱动）能与 golden 逐位一致；
+3. 因此"取反"这个现象出现在 L2，而不是 capture。`a21oi_1` 的库模型（`~(A1·A2+B1)`）与
+   bench 表达式已逐项核对是同一个函数，所以既不是模型极性、也不是 `sdff_cut` 在源码里
+   对反相门做了什么特殊处理。
+
+已核对：`_17216_` 的 D 锥在两个网表里是**同一组 142 个 cell、同一组边界**，只是 cutaway 把
+状态位写成端口 `\<cell>.q`（例如 `\VexRiscv._zz_dBus_cmd_payload_data [0]` ↔ `\_17439_.q`）。
+所以下一步是把锥走完再比对：当前走法在 `count[*]`、`ram_ack`、`rom_ack`、`interface0_*`
+这些网前停下（它们由 Yosys 的拼接 `assign` 驱动，解析器还没处理），差异很可能就藏在那里。
+在那之前，`chain_sim` 的结论只能写到"宏引脚与 `serial_tx` 全部一致、链能完整 shift、
+装载与 capture 都正确、捕获值 99.x% 一致"。
 
 ## 8. Coverage 报告方式
 

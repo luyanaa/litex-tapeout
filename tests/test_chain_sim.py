@@ -167,6 +167,33 @@ def test_no_vector_the_testbench_reads_is_declared_backwards(tmp_path):
     assert built.patterns == 1
 
 
+def test_the_testbench_drives_on_the_falling_edge(tmp_path):
+    """Measured: a drive assigned at a rising edge loses the last shifted bit.
+
+    The flop and the testbench then sit in the same active region, so the first
+    bit of the shift can be sampled twice and the vector lands one position off
+    in the chain -- which every later comparison then reports as a mismatch in
+    the logic.  Every drive is therefore separated from its sampling edge, and
+    the capture edge is the only rising edge with the scan mux in function mode.
+    """
+
+    built = chain_sim.write(tmp_path, BENCH, _tv(), _golden(), ("_1_", "_2_"), limit=1)
+    tb = (tmp_path / chain_sim.ARTIFACTS["testbench"]).read_text(encoding="utf-8")
+    assert ("        scan_in = shift_in[k][i];\n"
+            "        @(posedge clk);\n"
+            "        @(negedge clk);") in tb
+    assert ("      scan_enable = 0;\n"
+            "      @(posedge clk);\n"
+            "      @(negedge clk);\n"
+            "      scan_enable = 1;") in tb
+    lines = tb.splitlines()
+    for drive in ("serial_rx = primary[k][0];", "sys_rst = primary[k][1];",
+                  "dut.u_ram.dout_reg = macro_drive[k]"):
+        where = next(index for index, line in enumerate(lines) if drive in line)
+        assert "@(posedge" not in lines[where + 1], drive
+    assert built.patterns == 1
+
+
 def test_the_sram_model_drives_its_output_from_a_register(tmp_path):
     built = chain_sim.write(tmp_path, BENCH, _tv(), _golden(), ("_1_", "_2_"), limit=1)
     model = (tmp_path / chain_sim.ARTIFACTS["model"]).read_text(encoding="utf-8")
