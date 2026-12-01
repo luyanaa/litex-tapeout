@@ -404,8 +404,8 @@ def test_a_checker_that_fails_for_another_reason_is_an_error(tmp_path):
 
 def test_a_fault_the_checker_calls_detectable_is_counted_as_missed(tmp_path):
     # printed "1100" reverses to a=0,b=0, which detects nothing: the tool's
-    # pattern is unusable, but its verdict is still a proof that some pattern
-    # works, so the fault is an ATPG miss and not an unknown
+    # pattern is unusable, but the fault is still an ATPG miss, because the
+    # random search supplies a pattern that does detect it
     prover = fault_coverage.Equivalence(_stub(tmp_path, "1100"), "good.bench",
                                         AND_NOT, tmp_path / "work")
     summary = fault_coverage.coverage(
@@ -418,6 +418,38 @@ def test_a_fault_the_checker_calls_detectable_is_counted_as_missed(tmp_path):
     assert summary["classes"]["witness_unverified"] == 0
     sources = {entry.get("source") for entry in summary["classes"]["proofs"]}
     assert sources == {"random search"}
+
+
+def test_a_verdict_without_a_working_pattern_is_unproven_not_a_coverage_hole(
+        tmp_path):
+    # The checker is not sound in the direction that matters least: it has been
+    # observed to answer "not equivalent" for a fault that no input can detect,
+    # and to print a pattern that distinguishes nothing. Counting that against
+    # the design would invent a coverage hole, and calling it redundant would
+    # launder a claim into a proof. It is neither: it is unproven, and it leaves
+    # the denominator while staying visible in the report.
+    #
+    # y is always 0 here, so most of these faults cannot be detected by any
+    # pattern; the lying checker calls all of them detectable.
+    text = "INPUT(a)\nOUTPUT(y)\nna = NOT(a)\nz = AND(a, na)\ny = BUF(z)\n"
+    constant = faults.Bench.parse(text)
+    prover = fault_coverage.Equivalence(_stub(tmp_path, "1100"), "good.bench",
+                                        text, tmp_path / "work")
+    out = tmp_path / "exclusions.json"
+    summary = fault_coverage.coverage(
+        constant, ["0", "1"], ["0", "0"], prover=prover, random_tries=64,
+        witnesses=5, exclusions_out=str(out), bench_digest="0" * 64)
+    classes = summary["classes"]
+    assert classes["unproven"] == classes["undetected_classes"] > 0
+    assert classes["missed"] == 0 and classes["redundant"] == 0
+    assert classes["witness_unverified"] == classes["unproven"]
+    # what can be tested is tested: nothing was undetected and confirmable
+    assert classes["testable_classes"] == classes["classes"] - classes["unproven"]
+    assert classes["testable_coverage"] == 100.0
+    assert all(entry["witness"] is None for entry in classes["proofs"])
+    assert all("uncorroborated" in entry["note"] for entry in classes["proofs"])
+    # and nothing enters the exclusion list on the strength of it
+    assert json.loads(out.read_text())["faults"] == []
 
 
 def test_an_equivalent_verdict_goes_into_the_exclusion_list(tmp_path):
