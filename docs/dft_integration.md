@@ -582,3 +582,115 @@ testable fault coverage、excluded/aborted/undetected/untestable 数量、SRAM
 fault-model coverage、analog specification coverage、pad/interconnect coverage。
 `DftContract.report()` 目前只承载 `unproven` 规则与排除理由，等 ATPG/MBIST 结果
 落地后再由 EvidenceRecord 汇总成该结构。
+
+## 9. 与母本 Fault 的对照：本轮补的两处
+
+目标是把 `deps/difetto` 补到母本 `AUCOHL/Fault` 的状态。为了不靠印象，这一轮先把母本
+clone 下来逐文件对照（Fault 是一个 Swift 包，`Sources/Fault/*.swift`），再把差距分成三类：
+difetto **真的没有**的、**底层工具已经有只是没接**的、**路径不同但等价**的。
+
+### 9.1 对照表（源码级）
+
+| 能力 | Fault | difetto（本轮前） | 本轮之后 |
+|---|---|---|---|
+| ATPG 后端 | Atalanta / PODEM（外部进程，`Entries/atpg.swift`） | Quaigh（SAT） | 不变 |
+| 静态图样压缩 | 自己实现：`Compaction.swift`，先取 essential faults 再贪心覆盖 | 依赖 Quaigh 内部压缩 | 不变；但**报出去的覆盖率改成压缩后的那个数**（见 9.2） |
+| 黄金输出仿真 | `Simulator`（pyverilog 内核） | `quaigh sim` | 不变 |
+| 独立 fault simulation | 有：`Simulation.swift` | 无 | **仍缺** |
+| Per-fault 覆盖率 | 有：`CoverageMeta { ratio, faultPoints, sa0Covered, sa1Covered, sa0Uncovered, sa1Uncovered }` | 只有 quaigh 打印的一个总数 | **仍缺**（现在至少总数可核对：unique / detected / patterns 三个指标一起报） |
+| Fault site 枚举 | 有（`faultPoints`） | 无 | 仍缺 |
+| PRNG / 随机图样 | `RNG.swift` + `TVGenerator.swift` | 调用了 Quaigh 的随机阶段，但**无法配置** | **可配置**：`DFT_ATPG_NUM_RANDOM` / `DFT_ATPG_SEED` / `DFT_ATPG_NUM_CYCLES` |
+| Redundant fault | 有分类 | Quaigh 默认先删掉，无法保留 | **可保留**：`DFT_ATPG_REDUNDANT_FAULTS` → `--with-redundant-faults` |
+| 外部图样导入 | `Entries/asm.swift`（`asm` 子命令） | 无通用入口 | 仍缺 |
+| JTAG TAP 插入 | `JTAG.swift` + `Entries/tap.swift` | 无 | 仍缺 |
+| SVF 生成 | `SerialVectorFormat.swift` | 无 | 仍缺 |
+| 边界扫描 | `BoundaryScanRegister.swift` | Yosys pass `boundary_scan.cc` | 不变 |
+| 扫描链缝合 | 静态顺序：内部链 + BSR 拼成一条，`-cellModel` 校验 | OpenROAD `chain.tcl` + `scan_opt`（物理感知 + 线长优化） | 不变（这一侧 difetto 更强） |
+| 多链 | 也是单链（`chainInternal` / `chainTop` 各一条） | 单链，而且是**硬断言**（`assemble.py`、`chain.py`、`validate_chain.py`、`run_tvs.py` 各一处） | 仍单链 |
+| Macro / blackbox | 有 | 已打通 `sdff_cut -macro`（本仓库上一轮） | 不变 |
+| 图样 ↔ 产物的绑定 | `Metadata.swift`（Swift Codable） | 无：`zip()` 到短的一方就停 | **新增 contract**（见 9.3） |
+| DFT 专用 LEC / STA | 无 | 无 | 两边都缺 |
+
+两条结论，都是读源码得到的，不是猜的：
+
+1. **多链不是"difetto 落后于 Fault"**——`chainInternal`/`chainTop` 也是各一条链。它是两边
+   共同的缺口，所以 P0-A 的活是为 difetto 建 Scan Architecture IR，而不是"照抄母本"。
+2. 真正落后的是 **fault simulation / per-fault 报告 / JTAG / SVF** 这四项，以及一条被忽略
+   的**数据完整性**问题——那一条比前四项都便宜，而且先修它，其余四项的结论才可信。
+
+### 9.2 覆盖率报的是哪一个数（已修）
+
+`QuaighATPG` 原来用 `coverage_rx = re.compile(r"([\d.]+)% coverage")` 逐行找，**第一处匹配
+就 break**。Quaigh 每个阶段都打一行，第一行是随机阶段：
+
+| 阶段 | 图样 | 检出 | 覆盖率 |
+|---|---|---|---|
+| 随机（`Generated … random patterns`） | 448 | 42328/48000 | 88.18% |
+| 静态压缩后（`Kept … patterns`，真正写进文件的那批） | 1949 | 47640/48000 | 99.25% |
+
+也就是说，写进 `design__atpg__coverage` 的是**压缩前**的数（88.18%），而后面
+`QuaighSim` / `AssemblePatterns` / `SimulateTestVectors` 跑的是那 1949 条。
+
+现在 `scripts/common/atpg_report.py` 读**整个**日志：保留每个阶段，取最后一个作为覆盖率，
+并且交叉校验——各阶段声明的 fault universe 必须一致、detected 不能超过总数、`Kept N
+patterns` 必须等于文件里实际的图样条数（`check_pattern_count`）。指标变成：
+
+| 指标 | 含义 |
+|---|---|
+| `design__atpg__coverage` | 压缩后（即真正被验证的那批图样）的覆盖率 |
+| `design__atpg__coverage__random` | 压缩前随机阶段的覆盖率（对照用） |
+| `design__atpg__faults__unique` | 唯一故障数（48000） |
+| `design__atpg__faults__detected` | 检出数（47640） |
+| `design__atpg__patterns` | 写出的图样条数（1949） |
+
+日志里没有覆盖率行、或者数与文件对不上，现在会让步骤**失败**，而不是报一个静默的数字。
+
+### 9.3 图样与产物的绑定（新增）
+
+`assemble.py` 的重写完全是位置式的：某一位的含义由它在
+`chain.partitions[0].scan_lists[0].insts` 里的下标决定，而比较侧是 `zip(tvs, au)` ——
+**到短的一方就停**。所以一个被截断的、或者来自另一次运行的图样文件，看起来和好文件一样，
+而且"通过"的图样条数比 ATPG 生成的少。
+
+新增 `scripts/common/contract.py`（只用标准库）：`assemble.py` 在写图样时同时写一份
+`<design>.pattern-contract.json`：
+
+| 字段 | 内容 |
+|---|---|
+| `schema_version` / `fault_model` / `bit_order` | 1 / `stuck-at` / `msb-first`，不认识就拒绝，不猜 |
+| `pattern_count` / `input_width` / `output_width` / `chain_length` | 计数与宽度 |
+| `inputs` | cut 网表、bench、chain YAML、config、raw_tvs、raw_au、工艺 mapping 的 SHA-256 |
+| `outputs` | tvs / au / mask 的 SHA-256 |
+
+| 谁 | 做什么 |
+|---|---|
+| `assemble.py` | 先用名字解析全部端口（缺一个就报错并列出名字，不再 `KeyError`），再按宽度逐条检查图样；`zip(..., strict=True)`；写出 contract |
+| `run_tvs.py` | 起仿真前 `load` + `check_files(groups=("outputs",))`（输入侧的 digest 由持有它们的步骤负责）+ `check_batch`；两路图样用 `itertools.zip_longest` 并显式拒绝长度不等；`mask` 长度必须等于 `chain_length`；一个图样都没跑也不许算通过 |
+
+### 9.4 本轮验证
+
+| 项 | 结果 |
+|---|---|
+| 新单测 `tests/test_dft_pattern_contract.py` | 23 passed（contract 的往返/digest/宽度/计数/批次、ATPG 日志解析、以及"步骤确实用了这两个模块"的源码守卫） |
+| 全量 `pytest tests` | **373 passed, 2 subtests passed**（254 s；本轮之前 350） |
+| 真实日志解析（`build/ihp130/vexriscv/dft/atpg.log`，带 `\r` 进度条的原文件） | `coverage=99.25`、`random_coverage=88.18`、`unique=48000`、`detected=47640`、`patterns=1949`；同一目录 `7-test-vectors.txt` 里正好 **1949** 条图样，`check_pattern_count` 通过 |
+| 端到端 `deps/difetto` 自带 `test_spm`（sky130A，PnR→ATPG→Test 三段） | **本轮未完成**：`nix develop .#default` 需要现场构建/拉取 cocotb 等派生包，卡在 nix 的 source 下载上（16 分钟 0.3% CPU），已终止 |
+
+因此本轮**验证了什么、没验证什么**要说清楚：
+
+| 已验证 | 未验证 |
+|---|---|
+| `contract.py` / `atpg_report.py` 的行为（23 个用例，含真实日志原文） | `assemble.py` / `run_tvs.py` 走真实 nix 环境的端到端（依赖上面的 dev shell） |
+| 两个模块确实被 `assemble.py` / `run_tvs.py` / `steps.py` 调用（源码守卫） | 新加的 4 个 config 变量在真实 flow 里的取值与效果 |
+| 五个文件语法可编译（`py_compile`） | LibreLane 对新增 `DesignFormat("contract")` 与新增 `inputs` 的实际调度 |
+
+### 9.5 下一轮（按依赖顺序）
+
+1. **独立 fault simulation + per-fault 报告**（P0）：在 BENCH 上做 stuck-at 枚举与模拟，
+   输出 Fault 里 `CoverageMeta` 那种结构（faultPoints / covered / uncovered 分 sa0/sa1），
+   再用它复核 Quaigh 报的 99.25%。这一步和 difetto 现有的 `WriteBench` 输出天然对接。
+2. **多链**：Scan Architecture IR，然后改 `assemble` / `validate_chain` / `run_tvs` 里那四处
+   单链断言，`chain.tcl` 的 `-max_chains 1` 才只是其中一个开关。
+3. **JTAG TAP + SVF**：Fault 的 `tap` 子命令与 `SerialVectorFormat.swift` 是参考实现。
+4. **DFT 专用 LEC 与 STA**：`quaigh check-equivalence` 已经可用，可以先做 test_mode=0 的
+   功能等价，再补 shift/capture 的独立 SDC。
