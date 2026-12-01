@@ -18,6 +18,7 @@ written out and were worked through by hand, not recorded from a run.
 """
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -401,14 +402,69 @@ def test_a_checker_that_fails_for_another_reason_is_an_error(tmp_path):
         prover.prove(faults.Fault("a", 0))
 
 
-def test_an_unverified_witness_is_counted_rather_than_credited(tmp_path):
-    # a pattern that does not distinguish anything: a=0,b=0 on AND/NOT
+def test_a_fault_the_checker_calls_detectable_is_counted_as_missed(tmp_path):
+    # printed "1100" reverses to a=0,b=0, which detects nothing: the tool's
+    # pattern is unusable, but its verdict is still a proof that some pattern
+    # works, so the fault is an ATPG miss and not an unknown
     prover = fault_coverage.Equivalence(_stub(tmp_path, "1100"), "good.bench",
                                         AND_NOT, tmp_path / "work")
     summary = fault_coverage.coverage(
-        faults.Bench.parse(AND_NOT), ["11", "10"], ["10", "01"], prover=prover)
-    # this prover "proves" nothing: both undetected classes come back as
-    # not-equivalent, and neither printed pattern detects its fault
+        faults.Bench.parse(AND_NOT), ["11", "10"], ["10", "01"], prover=prover,
+        random_tries=64, witnesses=5)
     assert summary["classes"]["redundant"] == 0
-    assert summary["classes"]["witness_unverified"] == 2
+    assert summary["classes"]["missed"] == 2
+    # ... and the random search supplies a real test for both of them
+    assert summary["classes"]["witness_verified"] == 2
+    assert summary["classes"]["witness_unverified"] == 0
+    sources = {entry.get("source") for entry in summary["classes"]["proofs"]}
+    assert sources == {"random search"}
+
+
+def test_an_equivalent_verdict_goes_into_the_exclusion_list(tmp_path):
+    prover = fault_coverage.Equivalence(_stub(tmp_path, code=0), "good.bench",
+                                        AND_NOT, tmp_path / "work")
+    out = tmp_path / "exclusions.json"
+    summary = fault_coverage.coverage(
+        faults.Bench.parse(AND_NOT), ["11", "10"], ["10", "01"], prover=prover,
+        exclusions_out=str(out), bench_digest="0" * 64)
+    assert summary["classes"]["redundant"] == 2
     assert summary["classes"]["missed"] == 0
+    written = json.loads(out.read_text())
+    assert written["fault_model"] == "stuck-at"
+    assert written["bench_sha256"] == "0" * 64
+    assert written["faults"] == ["a stuck-at 1", "y/A0 stuck-at 1"]
+
+
+def test_random_search_finds_tests_for_detectable_faults_only():
+    bench = faults.Bench.parse(SHARED)
+    pattern = fault_coverage.random_search(bench, faults.Fault("a", 0), 64)
+    assert pattern is not None and set(pattern) <= {"0", "1"}
+    # a net that is stuck at its own constant can never be detected, however
+    # hard the search tries: z = a AND NOT(a) is always 0, so z sa0 is redundant
+    constant = faults.Bench.parse(
+        "INPUT(a)\nOUTPUT(y)\nna = NOT(a)\nz = AND(a, na)\ny = BUF(z)\n")
+    assert fault_coverage.random_search(constant, faults.Fault("z", 0), 256) is None
+    # ... while the other polarity changes every pattern
+    assert fault_coverage.random_search(constant, faults.Fault("z", 1), 4) is not None
+
+
+def test_dominance_collapse_drops_a_class_only_where_it_is_implied():
+    bench = faults.Bench.parse(AND_NOT)
+    listed = faults.enumerate_faults(bench)
+    summary = fault_coverage.coverage(bench, ["11", "10"], ["10", "01"])
+    masks = [1] * len(listed)
+    classes, _ = faults.equivalence_classes(bench, listed, masks)
+    dropped, violations = faults.dominance_collapse(bench, listed, masks, classes)
+    assert violations == []
+    # with everything detected, the AND's output sa1 is implied by its pins
+    assert len(dropped) == 1
+
+    # masks that break both implications are reported, and nothing is dropped
+    broken = [0] * len(listed)
+    for index, fault in enumerate(listed):
+        if fault.net == "y" and fault.pin is not None and fault.value == 1:
+            broken[index] = 0b1
+    dropped, violations = faults.dominance_collapse(bench, listed, broken, classes)
+    assert len(violations) == 2 and "not dominated" in violations[0]
+    assert dropped == set()
+    assert summary["classes"]["dominance_dropped"] == 1
