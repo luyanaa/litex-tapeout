@@ -75,10 +75,21 @@
     devShells = nix-eda.forAllSystems (system: let
       pkgs = mkPkgs system;
     in {
-      default = mkShell system;
-      # only what `sdff_cut` needs: a matching yosys with the plugin
+      default = (mkShell system).overrideAttrs (attrs: {
+        shellHook = (attrs.shellHook or "") + ''
+          export DIFETTO_PLUGIN="$(dirname "$(command -v yosys)")/../share/yosys/plugins/difetto.so"
+        '';
+      });
+      # only what `sdff_cut` needs: a matching yosys with the plugin.
+      # The plugin has to be named explicitly: `plugin -i difetto` looks under
+      # the datadir compiled into the yosys binary (its own store path), not the
+      # merged prefix, so the pass would appear to be missing.
       cut = pkgs.mkShell {
         packages = [(mkYosys system) pkgs.python3];
+        shellHook = ''
+          export DIFETTO_PLUGIN="$(dirname "$(command -v yosys)")/../share/yosys/plugins/difetto.so"
+          echo "yosys + difetto: yosys -m \$DIFETTO_PLUGIN -p 'help sdff_cut'"
+        '';
       };
     });
 

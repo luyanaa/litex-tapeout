@@ -305,8 +305,36 @@ nix build .#yosys-difetto-bin                                          # 同上�
 这一步是必要的：`yosys-difetto` 产物里**只有插件**
 （`share/yosys/plugins/difetto.so`），没有 yosys 可执行文件；而用系统 yosys 加载它会
 直接 ABI 失败（`undefined symbol: _ZN5Yosys4Pass14formatted_helpEv`），
-因为插件是按 nixpkgs 里那个 yosys 编的。把两者合并到同一个 prefix 后，yosys 会在
-自己的 datadir 下找到插件，不再需要 `-m`。
+因为插件是按 nixpkgs 里那个 yosys 编的。但合并 prefix **还不够**：`plugin -i difetto` 会去 yosys 二进制里编译进去的 datadir
+（它自己的 store 路径）找，而不是合并后的 prefix，所以用 `plugin -i difetto` 仍会报
+`No such command or cell type: sdff_cut`。可靠写法是显式给插件路径，`.#cut` 的
+`shellHook` 已导出该变量：
+
+```bash
+yosys -m "$DIFETTO_PLUGIN" -p "help sdff_cut"
+```
+
+已实测（`.#cut` 内、真实 VexRiscv 网表）：
+
+```
+-- Running command `help sdff_cut' --      ->  sdff_cut      （可用）
+sdff_cut -json_mapping scan_mapping.json -test_mode test_mode -clock sys_clk \
+         -macro u_ram -macro u_rom ; stat  ->  TRY3_EXIT=0
+```
+
+三点经验：`-test_mode/-clock` 对 `sdff_cut` 是**必填但被忽略**（只给一个名字即可）；
+`-macro` 每个实例一次。切前切后的实测对比（同一套 read/proc/flatten 命令）：
+
+| | `RM_IHPSG13` 实例数 | 端口声明数 |
+|---|---|---|
+| 切前 | 2 | 49 |
+| 切后（`-macro u_ram -macro u_rom`） | **0** | **83** |
+
+也就是说两颗宏确实被切成 cutaway 电路的输入/输出，`DFT_MACRO_CUT_LIST` 被真正执行
+（exit 0，无报错）。
+
+注意这仍然是对**未做 techmap** 的网表跑的：翻转器还是 `$dff`，没有 scan cell 替换，
+所以它证明的是"宏切除"这一环，还不是完整 DFT flow，也没有 ATPG coverage。
 
 已实测：`nix eval .#devShells.x86_64-linux.default.drvPath` 成功（EXIT=0，返回一个
 `devshell.drv`），说明组合可求值；真正进 shell 需要构建 yosys-difetto/pyo3 这一大坨
