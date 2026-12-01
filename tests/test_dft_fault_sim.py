@@ -280,3 +280,135 @@ def test_the_real_netlist_reproduces_the_real_golden_outputs():
     assert summary["gates"] == 30137
     # the first faults of the list are primary-input stuck-ats
     assert summary["faults"] == 40
+
+
+# -- equivalence collapsing and the redundancy proof -----------------------
+
+
+def test_equivalence_classes_cover_the_fault_list_and_are_checked_by_masks():
+    bench = faults.Bench.parse(AND_NOT)
+    listed = faults.enumerate_faults(bench)
+    summary = fault_coverage.coverage(bench, ["11", "10"], ["10", "01"])
+    # 14 faults collapse to: 4 primary-input faults, 4 for the AND, 2 for the NOT
+    assert summary["classes"]["classes"] == 10
+    assert summary["classes"]["detected_classes"] == 8
+    assert summary["classes"]["undetected_classes"] == 2
+    assert summary["classes"]["violations"] == []
+    # the classes partition the list: every fault is in exactly one
+    classes, violations = faults.equivalence_classes(
+        bench, listed, [1] * len(listed))
+    assert violations == []
+    assert sorted(index for cls in classes for index in cls) == list(range(len(listed)))
+
+
+def test_a_collapsing_rule_whose_members_disagree_is_reported_not_applied():
+    bench = faults.Bench.parse(AND_NOT)
+    listed = faults.enumerate_faults(bench)
+    # lie about one member's mask: the rule must not survive that
+    masks = [0] * len(listed)
+    for index, fault in enumerate(listed):
+        if fault.net == "y" and fault.pin == 0 and fault.value == 0:
+            masks[index] = 0b1
+    classes, violations = faults.equivalence_classes(bench, listed, masks)
+    assert len(violations) == 1 and "y (AND)" in violations[0]
+    assert sorted(index for cls in classes for index in cls) == list(range(len(listed)))
+
+
+def test_the_testable_coverage_leaves_proven_redundant_classes_out():
+    bench = faults.Bench.parse(AND_NOT)
+    listed = faults.enumerate_faults(bench)
+    classes = [[index] for index in range(len(listed))]
+    masks = [1 if index < 10 else 0 for index in range(len(listed))]
+    plain = faults.class_report(bench, listed, masks, classes, 2)
+    assert plain["classes"] == 14 and plain["detected_classes"] == 10
+    assert plain["testable_coverage"] == pytest.approx(100.0 * 10 / 14)
+    proved = faults.class_report(bench, listed, masks, classes, 2, redundant=4)
+    # four undetected classes are redundant, so they are not the design's fault
+    assert proved["testable_classes"] == 10
+    assert proved["testable_coverage"] == pytest.approx(100.0)
+    undetected = faults.class_report(bench, listed, masks, classes, 2, missed=2)
+    # a fault that is detectable but not covered stays in the denominator
+    assert undetected["testable_coverage"] == pytest.approx(100.0 * 10 / 14)
+    assert undetected["missed"] == 2
+
+
+# -- writing a fault into a netlist ----------------------------------------
+
+
+def test_a_pin_fault_changes_exactly_one_argument():
+    text = "INPUT(a)\nINPUT(b)\nOUTPUT(y)\ny = AND(a, b)\nn = NOT(y)\n"
+    mutated = faults.faulty_bench(text, faults.Fault("y", 0, pin=1))
+    lines = mutated.splitlines()
+    # declared before the first gate that reads it, not at the end of the file
+    assert mutated.index("__fault_vss__ = VSS()") < mutated.index("y = AND(")
+    assert "y = AND(a, __fault_vss__)" in lines
+    assert "n = NOT(y)" in lines
+    faults.Bench.parse(mutated)  # and it is still a netlist
+
+
+def test_a_net_fault_rewrites_the_driver_or_every_consumer():
+    text = "INPUT(a)\nOUTPUT(y)\nOUTPUT(z)\ny = AND(a, a)\nz = OR(a, y)\n"
+    # the net is a gate output: its driver becomes the constant
+    mutated = faults.faulty_bench(text, faults.Fault("y", 1))
+    assert "y = BUF(__fault_vdd__)" in mutated.splitlines()
+    faults.Bench.parse(mutated)
+    # the net is a primary input: every consumer reads the constant instead
+    mutated = faults.faulty_bench(text, faults.Fault("a", 0))
+    assert "y = AND(__fault_vss__, __fault_vss__)" in mutated.splitlines()
+    assert "z = OR(__fault_vss__, y)" in mutated.splitlines()
+    faults.Bench.parse(mutated)
+
+
+# -- reading the equivalence checker --------------------------------------
+
+STUB = """#!/bin/sh
+cat <<'OUT'
+Networks are not equivalent
+Test pattern:
+\t{witness}
+OUT
+exit {code}
+"""
+
+
+def _stub(tmp_path, witness="0101", code=1):
+    path = tmp_path / "stub-quaigh"
+    path.write_text(STUB.format(witness=witness, code=code))
+    path.chmod(0o755)
+    return path
+
+
+def test_the_printed_pattern_is_read_last_input_first(tmp_path):
+    prover = fault_coverage.Equivalence(_stub(tmp_path, "0110"), "good.bench",
+                                        AND_NOT, tmp_path / "work")
+    verdict = prover.prove(faults.Fault("a", 0))
+    assert verdict["equivalent"] is False
+    # quaigh prints the last input first; the report needs netlist order
+    assert verdict["witness"] == "0110"[::-1]
+
+
+def test_an_equivalent_verdict_needs_no_pattern(tmp_path):
+    prover = fault_coverage.Equivalence(_stub(tmp_path, code=0), "good.bench",
+                                        AND_NOT, tmp_path / "work")
+    assert prover.prove(faults.Fault("a", 0)) == {"equivalent": True,
+                                                  "witness": None}
+
+
+def test_a_checker_that_fails_for_another_reason_is_an_error(tmp_path):
+    prover = fault_coverage.Equivalence(_stub(tmp_path, code=2), "good.bench",
+                                        AND_NOT, tmp_path / "work")
+    with pytest.raises(faults.BenchError, match="failed on"):
+        prover.prove(faults.Fault("a", 0))
+
+
+def test_an_unverified_witness_is_counted_rather_than_credited(tmp_path):
+    # a pattern that does not distinguish anything: a=0,b=0 on AND/NOT
+    prover = fault_coverage.Equivalence(_stub(tmp_path, "1100"), "good.bench",
+                                        AND_NOT, tmp_path / "work")
+    summary = fault_coverage.coverage(
+        faults.Bench.parse(AND_NOT), ["11", "10"], ["10", "01"], prover=prover)
+    # this prover "proves" nothing: both undetected classes come back as
+    # not-equivalent, and neither printed pattern detects its fault
+    assert summary["classes"]["redundant"] == 0
+    assert summary["classes"]["witness_unverified"] == 2
+    assert summary["classes"]["missed"] == 0
