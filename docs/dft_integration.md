@@ -463,7 +463,7 @@ quaigh/nl2bench。所以 `.#cut` 现在同时带上这三样：
 | 缺口 | 说明 |
 |---|---|
 | 物理链 | `Difetto.Chain`（OpenROAD `chain.tcl`）在 PnR 里按位置/线长优化后缝合；同一份 `chain.yml` 解析器直接可读 |
-| 回放的残差 | 见 §7.2.4：`.d` 对照从 1561 降到 213（0.6%），剩下的 26 个单元是精确取反，仍不能作为通过项 |
+| 回放 | 见 §7.2.4：12 条图样 × 2917 个对照点 = 35004，**全部匹配**（最后 213 个是宏读数据的位序 bug，已修） |
 | SRAM 内部测试 | 宏已被 cut 出 ATPG 网表，内部故障模型仍要靠 MBIST（已实现，见 §6） |
 
 ### 7.2.4 把图样真的 shift 过链：`chain_sim`
@@ -477,7 +477,7 @@ quaigh/nl2bench。所以 `.#cut` 现在同时带上这三样：
 | capture | `scan_enable=0`，一拍 | — |
 | shift out | 2602 拍移出，逐级比较 | 图样的 `.d` 值 |
 
-golden 输出来自 `quaigh sim`（图样文件里只有输入，没有输出）。五个**实测**出来的坑：
+golden 输出来自 `quaigh sim`（图样文件里只有输入，没有输出）。六个**实测**出来的坑：
 
 1. **PDK 库模型在 iverilog 下全是 x。** 模型把行为挂在 `delayed_CLK`/`delayed_D` 这些
    网上，由 `specify` 段驱动；iverilog 明确说
@@ -489,7 +489,10 @@ golden 输出来自 `quaigh sim`（图样文件里只有输入，没有输出）
    `[offset +: width]` 驱动、`[offset+bit]` 比较。一开始按 MSB 优先放，整条
    `A_ADDR`/`A_DOUT` 全错位，表现正好是"宏引脚全不匹配、flop 全匹配"。
 3. **时钟不能由向量给。** 回放自己驱动 `sys_clk`，所以 `u_ram/A_CLK = BUF(sys_clk)`
-   这类输出无法用图样里那一位对照，必须显式排除，否则永远记成 mismatch。
+   这类输出无法用图样里那一位对照，必须显式排除，否则永远记成 mismatch。现在由
+   `clock_driven()` 对 bench 求每个宏输出引脚的传递支撑集，把"只由 `sys_clk` 支撑"的引脚
+   从对照里去掉，写进 `chain-sim-plan.json` 的 `clock_pins`，TB 里也不再生成它们的比较。
+   实测正好是 `u_ram/A_CLK` 与 `u_rom/A_CLK` 两个（原来各 8 条，共 16 个 mismatch）。
 4. **`$readmemb` 的顺序陷阱（这一轮定位到的 5% 残差来源）。** 向量数组必须用升序声明：
    `$readmemb` 把最左边的字符填进最左边的位，只有 `[0:N-1]` 才让"字符串下标 = 位下标"。
    `primary` 写成了 `reg [1:0]`，于是图样的 `serial_rx` 位被驱动到 `sys_rst` 上——12 条
@@ -507,52 +510,70 @@ golden 输出来自 `quaigh sim`（图样文件里只有输入，没有输出）
    改后 12 条图样的总数仍是 213/35028——所以这个 race 在本例里没有改变结论，但它让测量
    不再依赖事件顺序，下面那张表才有意义。
 
-实测（12 条图样 × 2919 个对照点 = 35028）：
+6. **宏读数据寄存器的位序（213 → 16 → 0 的真正来源）。** TB 用
+   `dut.<inst>.dout_reg = macro_drive[k][offset +: width]` 给宏输出赋值，而 `macro_drive`
+   声明为升序 `[0:63]`、`dout_reg` 是降序 `[31:0]`：part-select 把字符串位置 0 映射到
+   **bit 31**。于是设计读到的是**反序**的 ROM/RAM 字，`rom_bus_dat_r[10]` 顺着
+   `slave_sel_r` 传到 `a22oi` 之后的 flop D 上，表现成"捕获值精确取反"。改成逐位赋值
+   `dut.<inst>.dout_reg[bit] = macro_drive[k][offset + bit]`，与比较侧（同样按
+   `[offset + bit]` 逐位比较）用同一套下标。守卫：
+   `test_the_macro_read_data_is_driven_bit_by_bit`。坑 2 当时只修了比较侧和 `A_DOUT` 的
+   `[offset +: width]` 驱动，宏输出寄存器这一侧没改；两个方向都对齐，位序才真正一致。
+
+实测（12 条图样 × 2917 个对照点 = 35004）：
 
 | 指标 | 实测值 |
 |---|---|
 | 图样 | 12 条（另有 4 条因 `sys_rst=1` 跳过：异步复位会清掉链，无法 shift） |
 | 链载入/移出 | 12 × 2602 拍，`scan_out` 逐级比较 |
-| 宏引脚 + `serial_tx` | 除时钟引脚外**全部匹配**（修掉位序与 `primary` 之后） |
-| 捕获的 `.d` | 35028 中 **213 不匹配**（≈0.6%），修正前是 1561 |
+| 装载后的 Q | 与图样的 `.q` 逐 cell 一致 |
+| 宏引脚 + `serial_tx` | 314 + 1 位，**全部匹配** |
+| 捕获的 `.d` | 12 × 2602 位，**全部匹配** |
+| 合计 | `checks=35004, mismatches=0`（`8-chain-sim.json`） |
 
-所以这一步现在**还不是通过项**：`pattern_mismatches` 照实写进 evidence。残差 213 已经
-分解，而且"是不是图样的问题"已经用独立 oracle 否掉了：
+所以这一步现在是**通过项**：`checks=35004, mismatches=0`，写进 evidence 的
+`pattern_mismatches` 为 0。"是不是图样的问题"另外用独立 oracle 否掉过一次，这条 oracle
+仍然有效：
 
 | 事实 | 怎么得到 |
 |---|---|
-| 网表、golden、bench 三者一致 | 直接用 Python 对 `6-cutaway.bench`（30137 个门）求值，12 条图样 × 2920 个输出与 `8-golden.txt` **逐位相同**。没有 Verilog、没有链、没有 TB |
-| 因此残差在回放侧 | 上面的 oracle 排除了"图样带 don't-care""时钟/复位语义不同""宏输出没驱动"这三类解释 |
-| 197 个是捕获值，且是**精确取反** | 逐级打印 `scan_out`（第 1 条图样 26 个例外）：`got` 全都等于 `1 - exp`；集中在少数 id 区间（`_17978_`–`_18009_`、`_17214_`–`_17228_`、`_15419_`–`_15436_`），这些单元的 D 由 `a21oi`/`oai` 这类取反门直接驱动 |
-| 16 个是时钟引脚 | `u_ram/A_CLK[0]` / `u_rom/A_CLK[0]` 各 8 条：坑 3，应由 TB 显式排除，而不是记成 mismatch |
+| 网表、golden、bench 三者一致 | 直接用 Python 对 `6-cutaway.bench`（30137 个门）求值，12 条图样 × 2920 个输出与 `8-golden.txt` **逐位相同**（`cutaway_eval.py`）。没有 Verilog、没有链、没有 TB |
+| 直接仿真 `5-cutaway.v` | 12 条图样 × 2920 输出只差 `scan_out` 一位，其余与 golden 逐位一致（`scan_out` 是链的输出，cutaway 里没有链） |
+| 所以残差在回放侧 | 上面两条排除了"图样带 don't-care""时钟/复位语义不同""宏输出没驱动""库模型极性" |
 
-### 残差四级定位（本轮做完前三级）
+这一条通过项**覆盖什么、不覆盖什么**（evidence 的措辞按这张表写）：
 
-不再靠最终 `scan_out` 猜，而是在同一次仿真里把每一级都 dump 出来（2602 个 cell 各一位）：
+| 覆盖 | 不覆盖 |
+|---|---|
+| `sg13cmos5l_stdcell` 库模型 + 缝合后的网表 + quaigh 图样三者一致 | 物理链：PnR 里按位置/线长缝合后的链（还是 `.#default` 那条小时级路径） |
+| 2602 级链的装载、capture、移出全通 | ATPG 故障覆盖率（那是 `8-golden.txt` 之前的事） |
+| 314 个宏引脚边界 + `serial_tx` | SRAM/ROM 内部故障模型（宏已被 cut 出 ATPG 网表，内部靠 MBIST，见 §6） |
+| 4 条 `sys_rst=1` 的图样被跳过并计数 | 那 4 条图样确实没有被验证 |
 
-| 级 | 比较 | 含义 | 实测（第 1 条图样） |
+### 残差定位：宏读数据位序（已定案）
+
+上一轮停在"26 个 flop 的 D 输入不一致，差异在 Yosys 拼接 `assign` 之后"。这一轮把锥走完，
+结论是**回放侧的一个位序 bug**，既不是 `sdff_cut`、也不是库模型：
+
+| 步 | 做法 | 结果 |
+|---|---|---|
+| 1 | `cone_diff.py` 逐层比对两侧共享网（2602 个状态位 + 全部总线） | 差异沿 `slave_sel_r` 收敛到一颗 `a22oi` 门，其输入 `rom_bus_dat_r[10]` / `ram_bus_dat_r[10]` 不一致 |
+| 2 | 这两个网由宏的读数据驱动（`u_rom/dout_reg` / `u_ram/dout_reg`） | chained 侧 = 1，cutaway 侧 = 0 |
+| 3 | 看 TB 怎么给 `dout_reg` 赋值 | `dout_reg = macro_drive[k][offset +: width]` |
+| 4 | 位序 | `macro_drive` 升序 `[0:63]`、`dout_reg` 降序 `[31:0]`：part-select 把字符串位置 0 映射到 bit 31，设计读到的是反序的字 |
+
+四级定位（同一次仿真里每级都 dump，2602 个 cell 各一位）这一轮全部重跑：
+
+| 级 | 比较 | 修复前（第 1 条图样） | 修复后 |
 |---|---|---|---|
-| L1 | 装载后的 Q vs 图样的 `.q` | 装载/链序 | **0/2602 不一致** |
-| L2 | 仿真里每个 cell 的 D 网 vs 由 L1 状态算出的 bench `.d` | 组合逻辑与极性 | **26/2602 不一致** |
-| L3 | capture 后的 Q vs L2 的 D | scan cell / 时钟 / mux | **0/2602 不一致** |
-| L4 | 移出流 vs capture 后的 Q | 链序与采样 | 0（L3 与移出流一致） |
+| L1 | 装载后的 Q vs 图样的 `.q` | 0/2602 | 0/2602 |
+| L2 | 仿真里每个 cell 的 D 网 vs 由 L1 状态算出的 bench `.d` | **26/2602** | **0/2602** |
+| L3 | capture 后的 Q vs L2 的 D | 0/2602 | 0/2602 |
+| L4 | 移出流 vs capture 后的 Q | 0 | 0 |
 
-三条结论，都是测出来的，不是推断的：
-
-1. 装载和链序是对的（L1 为 0），cell 模型与 capture 也是对的（L3 为 0）——所以问题不在
-   TB 的 shift 方向、也不在 `sg13cmos5l_sdfrbpq_1` 的 SCE/SCD/RESET_B 处理；
-2. 差异已经收敛到 **26 个 flop 的组合 D 输入**：`4-chained.v` 仿真给出的 D 与 golden 的
-   `.d` 不同，而 `5-cutaway.v`（用同一套库模型、同一份状态驱动）能与 golden 逐位一致；
-3. 因此"取反"这个现象出现在 L2，而不是 capture。`a21oi_1` 的库模型（`~(A1·A2+B1)`）与
-   bench 表达式已逐项核对是同一个函数，所以既不是模型极性、也不是 `sdff_cut` 在源码里
-   对反相门做了什么特殊处理。
-
-已核对：`_17216_` 的 D 锥在两个网表里是**同一组 142 个 cell、同一组边界**，只是 cutaway 把
-状态位写成端口 `\<cell>.q`（例如 `\VexRiscv._zz_dBus_cmd_payload_data [0]` ↔ `\_17439_.q`）。
-所以下一步是把锥走完再比对：当前走法在 `count[*]`、`ram_ack`、`rom_ack`、`interface0_*`
-这些网前停下（它们由 Yosys 的拼接 `assign` 驱动，解析器还没处理），差异很可能就藏在那里。
-在那之前，`chain_sim` 的结论只能写到"宏引脚与 `serial_tx` 全部一致、链能完整 shift、
-装载与 capture 都正确、捕获值 99.x% 一致"。
+L2 的 26 个正是位序 bug 的直接证据：反序的宏数据经过 `slave_sel_r` 之后只污染了 26 个
+flop 的 D。这也解释了当初"精确取反"的错觉——`a21oi`/`oai` 这类门碰巧与被反序的数据位落在
+同一批 flop 上，于是 `sdff_cut` 和库模型被无辜怀疑了一轮。
 
 ## 8. Coverage 报告方式
 

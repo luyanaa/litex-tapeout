@@ -182,6 +182,54 @@ def pin_map(ports):
     return {"drive": drive, "expect": expect}
 
 
+#: A gate line of a BENCH file: ``out = GATE(in, in, ...)``.
+_GATE_RE = re.compile(r"^(\S+)\s*=\s*([A-Z0-9_]+)\((.*)\)$")
+
+#: The one input a replay cannot supply from the vector: it drives the clock.
+CLOCK_INPUT = "sys_clk"
+
+
+def clock_driven(bench_text, clock=CLOCK_INPUT):
+    """Macro pins the design drives from the clock alone.
+
+    A replay drives `sys_clk` with its own clock, so the vector's bit for
+    `sys_clk` is meaningless and any pin whose cone is just that bit cannot be
+    compared.  Measured: `u_ram/A_CLK` and `u_rom/A_CLK` are `BUF(sys_clk)` in
+    the cutaway, and comparing them cost 16 of 35028 checks for nothing.
+    """
+
+    graph = {}
+    for line in (bench_text or "").splitlines():
+        match = _GATE_RE.match(line.strip())
+        if match:
+            graph[match.group(1)] = [item.strip() for item in match.group(3).split(",")
+                                     if item.strip()]
+
+    memo = {}
+
+    def support(node, stack=frozenset()):
+        if node in memo:
+            return memo[node]
+        if node in stack:
+            return frozenset()
+        args = graph.get(node)
+        if args is None:
+            result = frozenset((node,))
+        else:
+            acc = set()
+            for arg in args:
+                acc |= support(arg, stack | {node})
+            result = frozenset(acc)
+        memo[node] = result
+        return result
+
+    outputs = re.findall(r"^OUTPUT\(([^)]+)\)", bench_text or "", re.MULTILINE)
+    return {name for name in outputs
+            if _MACRO_PIN_RE.match(name)
+            and support(name)
+            and support(name) <= {clock}}
+
+
 @dataclass(frozen=True)
 class VectorPlan:
     """The bit strings one simulation run needs, plus what was skipped."""
@@ -196,6 +244,7 @@ class VectorPlan:
     skipped_reset: int = 0
     skipped_length: int = 0
     skipped_golden: int = 0
+    clock_pins: tuple = ()
 
     @property
     def patterns(self):
@@ -208,7 +257,8 @@ class VectorPlan:
                 "skipped_golden": self.skipped_golden,
                 "macro_drive_bits": len(self.macro_drive[0]) if self.macro_drive else 0,
                 "macro_expect_bits": (len(self.macro_expect[0])
-                                      if self.macro_expect else 0)}
+                                      if self.macro_expect else 0),
+                "clock_pins": list(self.clock_pins)}
 
 
 def plan(bench_text, tv_text, golden_text, chain, limit=None):
@@ -235,6 +285,10 @@ def plan(bench_text, tv_text, golden_text, chain, limit=None):
 
     drive = pin_map(ports)["drive"]
     expect = pin_map(ports)["expect"]
+    # a pin the design drives from the clock itself cannot be compared: the
+    # replay supplies its own clock, so the vector's `sys_clk` bit means nothing
+    skipped_pins = clock_driven(bench_text)
+    expect = {name: bits for name, bits in expect.items() if name not in skipped_pins}
     # the testbench lays its columns out in plain pin-name order; a different
     # order here silently swaps whole buses (u_ram's data for u_rom's)
     drive_names = sorted(drive)
@@ -280,7 +334,8 @@ def plan(bench_text, tv_text, golden_text, chain, limit=None):
                       macro_drive=macro_drive, macro_expect=macro_expect,
                       primary=primary_bits, po=po_bits,
                       skipped_reset=skipped_reset, skipped_length=skipped_length,
-                      skipped_golden=skipped_golden)
+                      skipped_golden=skipped_golden,
+                      clock_pins=tuple(sorted(skipped_pins)))
 
 
 def sram_model(module=MACRO):
@@ -399,10 +454,17 @@ def testbench(plan_, drive_pins, expect_pins, *, clock_period_ns=20):
         "      // macro outputs are ATPG inputs: put the vector's value on them",
     ]
     for instance, pin, width, offset in drive:
-        # `+:` keeps the pin's own bit order: string position 0 is its MSB
-        lines.append(
-            f"      dut.{instance}.dout_reg = macro_drive[k][{offset} +: {width}];"
-            if pin == "A_DOUT" else f"      // {instance}/{pin} has no simulation driver")
+        if pin != "A_DOUT":
+            lines.append(f"      // {instance}/{pin} has no simulation driver")
+            continue
+        # one bit at a time: a part-select would have to agree with the model
+        # register's direction, and `macro_drive` is declared ascending while
+        # `dout_reg` descends, so `[offset +: width]` puts string position 0 on
+        # bit 31.  Measured: that reversal is what made the design read a
+        # different ROM word than the vector asked for.
+        for bit in range(width):
+            lines.append(f"      dut.{instance}.dout_reg[{bit}] = "
+                         f"macro_drive[k][{offset + bit}];")
     lines += [
         "      serial_rx = primary[k][0];",
         "      sys_rst = primary[k][1];",
@@ -482,8 +544,10 @@ def write(out_dir, bench_text, tv_text, golden_text, chain, *, limit=None):
                         ("primary", plan_.primary), ("po", plan_.po)):
         (out / ARTIFACTS[key]).write_text("".join(v + "\n" for v in values),
                                           encoding="utf-8")
+    compared = {name: bits for name, bits in pins["expect"].items()
+                if name not in plan_.clock_pins}
     (out / ARTIFACTS["testbench"]).write_text(
-        testbench(plan_, pins["drive"], pins["expect"]), encoding="utf-8")
+        testbench(plan_, pins["drive"], compared), encoding="utf-8")
     (out / ARTIFACTS["model"]).write_text(sram_model(), encoding="utf-8")
     (out / ARTIFACTS["plan"]).write_text(
         json.dumps(plan_.summary(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
