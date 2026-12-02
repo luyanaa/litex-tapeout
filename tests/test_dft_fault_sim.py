@@ -44,6 +44,9 @@ def _load(name):
     spec = importlib.util.spec_from_file_location(f"difetto_{name}",
                                                   SCRIPTS / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
+    # the module has to be in `sys.modules` while its body runs: `dataclass`
+    # looks the defining module up there, and finds nothing otherwise
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -54,6 +57,8 @@ faults = _load("faults")
 # the other copy raises
 sys.modules.setdefault("faults", faults)
 fault_coverage = _load("fault_coverage")
+sys.modules.setdefault("fault_coverage", fault_coverage)
+miter = _load("miter") if "miter" not in sys.modules else sys.modules["miter"]
 
 AND_NOT = """\
 INPUT(a)
@@ -443,11 +448,17 @@ def test_a_verdict_without_a_working_pattern_is_unproven_not_a_coverage_hole(
     assert classes["unproven"] == classes["undetected_classes"] > 0
     assert classes["missed"] == 0 and classes["redundant"] == 0
     assert classes["witness_unverified"] == classes["unproven"]
-    # what can be tested is tested: nothing was undetected and confirmable
-    assert classes["testable_classes"] == classes["classes"] - classes["unproven"]
-    assert classes["testable_coverage"] == 100.0
+    # an unproven class is counted as if it were detectable in the lower bound,
+    # and removed only from the upper one
+    assert classes["testable_classes"] == classes["classes"]
+    assert classes["coverage_lower"] == classes["testable_coverage"]
+    assert classes["coverage_upper"] == pytest.approx(
+        100.0 * classes["detected_classes"] /
+        (classes["classes"] - classes["unproven"]))
+    assert classes["coverage_upper"] == 100.0
+    assert classes["coverage_lower"] < classes["coverage_upper"]
     assert all(entry["witness"] is None for entry in classes["proofs"])
-    assert all("uncorroborated" in entry["note"] for entry in classes["proofs"])
+    assert all("unproven" in entry["note"] for entry in classes["proofs"])
     # and nothing enters the exclusion list on the strength of it
     assert json.loads(out.read_text())["faults"] == []
 
@@ -571,3 +582,220 @@ def test_the_unoptimized_writer_is_still_read_strictly():
     assert bench.filled_constants == ()
     with pytest.raises(faults.BenchError, match="topologically"):
         faults.Bench.parse("INPUT(a)\nOUTPUT(y)\ny = NOT(n)\nn = NOT(a)\n")
+
+
+# -- the miter, and the second opinion it gives ---------------------------
+
+MITERS = """#!/bin/sh
+cat <<'OUT'
+SAT solving finished - model found:
+
+  Signal Name             Dec       Hex           Bin
+  --------------- ----------- --------- -------------
+  \\i0                      1         1             1
+  \\i1                      0         0             0
+
+OUT
+exit 0
+"""
+
+NO_MODEL = """#!/bin/sh
+cat <<'OUT'
+SAT solving finished - no model found.
+OUT
+exit 0
+"""
+
+
+def _fake_yosys(tmp_path, body):
+    path = tmp_path / "fake-yosys"
+    path.write_text(body)
+    path.chmod(0o755)
+    return path
+
+
+def test_a_miter_compares_the_outputs_the_fault_reaches_and_shared_inputs():
+    # x feeds `y` only; `z` is independent of the fault, so putting it in the
+    # miter would only make the SAT problem bigger
+    bench = faults.Bench.parse(
+        "INPUT(a)\nINPUT(b)\nOUTPUT(y)\nOUTPUT(z)\n"
+        "x = AND(a, b)\ny = NOT(x)\nz = XOR(a, b)\n")
+    text = miter.miter_text(bench, faults.Fault("x", 1))
+    diff = [line for line in text.splitlines() if "assign diff" in line][0]
+    assert diff.count("^ 1") == 0           # one XOR'd output pair, not two
+    assert diff.count(" ^ ") == 1
+    # both copies of the netlist read the same input ports: a second set of
+    # input names would be implicit wires, tied to nothing, on one side
+    assert "input i0;" in text and "input i1;" in text
+    for line in text.splitlines():
+        if "assign" in line and "diff" not in line:
+            assert "good_i0" not in line and "bad_i0" not in line
+
+
+def test_the_miter_reads_the_model_yosys_prints(tmp_path):
+    bench = faults.Bench.parse(
+        "INPUT(a)\nINPUT(b)\nOUTPUT(y)\ny = AND(a, b)\n")
+    backend = miter.YosysMiter(bench, binary=_fake_yosys(tmp_path, MITERS),
+                               workdir=tmp_path / "miter")
+    verdict = backend.prove(faults.Fault("y", 1))
+    assert verdict["equivalent"] is False
+    # the table's last column is the value; the name column carries a backslash
+    assert verdict["witness"] == "10"
+    assert backend.calls == 1
+
+
+def test_a_miter_yosys_cannot_solve_stays_unknown(tmp_path):
+    bench = faults.Bench.parse(
+        "INPUT(a)\nOUTPUT(y)\ny = NOT(a)\n")
+    unsat = miter.YosysMiter(bench, binary=_fake_yosys(tmp_path, NO_MODEL),
+                             workdir=tmp_path / "a")
+    assert unsat.prove(faults.Fault("y", 0))["equivalent"] is True
+    broken = miter.YosysMiter(bench, binary=_fake_yosys(tmp_path, "#!/bin/sh\nexit 0\n"),
+                              workdir=tmp_path / "b")
+    verdict = broken.prove(faults.Fault("y", 0))
+    assert verdict["equivalent"] is None and "neither" in verdict["note"]
+
+
+class _Second:
+    """A stand-in backend with only the interface the caller uses."""
+
+    NAME = "stub"
+
+    def __init__(self, verdict):
+        self.verdict = verdict
+        self.calls = 0
+
+    def prove(self, fault, bench=None):
+        self.calls += 1
+        return dict(self.verdict)
+
+
+def test_the_second_backend_can_prove_what_the_first_only_claimed(tmp_path):
+    # the first backend calls everything detectable and prints a useless pattern;
+    # the second proves equivalence, so the classes are redundant after all
+    first = fault_coverage.Equivalence(_stub(tmp_path, "1100"), "good.bench",
+                                       AND_NOT, tmp_path / "work")
+    second = _Second({"equivalent": True, "witness": None, "backend": "stub"})
+    out = tmp_path / "exclusions.json"
+    summary = fault_coverage.coverage(
+        faults.Bench.parse(AND_NOT), ["11", "10"], ["10", "01"], prover=first,
+        second=second, random_tries=4, exclusions_out=str(out),
+        bench_digest="0" * 64)
+    classes = summary["classes"]
+    assert classes["redundant"] == 2 and classes["unproven"] == 0
+    assert classes["missed"] == 0
+    assert classes["coverage_lower"] == classes["coverage_upper"] == 100.0
+    assert json.loads(out.read_text())["faults"] != []
+
+
+def test_a_second_witness_has_to_simulate_before_it_counts(tmp_path):
+    # y is always 0 here, so a pattern that "witnesses" a difference cannot
+    # exist; the backend's pattern must not be believed on its word
+    text = "INPUT(a)\nOUTPUT(y)\nna = NOT(a)\nz = AND(a, na)\ny = BUF(z)\n"
+    constant = faults.Bench.parse(text)
+    first = fault_coverage.Equivalence(_stub(tmp_path, "1100"), "good.bench",
+                                       text, tmp_path / "work")
+    second = _Second({"equivalent": False, "witness": "11", "backend": "stub"})
+    summary = fault_coverage.coverage(
+        constant, ["0", "1"], ["0", "0"], prover=first, second=second,
+        random_tries=16)
+    classes = summary["classes"]
+    assert classes["missed"] == 0 and classes["witness_verified"] == 0
+    assert classes["unproven"] == classes["undetected_classes"]
+    assert all("does not detect" in entry["note"] for entry in classes["proofs"])
+
+
+def test_a_second_witness_that_simulates_turns_the_class_into_a_miss(tmp_path):
+    first = fault_coverage.Equivalence(_stub(tmp_path, "1100"), "good.bench",
+                                       AND_NOT, tmp_path / "work")
+    # AND_NOT is y = AND(a, b), n = NOT(y): pattern 01 detects a stuck-at 1 on a
+    second = _Second({"equivalent": False, "witness": "01", "backend": "stub"})
+    summary = fault_coverage.coverage(
+        faults.Bench.parse(AND_NOT), ["11", "10"], ["10", "01"], prover=first,
+        second=second, random_tries=4)
+    classes = summary["classes"]
+    assert classes["missed"] == 2 and classes["witness_verified"] == 2
+    assert classes["coverage_lower"] < 100.0
+
+
+# -- the dominance denominator is computed over class ids ----------------
+
+def test_dominance_does_not_subtract_a_redundant_class_twice():
+    # y = AND(a, b): the output's stuck-at 1 is dominated by either input's, so
+    # it leaves the target list. Make that *same* class redundant as well, and
+    # the denominator must not lose it twice.
+    bench = faults.Bench.parse(AND_NOT)
+    listed = faults.enumerate_faults(bench)
+    classes = [[index] for index in range(len(listed))]
+    masks = [1] * len(listed)
+    masks[0] = 0                        # one undetected class, class id 0
+    # the redundant class (id 0) is also the one dominance collapses away
+    statuses = [faults.DETECTED] * len(listed)
+    statuses[0] = faults.REDUNDANT
+    report = faults.class_report(
+        bench, listed, masks, classes, 2, statuses=statuses, dominance=[0])
+    assert report["redundant"] == 1
+    # all 14 classes survive collapsing except id 0, and the redundant one is
+    # exactly the dropped one: nothing redundant is left to subtract
+    assert report["dominance_classes"] == len(listed) - 1
+    assert report["dominance_coverage_lower"] == 100.0
+    # subtracting the global count would have claimed a smaller denominator
+    assert report["dominance_coverage_upper"] == 100.0
+
+
+def test_the_two_coverage_bounds_bracket_the_truth():
+    bench = faults.Bench.parse(AND_NOT)
+    listed = faults.enumerate_faults(bench)
+    classes = [[index] for index in range(len(listed))]
+    masks = [1] * len(listed)
+    masks[0] = masks[1] = 0
+    statuses = [faults.DETECTED] * len(listed)
+    statuses[0] = faults.REDUNDANT
+    statuses[1] = faults.UNPROVEN
+    report = faults.class_report(bench, listed, masks, classes, 2,
+                                 statuses=statuses)
+    detected = report["detected_classes"]
+    assert report["coverage_lower"] == pytest.approx(
+        100.0 * detected / (len(listed) - 1))
+    assert report["coverage_upper"] == pytest.approx(
+        100.0 * detected / (len(listed) - 2))
+    assert report["coverage_lower"] < report["coverage_upper"]
+    # the signoff figure is the pessimistic one
+    assert report["testable_coverage"] == report["coverage_lower"]
+
+
+def test_the_injected_netlist_detects_exactly_what_the_simulator_says():
+    """The simulator and the fault-injected netlist have to agree, fault by fault.
+
+    They are two independent implementations of the same idea, and the coverage
+    number comes from the simulator while the redundancy proof comes from the
+    injected netlist. Any disagreement is a number about a different circuit, so
+    this walks every fault of a circuit that is awkward on purpose: `a` is both a
+    primary input and a primary output, which an earlier version of
+    :func:`faults.faulty_bench` silently failed to observe.
+    """
+
+    text = ("INPUT(a)\nINPUT(b)\nOUTPUT(y)\nOUTPUT(a)\n"
+            "y = AND(a, b)\n")
+    bench = faults.Bench.parse(text)
+    patterns = ["00", "01", "10", "11"]
+    assignment = dict(zip(bench.inputs,
+                          fault_coverage.columns(patterns, len(bench.inputs),
+                                                 "pattern"), strict=True))
+    good = bench.evaluate(assignment, len(patterns))
+
+    for fault in faults.enumerate_faults(bench):
+        injected = faults.Bench.parse(faults.faulty_bench(text, fault),
+                                      strict=False)
+        assert len(injected.outputs) == len(bench.outputs)
+        bad = injected.evaluate(assignment, len(patterns))
+        # compare by position: a fault on a net that is observed directly
+        # renames that observation point in the injected netlist
+        mask = 0
+        for pattern in range(len(patterns)):
+            if any(((good[name] >> pattern) & 1) !=
+                   ((bad[injected.outputs[position]] >> pattern) & 1)
+                   for position, name in enumerate(bench.outputs)):
+                mask |= 1 << pattern
+        assert mask == faults.simulate_fault(bench, good, fault, len(patterns)), \
+            fault

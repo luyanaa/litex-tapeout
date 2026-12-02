@@ -1010,6 +1010,10 @@ DFT_ATPG_OPTIMIZE_BENCH: false   # 默认
 
 ## 14. 等价检查器会误报"不等价"：三态分类
 
+> **本节的结论已在 §15.1 作废。** 这里说检查器"误报不等价"是错的：加上第二个后端（Yosys SAT
+> miter）之后，那两条判定都被证明正确，错的是它打印的图样。本节保留是为了记录三态分类怎么来的，
+> 以及"随机图样找不到差异"为什么不足以证明等价。**引用请用 §15。**
+
 §12.1 把"检查器说可测、我们的图样测不到"记成 `missed` + `witness_unverified`。这一轮把
 这个问题查到了底，结论是**那条判定本身有时是错的**，因此它不能单独作为"该故障可测"的证据。
 
@@ -1082,3 +1086,163 @@ DFT_ATPG_OPTIMIZE_BENCH: false   # 默认
 
 无论哪条，都不允许把 `unproven` 计入覆盖率分母——这一轮的核心结论就是：**一个会误报的
 检查器，和没有检查器，对覆盖率的分母来说是一样的。**
+
+## 15. 覆盖率改为上下界；**§14 的结论作废**
+
+这一节先更正上一节，再讲这一轮的三处改动。更正的部分很重要，因为它说明§14 的方法论不够。
+
+### 15.1 更正：§14 说"检查器误报"，这个说法是错的
+
+§14 用两把尺子（20 000 条随机图样、`quaigh simulate` 的输出文件）判断 `x13762_n sa1` 与
+`x13775_n sa1` "其实是冗余、检查器误报"。这一轮加了第二个后端（Yosys SAT miter）之后：
+
+| 故障 | 20 000 随机图样 | `quaigh simulate` | **Yosys SAT miter** | 结论 |
+|---|---|---|---|---|
+| `x13762_n stuck-at 1` | 0 / 2920 输出不同 | 完全相同 | **SAT，witness 2671 位里 24 个 1** | **可测** |
+| `x13775_n stuck-at 1` | 0 / 2920 | 完全相同 | **SAT，witness 16 个 1** | **可测** |
+
+两条 witness 都被本模块重新仿真确认能测到（并且逐输出比对也确认有 1 个输出不同）。也就是说：
+**`quaigh check-equivalence` 的两条"不等价"判定都是对的，错的是它打印出来的图样。**
+
+§14 的教训因此要改写，而且新版本更严格：
+
+- 20 000 条随机图样 + 一个仿真器说"没有差异"，**不足以证明等价**——这些故障需要把约 16–24 个
+  特定输入置 1，随机图样几乎碰不到。只有 SAT 的 UNSAT 才是等价证明。
+- "判词对、图样错"意味着：判词可以用来决定 `missed`（啃下分母），但**必须配上一条我们仿真
+  验证过的图样**；拿不到图样时只能是 `unproven`，不能改判 `redundant`，也不能算作已覆盖。
+
+顺手把 §12.1 那句"打印的图样对不上"也说清了：不是输入顺序的问题，是那条判词对应的输入极难
+随机命中，而工具打印的图样本身无效。
+
+### 15.2 P0-3 采纳：覆盖率给上下界，signoff 用下界
+
+```
+coverage_lower = 已检出 / (全部等价类 - 已证明冗余)              # 正式 signoff
+coverage_upper = 已检出 / (全部等价类 - 已证明冗余 - 未确定)      # 只用于分析
+```
+
+上一轮把 `unproven` 从唯一分母里去掉，等于**让检查器的猜测替设计抬高了覆盖率**——这正是我批评
+检查器的那种错误，方向相反而已。现在 `testable_coverage` 保留为 `coverage_lower` 的别名（兼容
+旧报告），但报告里同时给出 `coverage_lower` / `coverage_upper`，签核只认前者。
+
+按上一轮数据重算（`unproven` 分别 6 / 18 / 24 个）：
+
+| 网表 / 图样 | 保守 coverage_lower | 乐观 coverage_upper |
+|---|---|---|
+| 原网表，1949 条 | 99.9925% | 99.9981% |
+| 优化网表，1949 条 | 99.9765% | 99.9949% |
+| 优化网表，1570 条 | 99.9725% | 99.9969% |
+
+### 15.3 P0-4 采纳：dominance 分母按 class id 算
+
+原实现 `min(redundant, len(kept))` 把全局计数当作 `kept` 的子集来减。若被 dominance 删掉的类里
+正好有 redundant 类，就会**重复扣减**，分母偏小、覆盖率偏高。现在每个类都有状态
+（`statuses`，与 `classes` 同序），分母用集合交：
+
+```python
+kept            = all_classes - dominance_dropped
+kept_redundant  = kept & redundant_classes      # 按 id，而不是按数量
+kept_unproven   = kept & unproven_classes
+kept_lower      = kept - redundant_classes
+kept_upper      = kept_lower - unproven_classes
+```
+
+回归 `test_dominance_does_not_subtract_a_redundant_class_twice` 构造了"同一个类既冗余又被
+dominance 删掉"的情况：旧实现会给出一个偏高的分母覆盖结论，新实现给出 100%。
+
+### 15.4 `FaultClass`：类不再只是四个计数器
+
+```python
+FaultClass(id, representative, members, detection_mask, status,
+           witness, source, dominated_by, note)
+```
+
+`status` 取 `detected | redundant | missed | unproven`。`--classes-out` 会写出所有非
+`detected` 的类（代表故障、成员、状态、witness、是否被 dominance 删掉），这就是后面 per-fault
+报告、排除表和诊断需要的数据结构——不必等整个 DFT IR。
+
+### 15.5 P0-5 采纳：第二个后端（Yosys SAT miter），并且把证明闭环
+
+新增 `scripts/common/miter.py`，只在故障的 cone 上建 miter：
+
+```
+diff(x) = 1  ⇔  故障网表与好网表在被故障影响到的某个输出上不同
+```
+
+- **SAT** → 把 Yosys 打印的模型还原成图样，交给本模块重新仿真确认；
+- **UNSAT** → 等价证明，故障冗余（这是唯一能证明冗余的东西）；
+- **报错/超时/没删干净** → `None`，保持未定。
+- 结构性冗余（cone 不触达任何输出）不需要 SAT：直接判冗余并说明原因。
+
+两个后端的裁决规则（`_reconcile`）：
+
+| 情况 | 处理 |
+|---|---|
+| 第二后端给出 witness，且我们仿真确认能测到 | `missed`（进分母，是设计的漏测） |
+| 第二后端证明等价 | `redundant`（进排除表；若第一后端说法不同，note 里记下分歧） |
+| 第二后端给出 witness 但测不到 | 仍 `unproven`，note 写"两个后端都说可测、都拿不出可用图样" |
+| 第二后端失败/超时 | `unproven`，note 写清原因 |
+
+### 15.6 实测：原网表 1949 条图样，245 个未检出类逐个过两个后端
+
+```
+--prove --quaigh ... --second yosys --yosys /usr/bin/yosys
+```
+
+| 指标 | 数值 |
+|---|---|
+| 等价类 / 已检出 | 106 480 / 106 235 |
+| `redundant`（quaigh 判等价，**yosys 逐个 UNSAT 复核，无分歧**） | 237 |
+| `missed`（quaigh 判不等价，**yosys 出 witness，我们仿真确认**） | **8** |
+| `unproven` | **0** |
+| `coverage_lower` = `coverage_upper` | **99.9925%** |
+| `dominance_coverage_lower/upper` | **99.9907%** |
+| 第二后端调用 | 245 次，单次 1–7 s（cone 20–30 门） |
+
+同一套命令在**优化网表 + 它自己的 1570 条图样**上（`--allow-unsorted`）：
+
+| 指标 | 数值 |
+|---|---|
+| 等价类 / 已检出 | 98 090 / 98 003 |
+| `redundant`（两后端一致） | 60 |
+| `missed`（全部有真图样） | **27** |
+| `unproven` | **0** |
+| `coverage_lower` = `coverage_upper` | **99.9725%** |
+| `dominance_coverage` | 99.9675% |
+| 第二后端调用 | 87 次 |
+
+注意这里的 27 条**不是**上一轮那个 27 条：上一轮是 `missed 3 + unproven 24`，其中 24 条拿不到
+图样；现在 24 条全部由 Yosys 拿到真图样，所以 `missed` 变成 27、`unproven` 归零，而覆盖率数字
+恰好等于上一轮算出的 `coverage_lower`——上下界合并到同一个值，就是"没有未确定项"的样子。
+
+三点结论：
+
+1. **237 条冗余现在有两个独立后端背书**，不再是一家之言；
+2. **8 条漏测全部拿到了真图样**（含上一轮判成 `unproven` 的 6 条），所以 §12 的 99.9925% 是
+   真实可达的覆盖率，而不是"扣掉不确定项"的结果；
+3. `unproven` 归零说明它只是"还没有第二后端"的暂态。**默认就该开 `--second yosys`**，签核报告
+   里出现 `unproven > 0` 应当被视为未完成，而不是可接受的误差。
+
+### 15.7 miter 实现踩到的坑（都写成了回归）
+
+| 坑 | 症状 | 现在 |
+|---|---|---|
+| 两侧各生成一套输入名（`good_i*`/`bad_i*`） | bad 侧成了隐式 wire，恒判 SAT，witness 全 0 且测不到 | 两侧共用 `i<k>` 端口；SAT 结果必须被仿真复核才接受 |
+| `yosys -q` | model 表被日志层吞掉，解析不到 | 用 `-Q -T`，解析表格最后一列（Bin） |
+| cone 之外的输出放进 miter | SAT 问题无谓变大 | 只比较 cone 能触达的输出 |
+| 故障把一个 PI 直接当 PO 观察（§P0-5 提到） | 注入网表只改消费者，观察点不变，故障看起来"更不可测" | `faulty_bench` 改名为 `a__fault_obs` 并驱动常量；输出按**位置**比较 |
+| 后端抛异常 | 整个 run 崩掉，覆盖率丢失 | `_ask()` 把异常降级为"未知 + note" |
+
+`test_the_injected_netlist_detects_exactly_what_the_simulator_says` 把"注入语义 = 仿真语义"
+变成对每个故障、每个图样都检查的不变式，PI-当-PO 那个 bug 就是它守住的。
+
+### 15.8 §6.1 已接，§6.2 与三层 contract 的落点
+
+- **§6.1 已修**：`fault_coverage.py` 的 CLI 默认仍是 strict，`--allow-unsorted` 才放宽；优化网表
+  的运行就是走 CLI 的 `--allow-unsorted` 完成的，不再依赖"实验脚本里恰好用了 strict=False"。
+- **§6.2 待做**：`WriteBench` 现在仍把优化结果覆盖回同一个 `bench` artifact。正确的做法是拆成
+  `bench`（原网表，用于 golden 校验、fault grading、冗余证明）与 `bench_optimized`（仅用于 ATPG
+  搜索），并让 `raw_tvs` 的 bit 序绑定到**原网表**端口顺序。这一步会改 `steps.py` 的
+  DesignFormat 依赖图和 `contract.py`，属于下一轮。
+- **三层 contract**（ATPG / Scan / Execution）与"`assemble.py` 先写文件后检查"的原子提交问题，
+  以及 §8 的 DFT Signoff Flow，都排在 §6.2 之后：它们都依赖同一套 artifact 绑定。
