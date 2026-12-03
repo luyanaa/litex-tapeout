@@ -1483,12 +1483,99 @@ set_dft_config {*}$dft_args
 
 ### 17.4 尚未做，以及本节的验证边界
 
-- **执行器**：`scripts/cocotb/scan_chain.py` 与 `run_tvs.py` 仍是单链（`[0]` 硬编码、单个 SI/SO）。
-  `PatternLayout.unpacked()` 与 `ScanExecutor` 已经是它需要的语义，但把 cocotb 侧改过去本轮没有
-  做——那要重跑 chain-sim 回归，不属于这一批。
+- **执行器**：本轮仍是单链（`[0]` 硬编码、单个 SI/SO）。**下一轮已迁移**，见 §18。
 - **实际链数**：`-max_chains 4` 的真实效果需要重跑 PNR 才能证明；本轮只保证配置能传下去、结果
   会被记录、超出请求会被警告。
 - **验证边界**：`scan_arch.py`（含 `PatternLayout`）20 条回归；`asic_dft.py` 10 条回归（含 migen
   仿真验证 `cpu_hold`、verilog 端口名与 keep 属性）；`steps.py` 的改动由既有 step/flow 回归覆盖。
   `assemble.py` 的新路径**没有**端到端回归（依赖 pyosys 环境）：打包与解析逻辑搬进 `PatternLayout`
   就是为了让它能在宿主机被测到，但这不等于 assembler 本身被跑过。签核证据里必须如实标注这一点。
+
+## 18. 执行器迁移、契约 schema 2，以及位序这次被真正定下来
+
+### 18.1 契约升到 schema 2：几何按链记录
+
+`scripts/common/contract.py`：
+
+| 字段 | 含义 |
+|---|---|
+| `chains[]` | 每链 `id / length / padding / scan_in / scan_out / edge`，按 `packed_order` 排列 |
+| `pattern_width` | 一个图样的总位数（所有链长度之和） |
+| `shift_cycles` | 一次 load（或 unload）的周期数 = 最长链长度 |
+| `architecture` | `parallel` / `bank` |
+
+三处刻意的不省事：
+
+1. **padding 记录而不重算**。它是 length → shift 计划的转换；读者若自己算，两条不等长的链会用同一个
+   周期数，于是比较到从没在第 n 拍相遇过的位。`build()` 与 `check_shape()` 都对
+   `length + padding == shift_cycles` 做强制校验，来自另一次运行的 padding 被拒绝。
+2. **几何写两处，互相校验**。顶层 `chains` 给只要宽度的读者，`scan_architecture` 块给要重建计划的
+   执行器；`packed_order` 与逐链 `length/padding` 都比对，不一致直接拒绝——两份会漂移的副本比一份更糟。
+3. **schema 1 不兼容**。旧契约只有一个 `chain_length`，按链列表去读它会静默丢掉除了第一条以外的所有链，
+   所以旧 schema 的判词是 `regenerate the patterns rather than guess`。
+
+### 18.2 顺手修掉一个真 bug：`_locations(chain)`
+
+`assemble.py` 里 `locations = _locations(chain)` 的 `chain` 在那个作用域并不存在（应为
+`architecture`）。也就是说上一轮的 assembler 多链路径**从未被执行过**：NameError 会发生在第一个图样
+写盘之前。这正是"没有端到端回归"必须写进签核边界的理由——它也顺手说明了：没有实际跑过的路径，
+即使逻辑读起来对，也可能在第二行就崩。
+
+同时把写盘改成 `*.partial` + `os.replace`：三份 artifact 全部通过宽度/数量检查后才获得最终文件名，
+中途失败不留半截 `.tvs` 让下游当成真的。
+
+### 18.3 位序：两个独立来源，结论一致
+
+- `scripts/openroad/chain.tcl` 用 `lreverse $insts` 写 YAML，而 OpenROAD 的 `getScanInsts()` 是
+  SI→SO 顺序 ⇒ **YAML（也就是 manifest 的 `position`）索引 0 是最靠近 `scan_in` 的那个 cell**。
+- 因此两个方向都必须反：装进链 `load_stream = padding + reversed(bits)`（position 0 的位最后到达），
+  取出 `place_samples = reversed(samples)`（第一个出来的位属于最高 position）。
+- 独立证据：`build/ihp130/vexriscv/dft/8-chain-sim.log` 是 `patterns=12 checks=35004
+  mismatches=0`。那个 harness（`litex_tapeout/flow/chain_sim.py`）按"YAML 第一个实例靠 scan_in、
+  capture 用 `reversed(in_chain)` 比较"写的，在 2602 位真实网表上 0 mismatch —— 这比任何注释都硬。
+  同目录 `8-chain-shift.log` 全 mismatch，但那是早期 shift 自检 harness（`got=x`），不是位序证据。
+
+第一版实现里 `load_stream` 忘了反向，`ScanExecutor.load` 的参数语义也含混（按流顺序收、按反向吐）。
+新增的性质测试（把 `PatternSplit.load_stream` 的输出喂给 `ScanExecutor`，再把 `unload` 的输出经
+`place_samples` 还原，要求逐位回到原图样）正好在这一点上失败——这就是它存在的理由。修完，
+`ScanExecutor.load` 的参数被明确称为 `stream`（"在 `scan_in` 上逐拍呈现的状态"），而不是"图样"。
+
+### 18.4 执行器：并行多链、每链自己的边沿
+
+`scripts/cocotb/scan_chain.py`：
+
+- `run_scan(tck, tm, sce, ports, split, tv, au, mask)`，`ports` 是 `ChainPorts(chain_id, scan_in,
+  scan_out, edge)` 的列表。一条测试时钟，链可以各自在上升或下降沿：load 逐周期并行驱动、unload 并行
+  采样，两种边沿的链在同一拍内完成，谁也不多打一拍。
+- 比较前 `place_samples` 把每条链的采样顺序还原成 position 顺序，再整体 `au ^ (observed & mask)`；
+  diff 文件按链打印"哪条链、多少位不同、多少 padding"，而不是"4000 位里有不一致"。
+
+`scripts/cocotb/run_tvs.py`：
+
+- 几何来自契约（`PatternSplit.from_manifest`），掩码宽度对 `pattern_width` 校验。
+- 引脚来自 step 配置的 pattern（`pin_name`，"有 `{}` 就填链号，没有就直接用"），与 manifest 记录的
+  引脚名不一致时 **warning 而不是失败**：真正命名端口的是 stitching 时的 pattern。
+
+`scripts/cocotb/validate_chain.py`：不再依赖 marshmallow 的 `chain.load_chains`，改用
+`Architecture.from_v1`；多链各自随机图样、不 capture 直接 shift 回去。
+
+### 18.5 真实数据上的验证
+
+| 检查 | 结果 |
+|---|---|
+| 真实 2602-cell 链（`build/ihp130/vexriscv/dft/4-chains.yaml`）单链 round trip | 2602 bits / 2602 cycles，逐位一致 |
+| 同一批 cell 重切成 4 条不等长链（651/650/650/651） | padding 0/1/1/0、651 cycles，round trip 逐位一致 |
+| 契约几何 == 架构几何（含 `from_manifest` 重建） | 一致 |
+
+回归：`tests/test_scan_pattern_io.py` 14 条（打包/解包、padding、位序、契约拒绝项、`pin_name`）；
+`tests/test_dft_pattern_contract.py` 迁到 schema 2 后 23 条仍全绿；全量 `pytest tests` = 461 passed
+（+14，2 subtests）。
+
+### 18.6 仍未做，也是下一轮该补的
+
+- **新执行器没在真实 RTL 上跑过**。没有 Verilator/iverilog 的多链回归，cocotb 侧目前的证据只有
+  "纯算术 + 契约"这一层：位序、padding、拒绝项都对，但"C 侧驱动真的这么跑"还没被仿真证明。
+- **`-max_chains 4` 的真实分链仍要重跑 PNR**。`/grid` 只剩 7.3 GB（94%），一次 librelane run 大概
+  吃不住，需要先清理 `build/` 下的旧运行目录再跑——这件事需要先确认，不能顺手删。
+- **assembler 仍无端到端回归**（依赖 pyosys）。§18.2 那个 bug 就是它没跑过的证据；真正跑一次
+  `Difetto.AssemblePatterns`（哪怕只在一个小设计上）是最该补的一项。

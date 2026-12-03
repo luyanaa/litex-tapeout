@@ -144,8 +144,10 @@ def _contract(tmp_path, **overrides):
         outputs[role] = path
     kwargs = dict(
         design="vexriscv",
-        chain_name="chain_0",
-        chain_length=8,
+        # one chain of eight, which is the single-chain case these tests are about;
+        # multi-chain geometry has its own file (test_scan_pattern_io.py)
+        chains=[{"id": 0, "length": 8, "padding": 0,
+                 "scan_in": "scan_in_0", "scan_out": "scan_out_0"}],
         pattern_count=2,
         input_width=4,
         output_width=3,
@@ -213,13 +215,13 @@ def test_a_recorded_artifact_that_was_not_provided_is_refused(tmp_path):
 
 
 def test_a_pattern_of_the_wrong_width_is_refused(tmp_path):
-    built, _, _ = _contract(tmp_path, chain_length=8)
+    built, _, _ = _contract(tmp_path)
     assert contract.check_patterns(
-        built, ["10101010", "01010101"], width_key="chain_length", what="test vector"
+        built, ["10101010", "01010101"], width_key="pattern_width", what="test vector"
     ) == 2
     with pytest.raises(contract.ContractError, match="pattern 2 has 7 bits"):
         contract.check_patterns(
-            built, ["10101010", "0101010"], width_key="chain_length", what="test vector"
+            built, ["10101010", "0101010"], width_key="pattern_width", what="test vector"
         )
 
 
