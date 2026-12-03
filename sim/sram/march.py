@@ -79,7 +79,11 @@ PHASES = (
     ("M2", UP, 1, 0),
     ("M3", DOWN, 0, 1),
     ("M4", DOWN, 1, 0),
-    ("M5", EITHER, 0, None),
+    # March C- leaves this element "either direction"; it is pinned downwards to
+    # match `litex_tapeout/ip/mbist.py` *and* deps/autoMBIST's march_c table, so
+    # all three are the same concrete sequence and can be compared element by
+    # element instead of "equivalent up to a coin flip"
+    ("M5", DOWN, 0, None),
 )
 
 

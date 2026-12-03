@@ -207,6 +207,68 @@ pin 到 `68e722e`，tag v0.7.0）。它是 OpenRAM SRAM macro + sky130 + LibreLa
 两者 word 操作数必须都等于 `10*words`（1024 → 10,240），并让生成的 controller
 驱动同一个 `bist_harness`；在此之前 `DFT_MBIST` 只描述本仓库实际跑过的序列。
 
+### 6.3 以 `deps/autoMBIST` 为参照：序列对齐 + 2D 失效流
+
+`deps/autoMBIST`（pin `68e722e` / v0.7.0）里与 SRAM MBIST 直接相关的是 `rtl/march_c/`
+（`march_c_top` / `_fsm` / `_algo`，由 `src/autombist/templates/sp_controller_*.j2` 生成），另有
+MATS+、checkerboard、march_ss、BIRA/BISR 修复等。本轮先做两件能立刻验证的事，其余按依赖顺序排队。
+
+#### 6.3.1 序列：把它当成可逐项对照的表
+
+参照的 `march_c_algo.sv` 是 `(phase, op_step)` 表：6 个 phase；phase 1..4 的 `op_step=0` 读、
+`op_step=1` 写；phase 0 只写、phase 5 只读；`phase_dir_up` 依次是 up, up, up, down, down, **down**。
+
+我们的表原来在 phase 5 走 **up**。March C- 的最后一元 `⇕(r0)` 允许任意方向，所以两边都"是
+March C-"——但那样只能比较"等价"，不能逐项比较，也就无法用参照来约束自己。本轮把 phase 5 固定为
+down，同时把 `sim/sram/march.py` 的 M5 从 `EITHER` 固定为 `DOWN`，于是三份（参照 RTL、我们的 RTL、
+我们的 Python 参考序列）逐项一致。
+
+`tests/test_mbist_reference_alignment.py` 是这条约束的执行形式：它**解析**参照 RTL 的 case 分支
+（不复制表），得到每个 phase 的方向与读/写值，与 `phase_table()` 比对，并检查两边都是 6 phase、
+10 次 word 操作。submodule 升级若改了算法，这条会红，而不是两套实现悄悄不同。
+
+#### 6.3.2 失效输出：采纳参照的 2D BIRA 流
+
+参照除 `busy/done/fail` 外还给 `fail_valid/fail_addr/fail_bitmask`：每遇到一次不匹配给出一个周期的
+strobe，含行地址和**哪几位**不同——片上 BIRA/BISR 分析器要的正是这个，粘性聚合位给不了。本轮照抄这套
+名字与语义：
+
+| 信号 | 用途 |
+|---|---|
+| `fail_valid` / `fail_addr` | 每次失败比较的一周期 strobe + 行地址 |
+| `fail_bitmask` | 该行哪几位不同（`dout ^ expected`） |
+| `_fail_bits`（CSR） | 首个失败字的掩码，粘性保存到下次 `start` |
+
+聚合值（`failed` / `errors` / `first_fail_{addr,phase}`）现在与流来自同一个比较项 `fail_now`，两者
+不可能不一致。
+
+一处刻意的改动：故障注入钩子从"整字取反"改为**只翻第 0 位**。整字取反会让 `fail_bitmask` 全 1，
+"掩码工作正常"与"掩码卡在 FULL"就无法区分——这本身就是一条会假通过的路径。
+
+#### 6.3.3 证据
+
+| 测试 | 内容 | 结果 |
+|---|---|---|
+| `tests/test_mbist_reference_alignment.py`（3 条） | 解析参照表 vs 我们的 RTL 表；10N / 6 phase；整表比对 | 3 passed |
+| `tests/test_mbist_fail_stream.py`（4 条，migen + 4 字桩内存，46 周期/次） | done 粘性、errors 每个读 phase 记一次、首个失败地址/phase、`_fail_bits == 1`、下次 start 清零 | 4 passed |
+| `sim/sram/test_sram_mbist.py`（cocotb + Icarus + 官方模型，4 条，11265 周期/次） | 含新增的流测试：实测 `stream = [(777, 1) × 5]`，掩码恰为第 0 位、地址恰为注入地址 | 4/4 PASS |
+| `sim/sram/run_sram_tb.py --only bist` | Python 参考序列（M5 改向后）在官方模型上仍全过 | 3/3 PASS |
+
+全量 `pytest tests` = 468 passed（+7），5 skipped（pyosys 的端到端测试，见 §18.7）。
+
+#### 6.3.4 还没采纳的参照能力（按依赖顺序）
+
+| 参照能力 | 现状 | 说明 |
+|---|---|---|
+| `READ_LATENCY` 参数化的 ISSUE/WAIT/CHECK 状态机 | 未采纳 | 我们硬编码"读后一拍比较"（= 延迟 1）；参照用 `wait_cnt` 支持任意延迟。要做成参数，先得把宏的时序契约写成参数而不是注释 |
+| OpenRAM 命名/极性 wrapper（`csb0/web0` 低有效） | 不适用 | 我们直接驱动 IHP `A_BIST_*`，没有 OpenRAM 层 |
+| MATS+ / checkerboard / march_ss / march_b | 未采纳 | 参照有 `rtl/mats_plus`、`rtl/checkerboard` 等；我们 `march.py` 只有 C-/C+ |
+| BIRA/BISR（`onchip_*_analyzer`、`repair_remap_row/col`） | 未采纳 | 流接口已按它的形状准备好，分析器与修复是下一阶段 |
+| 生成器（模板 → RTL）作为唯一来源 | 未采纳 | 现在是"手写控制器 + 解析参照表"；采纳生成器则 `march_c_*.sv` 由模板产出，`BistPorts` 只是另一种 wrapper |
+
+§6.2 的遗留不变：`MbistCSR` 仍未接进 `gen_vexriscv_soc.py`（CSR 控制、BIST 时钟选择、与 CPU reset 的
+boot 顺序约定）。
+
 ## 7. 两套 flow（DFT 关闭 / 开启），同一份生成源
 
 不做两份 Classic flow 副本。`litex_tapeout/flow/variants.py` 从一份 DFT-free

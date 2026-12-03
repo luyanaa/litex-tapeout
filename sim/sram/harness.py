@@ -306,6 +306,8 @@ def _ios(harness):
         signals |= {
             c.start, c.busy, c.done, c.failed, c.errors,
             c.first_fail_addr, c.first_fail_phase,
+            # the live 2D view an on-chip BIRA/BISR analyzer consumes
+            c.fail_valid, c.fail_addr, c.fail_bitmask,
             harness.obs_ack, harness.obs_err, harness.obs_dout,
         }
         if hasattr(c, "fault_enable"):

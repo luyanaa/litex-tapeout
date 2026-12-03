@@ -8,7 +8,13 @@ C- table so the RTL and the reference test cannot drift apart.
 
 Sequence (10N word operations, 6 phases)::
 
-    { <=>(w0); =>(r0,w1); =>(r1,w0); <=(r0,w1); <=(r1,w0); <=>(r0) }
+    { =>(w0); =>(r0,w1); =>(r1,w0); <=(r0,w1); <=(r1,w0); <=(r0) }
+
+Every phase but the first two walks upwards and the last three downwards, which
+is the same concrete sequence ``deps/autoMBIST``'s generator emits for March C-;
+March C- leaves the first and last elements "either direction", and a sequence
+that is only *equivalent* to the reference is not something two implementations
+can be compared on.
 
 The cycle budget is fixed by the macro, not by taste: a read loads the internal
 data register at the clock edge that samples ``MEN & REN``, so the data for
@@ -24,10 +30,25 @@ run over 1024 words takes 11N+2 = 11,266 cycles for 10N = 10,240 word
 operations.
 
 ``A_BIST_EN`` is only asserted while the run is in progress, so a design that
-never starts the controller keeps its functional port.  ``fault_enable`` /
-``fault_addr`` invert the expected data for one address: that is how the
-comparator and the error counters are shown to fire, since the IHP behavioral
-model cannot be made to fail.  Tie them low in anything that is fabricated.
+never starts the controller keeps its functional port.
+
+Failures are reported two ways, because the two questions are different:
+
+* ``failed`` / ``errors`` / ``first_fail_{addr,phase}`` -- the aggregate a
+  manufacturing test asks: did it pass, and where did it first go wrong;
+* ``fail_valid`` / ``fail_addr`` / ``fail_bitmask`` -- a live per-cell strobe for
+  as long as the failing comparison is on the bus.  This is the interface an
+  on-chip BIRA/BISR analyzer wants (it is ``deps/autoMBIST``'s, kept identical on
+  purpose): a 2D analyzer has to see *which bits* of which row failed, and a
+  sticky aggregate cannot tell it.  The aggregate is derived from the same
+  comparison, so the two cannot disagree.
+
+``fault_enable`` / ``fault_addr`` invert **bit 0** of the expected data for one
+address: that is how the comparator, the counters and the bit mask are shown to
+fire, since the IHP behavioral model cannot be made to fail.  One bit, not the
+whole word, because a full-word inversion makes ``fail_bitmask`` all ones and
+hides whether the per-bit path works at all.  Tie both low in anything that is
+fabricated.
 """
 
 from migen import Cat, Case, Constant, FSM, If, Module, Mux, NextState, Signal
@@ -54,7 +75,14 @@ PHASE_READ = (None, 0, FULL, 0, FULL, 0)
 #: Data written per phase (``None``: the phase does not write).
 PHASE_WRITE = (0, FULL, 0, FULL, 0, None)
 #: Addresses walk downwards in these phases.
-PHASE_DESCENDING = (False, False, False, True, True, False)
+#:
+#: March C- writes the last element as ``{<=>(r0)}`` -- either direction -- so
+#: this is a free choice, and it is pinned to the one
+#: ``deps/autoMBIST/rtl/march_c/march_c_algo.sv`` makes (``phase_dir_up = 0``
+#: for phase 5) so the two tables are comparable element by element instead of
+#: only "both test all addresses".  ``tests/test_mbist_reference_alignment.py``
+#: parses that file and fails if they ever disagree.
+PHASE_DESCENDING = (False, False, False, True, True, True)
 PHASE_COUNT = len(PHASE_READ)
 
 
@@ -93,8 +121,14 @@ class MarchCController(Module):
         self.done = Signal(name="mbist_done")
         self.failed = Signal(name="mbist_failed")
         self.errors = Signal(16, name="mbist_errors")
-        self.first_fail_addr = Signal(ADDR_WIDTH, name="mbist_fail_addr")
-        self.first_fail_phase = Signal(3, name="mbist_fail_phase")
+        self.first_fail_addr = Signal(ADDR_WIDTH, name="mbist_first_fail_addr")
+        self.first_fail_phase = Signal(3, name="mbist_first_fail_phase")
+        # the live 2D view of a failing comparison: which row, and which bits of
+        # it, for a BIRA/BISR analyzer. Same names as deps/autoMBIST's controller
+        # so an analyzer written for one plugs into the other.
+        self.fail_valid = Signal(name="mbist_fail_valid")
+        self.fail_addr = Signal(ADDR_WIDTH, name="mbist_fail_addr")
+        self.fail_bitmask = Signal(WIDTH, name="mbist_fail_bitmask")
         if fault_inject:
             self.fault_enable = Signal(name="mbist_fault_enable")
             self.fault_addr = Signal(ADDR_WIDTH, name="mbist_fault_addr")
@@ -132,9 +166,12 @@ class MarchCController(Module):
 
         expected = Signal(WIDTH)
         if fault_inject:
+            # one bit, not the whole word: inverting every bit makes the per-bit
+            # mask all ones, which cannot distinguish "the mask works" from "the
+            # mask is stuck at FULL"
             self.comb += expected.eq(expect ^ Mux(
                 self.fault_enable & (addr == self.fault_addr),
-                Constant(FULL, WIDTH), Constant(0, WIDTH)))
+                Constant(1, WIDTH), Constant(0, WIDTH)))
         else:
             self.comb += expected.eq(expect)
 
@@ -142,6 +179,9 @@ class MarchCController(Module):
         write_now = Signal()
         advance = Signal()
         finish = Signal()
+        # one comparison, three consequences: the streaming strobe, the aggregate
+        # counters and the bit mask all come from here, so they cannot disagree
+        fail_now = Signal()
         self.comb += [
             write_now.eq(fsm.ongoing("WRITE")
                          | (fsm.ongoing("CHECK") & has_write)),
@@ -156,6 +196,11 @@ class MarchCController(Module):
             self.bist.ren.eq(fsm.ongoing("READ")),
             self.bist.wen.eq(write_now),
             self.bist.din.eq(write_value),
+            fail_now.eq(fsm.ongoing("CHECK") & has_read
+                        & (self.dout != expected)),
+            self.fail_valid.eq(fail_now),
+            self.fail_addr.eq(addr),
+            self.fail_bitmask.eq(self.dout ^ expected),
         ]
 
         # Registers live in one place: the FSM only sequences.  Everything here
@@ -177,7 +222,7 @@ class MarchCController(Module):
                         addr.eq(Mux(descend, addr - 1, addr + 1)),
                         ),
                      ),
-            If(fsm.ongoing("CHECK") & (self.dout != expected),
+            If(fail_now,
                self.errors.eq(self.errors + 1),
                If(~self.failed,
                   self.failed.eq(1),
@@ -256,6 +301,11 @@ class MbistCSR(Module, AutoCSR):
             words=words, fault_inject=with_fault_inject)
         self.bist = self.ctrl.bist
         self.dout = self.ctrl.dout
+        # a BIRA analyzer sits beside the CSR bank, not inside it: the stream is
+        # exposed unwrapped, while software gets the first failing word's mask
+        self.fail_valid = self.ctrl.fail_valid
+        self.fail_addr = self.ctrl.fail_addr
+        self.fail_bitmask = self.ctrl.fail_bitmask
         self.external_start = Signal()
         self.cpu_hold = Signal()
 
@@ -271,10 +321,15 @@ class MbistCSR(Module, AutoCSR):
             "reported once per phase that reads it"))
         self._fail = CSRStatus(ADDR_WIDTH + 3, description=(
             "First failing address and phase of the last run, 0 if none"))
+        self._fail_bits = CSRStatus(WIDTH, description=(
+            "Which bits of the first failing word differed. Latched on the first "
+            "failure of the run and cleared by the next start, so software sees it "
+            "after the run instead of having to catch the cycle it happened"))
 
         prev_csr = Signal()
         prev_pin = Signal()
         done_sticky = Signal()
+        fail_bits = Signal(WIDTH)
         self.sync += [
             prev_csr.eq(self._start.storage),
             prev_pin.eq(self.external_start),
@@ -282,6 +337,14 @@ class MbistCSR(Module, AutoCSR):
                done_sticky.eq(0),
                ).Elif(self.ctrl.done,
                      done_sticky.eq(1),
+                     ),
+            # the first failure of a run, taken from the same strobe the analyzer
+            # sees; `ctrl.failed` is one run behind by a cycle, which is what makes
+            # this the *first* one
+            If(self.ctrl.start,
+               fail_bits.eq(0),
+               ).Elif(self.ctrl.fail_valid & ~self.ctrl.failed,
+                     fail_bits.eq(self.ctrl.fail_bitmask),
                      ),
         ]
         self.comb += [
@@ -296,4 +359,5 @@ class MbistCSR(Module, AutoCSR):
             self._errors.status.eq(self.ctrl.errors),
             self._fail.status.eq(Cat(self.ctrl.first_fail_addr,
                                      self.ctrl.first_fail_phase)),
+            self._fail_bits.status.eq(fail_bits),
         ]

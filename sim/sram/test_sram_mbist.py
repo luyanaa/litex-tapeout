@@ -37,8 +37,13 @@ async def _start(dut):
     await pulse_reset(dut)
 
 
-async def _run(dut, fault_addr=None):
-    """Start one March C- run and return (cycles, result dict)."""
+async def _run(dut, fault_addr=None, watch=False):
+    """Start one March C- run and return (cycles, result dict).
+
+    ``watch`` collects the streaming failure strobe as it happens: the
+    ``fail_valid``/``fail_addr``/``fail_bitmask`` interface is live for one cycle
+    per failing comparison, which is what an on-chip BIRA analyzer samples.
+    """
 
     await FallingEdge(dut.sys_clk)
     if fault_addr is None:
@@ -50,10 +55,14 @@ async def _run(dut, fault_addr=None):
 
     budget = run_cycles(WORDS) + 32
     cycles = 0
+    stream = []
     while True:
         await RisingEdge(dut.sys_clk)
         await ReadOnly()
         cycles += 1
+        if watch and int(dut.mbist_fail_valid.value):
+            stream.append((int(dut.mbist_fail_addr.value),
+                           int(dut.mbist_fail_bitmask.value)))
         if int(dut.mbist_done.value):
             break
         assert cycles < budget, f"March C- did not finish in {budget} cycles"
@@ -62,9 +71,10 @@ async def _run(dut, fault_addr=None):
         "done": int(dut.mbist_done.value),
         "failed": int(dut.mbist_failed.value),
         "errors": int(dut.mbist_errors.value),
-        "fail_addr": int(dut.mbist_fail_addr.value),
-        "fail_phase": int(dut.mbist_fail_phase.value),
+        "fail_addr": int(dut.mbist_first_fail_addr.value),
+        "fail_phase": int(dut.mbist_first_fail_phase.value),
         "busy": int(dut.mbist_busy.value),
+        "stream": stream,
     }
     log.info("March C- result after %d cycles: %s", cycles, result)
     await FallingEdge(dut.sys_clk)
@@ -107,6 +117,30 @@ async def the_comparator_and_counters_actually_fire(dut):
     read_phases = sum(1 for read in PHASE_READ if read is not None)
     assert result["errors"] == read_phases, (
         f"{result['errors']} errors, expected {read_phases}")
+
+
+@cocotb.test()
+async def the_failure_stream_reports_the_row_and_the_bits(dut):
+    """The 2D stream says which row, and which bits of it, every time.
+
+    The sticky aggregate answers "did it pass"; a BIRA/BISR analyzer needs the
+    per-cell strobe while the failing comparison is on the bus.  The fault hook
+    flips one bit of the expectation, so a working mask is exactly ``1`` -- an
+    all-ones mask would also come out of a mask stuck at ``FULL``.
+    """
+
+    await _start(dut)
+    fault = 777
+    cycles, result = await _run(dut, fault_addr=fault, watch=True)
+    stream = result["stream"]
+
+    assert result["failed"] == 1
+    read_phases = sum(1 for read in PHASE_READ if read is not None)
+    assert len(stream) == read_phases, (
+        f"{len(stream)} strobes, expected one per read phase ({read_phases})")
+    assert {addr for addr, _ in stream} == {fault}
+    assert {mask for _, mask in stream} == {1}, (
+        f"mask(s) {sorted({mask for _, mask in stream})}: the hook flips bit 0 only")
 
 
 @cocotb.test()
