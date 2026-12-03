@@ -1246,3 +1246,162 @@ diff(x) = 1  ⇔  故障网表与好网表在被故障影响到的某个输出�
   DesignFormat 依赖图和 `contract.py`，属于下一轮。
 - **三层 contract**（ATPG / Scan / Execution）与"`assemble.py` 先写文件后检查"的原子提交问题，
   以及 §8 的 DFT Signoff Flow，都排在 §6.2 之后：它们都依赖同一套 artifact 绑定。
+
+## 16. Multi-chain → DFT STA → LiteX Test Access：先建 Scan Architecture
+
+数字 DFR 剩下三件事，三件事解决不同的问题，不该混在一起做：
+
+| 模块 | 核心职责 | 落点 | 本轮状态 |
+|---|---|---|---|
+| Multi-chain | 如何组织、连接和驱动扫描寄存器 | Difetto + OpenROAD | **IR 已完成**，消费端未迁移 |
+| DFT STA | 如何证明 shift/capture 时序合法 | Difetto + OpenSTA | 未做，设计已定（§16.4） |
+| LiteX Test Access | 如何提供统一的 SoC 测试入口 | LiteX + litex-tapeout | 未做，接口已定（§16.5） |
+
+当前 `chain.tcl` 仍写死 `-max_chains 1`，但**问题不在链数**。在链数之前，上下游缺少一个共同的
+数据结构：ATPG 只认识"逻辑状态"，OpenROAD 只认识"实例与位置"，测试执行器需要"位序与 padding"。
+没有这层，改 `-max_chains 4` 只会让三处各自猜。
+
+### 16.1 已完成：`scan_arch.py`（schema_version 2）
+
+```yaml
+schema_version: 2
+architecture: parallel | bank
+scan_enable: scan_enable
+test_mode: test_mode
+clock_mixing: no_mix | clock_mix
+chains:
+  - id: 0
+    clock_domain: sys
+    shift_clock: scan_clk
+    capture_clock: sys_clk
+    edge: rising
+    scan_in: scan_in_0
+    scan_out: scan_out_0
+    length: 2602
+    cells: [{logical_id, instance, position, bits}, ...]
+protocol: {shift_parallel: true, capture_cycles: 1, max_shift_cycles: 0}
+```
+
+三个标识分开存，这是整件事的关键：
+
+| 标识 | 谁决定 | 变了要不要重跑 ATPG |
+|---|---|---|
+| `logical_id` | 逻辑/ATPG | 会 |
+| `instance` | 综合 + 扫描替换 | 会（或重新映射） |
+| `position` | stitching / `scan_opt` | **不会**，只需重新 assemble |
+
+`scan_opt` 重排链、或 OpenROAD 换链数，都只动 `position`；`raw_tvs` 的位串不变，变的只是
+`assemble` 的落点。这正是"多链不需要重跑 ATPG"的准确含义（前提：full-scan、同一 capture 协议）。
+
+同时把过去藏在 Tcl `lreverse` 里的东西写进数据：
+
+- `shift_plan()`：`scan_in → 0 → 1 → … → n-1 → scan_out`，所以**先进入的第一位落在最高位**，
+  两位序都是 position 的逆序；`input_order` / `output_order` 显式给出。
+- `padding`：并行 shift 时短链补 `最长链 - 本条长度` 位，在**前面**补，让所有链同时开始、同时结束。
+- `bank`：`ScanExecutor.select()` 只允许 bank 型选子集；未选中链不允许 shift、不允许 capture。
+
+**实测（真实产物，不是构造的例子）**：`build/ihp130/vexriscv/dft/4-chains.yaml`
+→ 1 条链、2602 cells、长度 2602，与 `4-chains.json` 的 `chain_lengths: [2602]`、
+`scan_cells: 2602` 一致；`shift_plan` 的 `shift_cycles = 2602`；JSON 往返完全一致。
+v1 YAML 既能用 flow 里的 marshmallow 对象读，也能用 `yaml.safe_load` 的 dict 读（宿主机没有
+marshmallow 时也能生成 manifest）。
+
+`budget()` 是为两阶段 contract 准备的硬件侧:  `{chains, scan_in_pins, scan_out_pins,
+clock_domains, shift_clocks, longest_chain, cells, bank_selected}` —— LiteX 生成 RTL 时只需要
+这份预算，不需要最终 manifest；若 stitching 需要超出预算的链数，应报错而不是凭空造测试端口。
+
+13 条回归在 `tests/test_scan_architecture.py`，覆盖：三个标识不混用、位序显式且为逆序、
+不等长链的 padding 与 load/unload 往返、差一位图样被拒绝、未选中 bank 不动、并行架构不能选子集、
+position 有空隙被拒绝、pin/id 重复被拒绝、protocol 短于最长链被拒绝、JSON 往返、v1→v2、budget。
+
+### 16.2 尚未做：把消费端迁到 IR
+
+`assemble.py`、`chain.py`、`contract.py`、`scan_chain.py`、测试执行器仍然按单链写
+（`chain.py::get_length_of_uniform_chain` 里三处 assert、`assemble.py::_locations` 假设
+`partitions[0].scan_lists[0]`）。迁移顺序建议：
+
+1. `chain.tcl` / `chain.py` 产出 schema v2 manifest（v1 YAML 保留一版做兼容）；
+2. `assemble.py` 从 manifest 读 `{position: cell}`，逐链生成流，写 per-chain `valid` mask；
+3. `scan_chain.py` / `run_tvs.py` 用 `ScanExecutor` 的语义实现多链执行（并行 shift、逐链 unload）；
+4. `contract.py` 绑定 manifest digest（见 §15.8 的三层 contract）。
+
+顺序不能颠倒：先有 manifest，执行器才有东西可依；否则又会退化成两处各自解释一份 YAML。
+
+### 16.3 关于 OpenROAD 的 `-max_chains`（复用，但要自己验）
+
+上游已提供 `-max_chains` / `-max_length` / `-clock_mixing no_mix|clock_mix` /
+`-scan_in_name_pattern` / `-scan_out_name_pattern` / `scan_opt`（含 `-rebalance_chains`）。两个
+容易误读的语义：`no_mix` 下 `max_chains` 是**每个 clock-edge group** 的上限，不是全芯片上限；
+`max_chains` 优先于 `max_length`。因此实际结果必须由 manifest 自己校验（本 IR 的 `validate()`
+就是干这个的），不能相信 Tcl 参数表达了意图。
+
+Difetto 自带的 OpenROAD scan optimization patch 与上游新版能力是否重复，需要针对当前 nix pin
+实测后再决定是否保留——这一项本轮没有动，属于 Multi-chain 的第二步。
+
+### 16.4 DFT STA：四种 mode，hold 不能靠降频修
+
+目前 `flows.py` 把 `Difetto.Chain` 放在 `OpenROAD.CTS` 之前，这个次序是对的（stitching 必须早于
+最终时钟树），但 CTS/repair 只看到 functional SDC，test clock tree 与 shift path 没有参与优化。
+第一版不需要改 OpenROAD 的优化算法，只要**多模式分别分析**：
+
+| mode | test_mode | scan_enable | 时钟 |
+|---|---|---|---|
+| functional | 0 | 0 | 功能时钟 |
+| scan_shift | 1 | 1 | scan_clk（慢） |
+| capture_stuck_at | 1 | 0 | 慢速测试时钟 |
+| capture_at_speed | 1 | 0 | 功能时钟 / OCC |
+
+关键点（写进约束生成器，不靠人记）：
+
+- **hold 与频率无关**，降 scan clock 修不了 `t_cq,min + t_data,min ≥ t_skew + t_hold`；短链、近距离
+  scan FF 在成熟制程上常常先撞 hold。
+- shift SDC 必须显式给 `scan_in_*`/`scan_out_*` 的 input/output delay，并在 TAP 于下降沿采样时
+  加对应边沿约束。
+- 禁止用 blanket `set_false_path` 掩盖跨域 scan path；只有在 test protocol 证明两条路径不会时序
+  交互时才可设 exception。
+- 分链策略分三阶段：A 按时钟域与边沿独立分链（默认，`no_mix`）→ B 不同域共用受控 test clock
+  → C 混链 + lock-up latch（极性与位置由 launch/capture 边沿与时序决定，不能解决完全异步）。
+
+建议新增 Step（第一版各自独立 STA session，避免 case analysis 相互污染）：
+`Difetto.GenerateTestSDC`、`STAPreCTS`、`STAScanShift`、`STAScanCapture`、`CheckTestClock`、
+`CheckTestReset`、`CheckScanTiming`、`Signoff`。
+
+验收不能只看 WNS/TNS，报告至少要有：`unconstrained_scan_endpoints`（是否有扫描端点没进 timing
+graph）、`missing_scan_clocks`、`clock_gating_violations`、`recovery_removal_violations`，以及
+每个 mode × corner 的 setup/hold 违规计数。
+
+### 16.5 LiteX Test Access：导出 endpoint，不导出 TAP
+
+`DftContract`（DFT-002～009）、`ip/mbist.py`（MarchCController / MbistCSR / CPU-independent
+start）与 SRAM wrapper 已经存在，不需要在 Difetto 里再写一套 MBIST。分工应是：
+
+- **Difetto 导出**一个可被任意 TAP / ATE / 控制器接的 endpoint（参数化 `NCHAINS`，端口
+  `test_mode / scan_clk / scan_enable / scan_in[N] / scan_out[N] / test_reset`），外加 manifest；
+  Difetto 不依赖 LiteX。
+- **LiteX 提供**测试入口（建议 API `soc.add_asic_dft(access="jtag", scan_chains=4,
+  clock_domains=["sys"], with_jtagbone=..., with_mbist=..., with_boundary_scan=...)`），复用现有
+  `JTAGTAPFSM` / `JTAGPHY` / JTAGBone，新增的是 ASIC soft TAP backend 与多 DR endpoint router。
+- **两阶段 contract**：综合前用 `budget()`（§16.1）预留硬件；PNR 后用实际 manifest 驱动 host 侧
+  测试程序。链数不超过预算就不必重新生成 SoC；超过就报错。
+
+TestController 进入测试模式时必须处理（每项都是"不处理就会烧片"的级别）：CPU hold 或 reset、
+DMA/Wishbone master 隔离、SRAM 功能口与 MBIST 口互斥、GPIO 输出安全态、功能 PLL bypass、clock
+gating override、异步 reset 可控。退出制造测试模式后建议做**整芯片 reset**，而不是试图恢复测试
+前状态。
+
+JTAG 侧功能要分开：JTAGBone 做 CSR/内存/LiteScope，RISC-V DTM/DMI 做 CPU debug，Scan DR 做
+结构测试，MBIST DR 做 SRAM 测试，Instrument DR 做 PLL/ADC 访问。DFT scan 能读写几乎所有寄存器
+状态，量产之后需要 lifecycle control / debug unlock / scan access disable。
+
+### 16.6 顺序
+
+1. **本轮**：IR + 执行器模型（已完成，13 条回归 + 真实产物比对）；
+2. 下一步：消费端迁移（§16.2 的 4 步），并把 `-max_chains` 真正打开到 4，验证 manifest 与实际
+   链数一致；
+3. 再下一步：DFT STA 的多模式 Step（§16.4），先只做 scan_shift 的 setup/hold 与
+   `unconstrained_scan_endpoints` 两项；
+4. 最后：LiteX endpoint + 两阶段 contract + TestController（§16.5）。
+
+一个提醒：多链本身不会让外部 JTAG 测试变快（TDI/TDO 仍是一条），它的价值在布线、时钟域隔离、
+shift power 控制、故障定位，以及将来做 compression 的前提。若目标是降低测试数据量，那要等到
+§1.2 的 D（compressed scan），不属于这一批。
