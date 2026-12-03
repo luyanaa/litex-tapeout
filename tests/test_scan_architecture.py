@@ -35,13 +35,13 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import scan_arch
-from scan_arch import (ArchError, Architecture, Cell, Chain, Protocol,
-                       ScanExecutor)
+from scan_arch import (ArchError, Architecture, Cell, Chain, PatternLayout,
+                       Protocol, ScanExecutor)
 
 
 def chain(chain_id=0, length=4, **overrides):
-    cells = tuple(Cell(logical_id=f"logical_{position}",
-                       instance=f"_0000{position}_", position=position)
+    cells = tuple(Cell(logical_id=f"logical_{chain_id}_{position}",
+                       instance=f"_c{chain_id}_{position:04d}_", position=position)
                   for position in range(length))
     fields = dict(id=chain_id, clock_domain="sys", shift_clock="scan_clk",
                   capture_clock="sys_clk", edge="rising",
@@ -195,3 +195,79 @@ def test_the_budget_is_what_the_soc_has_to_reserve_before_stitching():
     assert budget["chains"] == 2 and budget["scan_in_pins"] == 2
     assert budget["longest_chain"] == 7 and budget["cells"] == 10
     assert budget["clock_domains"] == ["sys"] and budget["bank_selected"] is False
+
+
+# -- packing a pattern across chains --------------------------------------
+
+def test_a_pattern_is_packed_in_chain_order_and_unpacks_to_itself():
+    architecture = Architecture(chains=(chain(0, length=3), chain(1, length=5)))
+    layout = PatternLayout(architecture)
+    assert layout.width == 8 and layout.chain_ids == [0, 1]
+    vector = layout.empty()
+    layout.place(vector, "_c0_0000_", 1)        # chain 0, position 0
+    layout.place(vector, "_c1_0003_", 1)        # chain 1, position 3
+    packed = layout.packed(vector)
+    # chain order, then position order inside each chain
+    assert packed == [1, 0, 0, 0, 0, 0, 1, 0]
+    assert layout.unpacked(packed) == vector
+
+
+def test_a_name_with_no_place_is_refused_rather_than_dropped():
+    layout = PatternLayout(Architecture(chains=(chain(length=2),)))
+    vector = layout.empty()
+    with pytest.raises(ArchError, match="no place"):
+        layout.place(vector, "_c9_9999_", 1)
+
+
+def test_a_vector_of_the_wrong_width_is_refused():
+    layout = PatternLayout(Architecture(chains=(chain(0, 3), chain(1, 2))))
+    with pytest.raises(ArchError, match="5 bits"):
+        layout.unpacked([1, 0, 1])
+
+
+def test_a_multibit_cell_owns_its_positions_and_each_bit_has_a_name():
+    architecture = Architecture(chains=(chain(cells=(
+        Cell(logical_id="a", instance="_00000_", position=0),
+        Cell(logical_id="b", instance="_00001_", position=1, bits=2),
+        Cell(logical_id="c", instance="_00003_", position=3))),))
+    layout = PatternLayout(architecture)
+    assert layout.locations["_00001_"][1] == 1
+    assert layout.locations["_00001_[0]"] == (0, 1)
+    assert layout.locations["_00001_[1]"] == (0, 2)
+
+
+# -- what the old YAML says about clocks --------------------------------
+
+def _v1(*insts):
+    return [{"name": "chain_0", "partitions": [
+        {"name": "default", "scan_lists": [{"insts": list(insts)}]}]}]
+
+
+def test_the_chain_clock_comes_from_the_instances_not_from_a_default():
+    architecture = Architecture.from_v1(_v1(
+        {"name": "_1_", "clk": "!sys_clk"}, {"name": "_2_"}))
+    assert architecture.chains[0].edge == "falling"
+    assert architecture.chains[0].clock_domain == "sys_clk"
+
+
+def test_a_chain_that_mixes_clock_edges_is_refused():
+    # `no_mix` is a promise; a chain that breaks it has to be split, and the
+    # error has to name what it found rather than assemble something
+    with pytest.raises(ArchError, match="more than one clock domain or edge"):
+        Architecture.from_v1(_v1(
+            {"name": "_1_", "clk": "sys_clk"},
+            {"name": "_2_", "clk": "!sys_clk", "edge": 1}))
+
+
+def test_the_same_cell_on_two_chains_is_refused():
+    # a stale manifest that lists one instance twice would otherwise silently
+    # hand its bits to whichever chain came last
+    duplicated = Cell(logical_id="a", instance="_dup_", position=0)
+    with pytest.raises(ArchError, match="lists it twice"):
+        PatternLayout(Architecture(chains=(
+            Chain(id=0, clock_domain="sys", shift_clock="scan_clk",
+                  capture_clock="sys_clk", edge="rising", scan_in="scan_in_0",
+                  scan_out="scan_out_0", cells=(duplicated,)),
+            Chain(id=1, clock_domain="sys", shift_clock="scan_clk",
+                  capture_clock="sys_clk", edge="rising", scan_in="scan_in_1",
+                  scan_out="scan_out_1", cells=(duplicated,)))))

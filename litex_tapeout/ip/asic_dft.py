@@ -1,0 +1,159 @@
+"""The SoC side of test access: ports, and a check against the stitched result.
+
+Difetto exports a scan architecture manifest and an endpoint contract; it does
+not know LiteX. This module is the other half, and it deliberately stops short of
+being a test controller:
+
+* it reserves the ports and the clocks the SoC has to expose (``ASICDftEndpoint``),
+* it holds the CPU and reports test mode (``cpu_hold``),
+* and it checks the manifest the flow actually produced against what was
+  reserved (``check_budget``).
+
+The two-phase order matters. LiteX builds the RTL before placement knows how many
+chains there are, so the SoC can only reserve an upper bound; the manifest is
+produced later by stitching. What must *not* happen is the SoC quietly growing a
+test interface that the netlist does not have, or stitching producing more chains
+than the ports can carry -- both are errors here, not surprises at the tester.
+
+Scan-in and scan-out are left undriven on purpose: the chain they belong to does
+not exist until DFT insertion, and connecting them to anything in RTL would make
+the scan path look like functional logic to synthesis.
+"""
+
+from migen import Module, Signal
+
+__all__ = [
+    "ASICDftEndpoint",
+    "BudgetError",
+    "add_asic_dft",
+    "budget_from",
+    "check_budget",
+]
+
+
+class BudgetError(ValueError):
+    """A stitched scan architecture that does not fit the reserved hardware."""
+
+
+def budget_from(chains, clock_domains=("sys",), shift_clock="scan_clk",
+                bank_selected=False):
+    """What the SoC reserves, before anyone knows the final chains.
+
+    Deliberately the same shape as ``scan_arch.Architecture.budget()`` for the
+    fields both can know, so the two can be compared without a translation table
+    that could disagree with itself.
+    """
+
+    if chains < 1:
+        raise BudgetError(f"a test endpoint needs at least one chain, got {chains}")
+    return {
+        "chains": chains,
+        "scan_in_pins": chains,
+        "scan_out_pins": chains,
+        "clock_domains": sorted(clock_domains),
+        "shift_clocks": [shift_clock],
+        "longest_chain": None,
+        "cells": None,
+        "bank_selected": bank_selected,
+    }
+
+
+def check_budget(budget, manifest):
+    """Refuse a manifest that the reserved hardware cannot carry.
+
+    ``budget`` is :func:`budget_from` (or a manifest's ``budget()``, which has the
+    same keys), ``manifest`` is the stitched architecture's budget. Overflowing
+    the reserved pins is the failure this exists for: it means the SoC that was
+    synthesised cannot reach every chain, so some of the design is untestable and
+    re-running the flow with the same numbers would not fix it.
+    """
+
+    problems = []
+    for key, what in (("scan_in_pins", "scan-in"), ("scan_out_pins", "scan-out")):
+        reserved, needed = budget.get(key) or 0, manifest.get(key) or 0
+        if needed > reserved:
+            problems.append(
+                f"{needed} {what} pins are needed but {reserved} were reserved")
+    reserved_domains = set(budget.get("clock_domains") or ())
+    needed_domains = set(manifest.get("clock_domains") or ())
+    if not needed_domains <= reserved_domains:
+        extra = ", ".join(sorted(needed_domains - reserved_domains))
+        problems.append(
+            f"the stitched chains use clock domains the SoC did not reserve: {extra}")
+    if budget.get("bank_selected") is False and manifest.get("bank_selected"):
+        problems.append("the stitched architecture is bank-selected but the SoC "
+                        "reserved parallel scan")
+    if problems:
+        raise BudgetError(
+            "the scan architecture does not fit the reserved test interface: "
+            + "; ".join(problems)
+            + " -- the SoC has to be rebuilt with the larger budget, or the "
+            "stitching has to respect it")
+    return True
+
+
+class ASICDftEndpoint(Module):
+    """The ports one test access endpoint exposes, plus a CPU hold.
+
+    No CSR and no dependence on the CPU: manufacturing test has to work on a die
+    whose firmware never booted, so the control comes from pins only. ``cpu_hold``
+    is derived combinational and asserted in test mode, which is what lets a
+    tester shift a chain without the CPU writing to the registers it is shifting
+    through.
+    """
+
+    def __init__(self, chains=1, scan_clk="scan_clk"):
+        if chains < 1:
+            raise BudgetError(f"an endpoint needs at least one chain, got {chains}")
+        self.chains = chains
+
+        self.test_mode = Signal(name="test_mode")
+        self.scan_enable = Signal(name="scan_enable")
+        self.test_reset = Signal(name="test_reset")
+        self.scan_clk = Signal(name=scan_clk)
+        self.scan_in = [Signal(name=f"scan_in_{index}") for index in range(chains)]
+        self.scan_out = [Signal(name=f"scan_out_{index}") for index in range(chains)]
+
+        #: high while the design is not allowed to execute: asserted in test mode,
+        #: and in reset
+        self.cpu_hold = Signal(name="dft_cpu_hold")
+
+        # these ports are connected by DFT insertion, not by RTL, so synthesis
+        # must be told to keep them; without this an unused scan_in disappears
+        # and the stitched netlist ends up with a chain nothing can drive
+        for signal in ([self.test_mode, self.scan_enable, self.test_reset,
+                        self.scan_clk] + self.scan_in + self.scan_out):
+            signal.attr.add("keep")
+
+        self.comb += self.cpu_hold.eq(self.test_mode | self.test_reset)
+
+    def ports(self):
+        """The signals the SoC top level has to expose."""
+
+        return ([self.test_mode, self.scan_enable, self.test_reset, self.scan_clk]
+                + self.scan_in + self.scan_out)
+
+    def budget(self, clock_domains=("sys",), shift_clock="scan_clk",
+               bank_selected=False):
+        return budget_from(self.chains, clock_domains=clock_domains,
+                           shift_clock=shift_clock,
+                           bank_selected=bank_selected)
+
+
+def add_asic_dft(soc, chains=1, clock_domains=("sys",), shift_clock="scan_clk",
+                 bank_selected=False):
+    """Attach a test access endpoint to ``soc`` and return it.
+
+    Returns the endpoint, whose ``ports()`` the caller has to export at the top
+    level (the SoC builder decides how ports are declared; this module does not
+    guess at a platform). ``endpoint.budget()`` is what to record for the second
+    phase, and :func:`check_budget` compares it with the manifest the flow
+    produces.
+    """
+
+    endpoint = ASICDftEndpoint(chains=chains, scan_clk=shift_clock)
+    endpoint.reserved = endpoint.budget(clock_domains=clock_domains,
+                                        shift_clock=shift_clock,
+                                        bank_selected=bank_selected)
+    soc.submodules.dft = endpoint
+    return endpoint

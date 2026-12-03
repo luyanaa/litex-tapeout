@@ -1405,3 +1405,90 @@ JTAG 侧功能要分开：JTAGBone 做 CSR/内存/LiteScope，RISC-V DTM/DMI 做
 一个提醒：多链本身不会让外部 JTAG 测试变快（TDI/TDO 仍是一条），它的价值在布线、时钟域隔离、
 shift power 控制、故障定位，以及将来做 compression 的前提。若目标是降低测试数据量，那要等到
 §1.2 的 D（compressed scan），不属于这一批。
+
+## 17. 消费端迁移、`-max_chains`、LiteX endpoint
+
+§16.6 的第 1、2、4 项已完成，第 3 项（DFT STA）仍未动。这一节只记录实际落地的东西，以及哪些
+环节真的被测试覆盖、哪些只是语法上通了。
+
+| 项 | 状态 | 落点 |
+|---|---|---|
+| 1. 消费端迁移 | **已完成**（到 assembler 与 contract） | `scan_arch.py`、`assemble.py`、`steps.py` |
+| 2. `-max_chains` | **已完成**（配置 + 警告 + metric） | `steps.py`、`chain.tcl` |
+| 3. DFT STA | 未做（设计见 §16.4） | — |
+| 4. LiteX endpoint | **已完成**（端口 + 预算校验） | `litex_tapeout/ip/asic_dft.py` |
+
+### 17.1 消费端：manifest 成为 artifact，assembler 按链装图样
+
+新的 DesignFormat `scan_architecture`（`<design>.scan-architecture.json`），由 `Difetto.Chain`
+在写完 YAML 之后**立刻**转换生成：
+
+- 转换放在同一个 step 里，是因为 YAML 与 manifest 必须来自同一次 stitching；分成两个 step 生成
+  两份文件，就可能一份是旧的。
+- 同时把 `len(chains)` 和总 cells 写成 metric：`design__dft__scan_chains`、
+  `design__dft__scan_cells`。
+
+`Difetto.AssemblePatterns` 现在把 manifest 一起传给 assembler（`--scan-architecture`，由输入列表
+自动拼出命令行）。assembler 的行为：
+
+1. 先用 YAML 建一份 v1 架构（这是本次 run 自己写下的下限），再读 manifest；两者 cell 数不一致
+   直接报错——**stale manifest 比没有 manifest 更危险**，它会把图样放到不存在的链上；
+2. 用 `PatternLayout` 把每个 netlist 名字解析成 `(chain, position)`，逐链放位；
+3. 文件里按 `packed_order` 把各链首尾相接，contract 里记录
+   `{type, chains:[{id,length,padding,scan_in,scan_out}], packed_order, shift_cycles}`。
+
+单链时 packing 与旧格式逐位一致（只有一条链、链内仍是 position 序），所以已有产物格式不变；变的是
+contract 多了一段布局信息。
+
+### 17.2 `DFT_SCAN_CHAINS` / `DFT_SCAN_MAX_LENGTH`
+
+`chain.tcl` 不再写死 `-max_chains 1`：
+
+```tcl
+set dft_args [list -max_chains $::env(DFT_SCAN_CHAINS) ...]
+if { [info exists ::env(DFT_SCAN_MAX_LENGTH)] && $::env(DFT_SCAN_MAX_LENGTH) ne "" } {
+    lappend dft_args -max_length $::env(DFT_SCAN_MAX_LENGTH)
+}
+set_dft_config {*}$dft_args
+```
+
+两个语义写进了 Variable 文档，也写进了代码检查：
+
+- `no_mix` 下 `-max_chains` 是**每个 clock-edge group** 的上限。所以 `Difetto.Chain` 在
+  `stitched > DFT_SCAN_CHAINS` 时 `warn`，而不是假装成功——那说明这个设计的 clock-edge group
+  比请求的链数还多。
+- `-max_chains` 优先于 `-max_length`。
+- `DFT_SCAN_IN_PATTERN` / `DFT_SCAN_OUT_PATTERN` 里的 `{}` 现在真的会被链号替换（原文档写
+  "只有一条链，没必要"）。多链时必须写成 `scan_in_{}`。
+
+### 17.3 LiteX 侧：endpoint 与预算校验（不是 TAP，也不是 MBIST）
+
+`litex_tapeout/ip/asic_dft.py`：
+
+| 对象 | 作用 |
+|---|---|
+| `ASICDftEndpoint(chains=N)` | `test_mode / scan_enable / test_reset / scan_clk / scan_in[N] / scan_out[N]`，外加 `cpu_hold = test_mode | test_reset` |
+| `add_asic_dft(soc, ...)` | 挂到 `soc.submodules`，并记下 `endpoint.reserved` 预算 |
+| `budget_from(...)` / `check_budget(...)` | 两阶段 contract 的 SoC 侧 |
+
+三个刻意的选择：
+
+1. **没有 CSR**。制造测试必须在固件从未启动的芯片上也能做，所以控制只来自引脚。
+2. **scan 端口带 `keep` 属性**。RTL 里没有任何东西驱动 `scan_in`（链到插入时才存在），不标 keep
+   会被综合掉，结果是一条没人能驱动的链。
+3. **scan_in/scan_out 在 RTL 里悬空**，不接任何功能逻辑：接上去会让扫描路径看起来像功能逻辑。
+
+`check_budget` 拒绝三种情况（各有回归）：引脚数超过预留、出现未预留的 clock domain、预留的是
+并行扫描却拿到 bank-selected 架构。预留多于实际是允许的——这正是"预算"的意思。
+
+### 17.4 尚未做，以及本节的验证边界
+
+- **执行器**：`scripts/cocotb/scan_chain.py` 与 `run_tvs.py` 仍是单链（`[0]` 硬编码、单个 SI/SO）。
+  `PatternLayout.unpacked()` 与 `ScanExecutor` 已经是它需要的语义，但把 cocotb 侧改过去本轮没有
+  做——那要重跑 chain-sim 回归，不属于这一批。
+- **实际链数**：`-max_chains 4` 的真实效果需要重跑 PNR 才能证明；本轮只保证配置能传下去、结果
+  会被记录、超出请求会被警告。
+- **验证边界**：`scan_arch.py`（含 `PatternLayout`）20 条回归；`asic_dft.py` 10 条回归（含 migen
+  仿真验证 `cpu_hold`、verilog 端口名与 keep 属性）；`steps.py` 的改动由既有 step/flow 回归覆盖。
+  `assemble.py` 的新路径**没有**端到端回归（依赖 pyosys 环境）：打包与解析逻辑搬进 `PatternLayout`
+  就是为了让它能在宿主机被测到，但这不等于 assembler 本身被跑过。签核证据里必须如实标注这一点。
