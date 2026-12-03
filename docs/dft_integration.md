@@ -1579,3 +1579,62 @@ set_dft_config {*}$dft_args
   吃不住，需要先清理 `build/` 下的旧运行目录再跑——这件事需要先确认，不能顺手删。
 - **assembler 仍无端到端回归**（依赖 pyosys）。§18.2 那个 bug 就是它没跑过的证据；真正跑一次
   `Difetto.AssemblePatterns`（哪怕只在一个小设计上）是最该补的一项。
+
+### 18.7 assembler 的端到端回归：它现在真的跑过
+
+§18.2 的 `_locations(chain)` 说明了一件事：没有跑过的路径读起来再对也是空的。所以这一节补的是
+**执行证据**，而不是又一个静态检查。
+
+**怎么让它跑起来。** 宿主机 venv 里没有 pyosys（`yosys` 需要 `-y`/pyosys 支持，系统的 0.52 没有）。
+可用的组合是 difetto 自己的 `legacyPackages` 里的 python 3.13 + pyosys + bitarray + click + pyyaml：
+
+```
+nix build --impure --print-out-paths --expr '
+  let f = builtins.getFlake "path:deps/difetto";
+      pkgs = f.legacyPackages.x86_64-linux;
+  in pkgs.python3.withPackages (ps: with ps; [pyosys bitarray click pyyaml])'
+```
+
+（注：顶层 `flake.nix` 的 `devShells.default` 目前是坏的——`mkShell system` 返回的不是带
+`overrideAttrs` 的 derivation，`nix develop` 直接报 `attribute 'overrideAttrs' missing`；
+`.#cut` 这个 shell 是好的，`nix develop .#cut` 可以正常进。这条不影响本节的执行路径，但需要修。）
+
+**真实产物上跑出什么。** 用 `build/ihp130/vexriscv/dft/{5-cutaway.v,4-chains.yaml,7-test-vectors.txt,
+7-golden.txt}` 直接跑 `assemble.py`：pyosys 读入网表、`hierarchy` 通过、端口枚举完成，然后在名字解析处
+**拒绝**：
+
+```
+Error: 69 test vector name(s) in the cutaway netlist have no place in the scan chain:
+'serial_rx[0]', 'sys_clk[0]', 'scan_enable[0]', 'scan_in[0]', 'u_rom/A_DOUT[31]', ...
+```
+
+这不是回归，而是**正确的拒绝**：那个 `4-chains.yaml` 里只有 2602 个 `_1xxxx_` 触发器，没有任何
+boundary-scan cell，而 cutaway 网表要求每个顶层引脚（以及被 `-macro` 切开的 `u_rom` 引脚）都有一条链上
+的位置。真正的 flow 顺序是 `Synthesis → BoundaryScan → Resynthesis → ScanReplace → Cut → Chain`
+（`flows.py`），`build/ihp130/vexriscv/` 那套是手写 `build_asic.sh` 跑出来的，跳过了 BoundaryScan。
+所以：**那次拒绝证明 assembler 的守卫有效，也证明那套产物不是完整 flow 的产物**。
+
+**BSR 的真实命名（实测，不是猜）。** 在 `nix develop .#cut` 里用 pyosys 加载 `difetto.so` 跑
+`boundary_scan -test_mode … -clock …`：实例名是 `<port>.ibsr` / `<port>.obsr`（模块
+`_difetto_ibsr` / `_difetto_obsr`），且带 `keep_hierarchy`，所以链里出现的是 BSR 内部 store 触发器的
+**层次化名字** `<port>.ibsr/rising.bits\[N\]._store_`——正是 assembler 里 `BSR_RX` 期望的形状，
+方括号是 yosys `str()` 的转义形式。
+
+**回归（`tests/test_assemble_end_to_end.py`，5 条）。** 没有 pyosys 时整文件 skip（不假装通过）；
+`DIFETTO_PYOSYS_PYTHON=<that python>` 时：
+
+| 测试 | 内容 |
+|---|---|
+| `..._writes_patterns_a_reader_can_place[flops]` | 两个 `<inst>.q/.d` 伪端口的 cutaway：跑完、产物齐全、契约几何 == 架构几何、**每一位都落在它该在的链位置** |
+| `..._writes_patterns_a_reader_can_place[boundary]` | 同一件事再加一条 `input [1:0] a` / `output b` 与真实 BSR 层次化名字 |
+| `..._a_name_without_a_place_stops_the_assembly_before_it_writes` | 少一个 cell：非零退出、**不留任何最终或 `.partial` 产物** |
+| `..._manifest_has_to_agree_with_the_chain_yaml` | 过期 manifest：拒绝 |
+| `..._pin_name_of_a_multi_chain_run_still_resolves` | `pin_name` 的单链/多链两种写法 |
+
+位序断言是**写死的**（`OWNERS = {链位置: 该位置对应的原始 tv 名字}`），而不是从 assembler 自己的
+`_locations` 推出来——否则测的只是内部自洽。为此把网表端口遍历抽成了 `assemble.port_names()`，
+测试通过 pyosys 子进程问它"原始图样的顺序是什么"，再用自己的映射对位。
+
+**仍未证明。** ①一个真正包含 BoundaryScan 的完整 flow 产物还没被 assemble 过（要么重跑 flow，要么
+手工补 BSR 插入）；②`-max_chains 4` 的真实分链仍要重跑 PNR（磁盘不够，见 §18.6）；③新执行器仍没有
+仿真器回归。
