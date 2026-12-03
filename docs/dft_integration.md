@@ -269,6 +269,61 @@ strobe，含行地址和**哪几位**不同——片上 BIRA/BISR 分析器要�
 §6.2 的遗留不变：`MbistCSR` 仍未接进 `gen_vexriscv_soc.py`（CSR 控制、BIST 时钟选择、与 CPU reset 的
 boot 顺序约定）。
 
+### 6.4 autoMBIST 能不能当默认：一次一致性实验的结论
+
+问题不是"它的 RTL 好不好"，而是**它的宏边界能不能套在我们的宏上**，以及**代价是多少**。两边的端口模型不同：
+
+| | 生成的 wrapper | IHP `RM_IHPSG13_1P_1024x32_c2_bm_bist` |
+|---|---|---|
+| 使能 | `csb0` / `web0`（两线，低有效） | `A_MEN` / `A_WEN` / `A_REN`（三线）+ `A_BM`（32 位写掩码） |
+| 时钟 | `clk0` | `A_CLK` + `A_DLY`（读占满一拍、`A_DOUT` 是寄存器） |
+| 测试口 | 无 | `A_BIST_*`，由 `A_BIST_EN` 把整块阵列接口（**含时钟**）mux 走 |
+
+做法（`sim/sram/run_autombist_conformance.py` + `sim/sram/ihp_mbist_port_shim.v`）：
+
+1. `autombist generate --algo march-c`，配置成我们的几何（1024×32、`read_latency: 1`、`we_active_low`）；
+2. 用 shim 把 `csb/web` 翻译成 `MEN/WEN/REN`（`BM=FULL`、`A_DLY=1`、`ADDR_WIDTH/DATA_WIDTH` 供 wrapper 回读），
+   并驱动宏的**功能口**；
+3. 跑**官方 behavioral model**（不是它生成的理想模型），由它自带的 self-checking tb 判定；
+4. 第二轮在 shim 里注入"0x303 的第 0 位恒错"（仿真专用，靠 `stuck.txt` 而非加端口——宏的引脚表不属于测试台）。
+
+结果：
+
+| 检查 | 结果 |
+|---|---|
+| 干净阵列 | **PASS**，25,601 clk cycles |
+| 0x303 第 0 位卡死 | **FAIL**（`bist_fail=1`），25,601 clk cycles |
+| 本仓控制器同序列 | 11,266 cycles（`run_cycles(1024)` = 11N+2） |
+| 代价 | **2.27×** |
+
+**这 2.27× 从哪来**（逐 phase 拆开，两边操作数相同、都是 10N）：
+
+| phase | 本仓 | 生成的 FSM |
+|---|---|---|
+| 0（只写） | 1 周期/字 | 2（ISSUE + CHECK） |
+| 1–4（读+写） | 2（把同地址的写折进读的 CHECK 那一拍） | 5（读 ISSUE+WAIT+CHECK，写再 ISSUE+CHECK） |
+| 5（只读） | 2 | 3（ISSUE + WAIT + CHECK） |
+| 合计 | **11/字** | **25/字** |
+
+也就是说：**它的 FSM 每个操作都单独走一遍 ISSUE/CHECK，我们把同地址的写叠在读的比较拍上**。覆盖率相同，测试时间差 2.27 倍。这条优化可以反馈给它的模板（`mem_we` 只在 ISSUE 生效；我们的写在 CHECK 生效），但那是上游的事。
+
+**适配层必须做的四件事**（少一件就跑不通，且失败形态都是"看起来在跑"）：使能三线合成、`BM` 驱动、`A_DLY=1`、让 wrapper 能回读 `ADDR_WIDTH/DATA_WIDTH`。另有一条目前**做不到**的：要用 `A_BIST_*` 测试口，wrapper 必须导出 `bist_busy`（生成的 wrapper 没有），否则没人告诉 shim 什么时候该把宏的整块接口（含时钟）接管过去。本实验走功能口，所以互斥**由 wrapper 自己的 mux 提供**——DFT-008 的落点在 wrapper，而不是宏。
+
+**结论**
+
+- **可行性：是。** 生成器 + 约 60 行适配层，在真实宏模型上通过，比较器和逐位掩码都对。
+- **当默认：先解决两件。** 一是 2.27× 的测试时间（要么接受，要么把写折叠反馈上游/在适配层自己改 FSM）；二是用真正的 BIST 口需要 wrapper 导出手柄。
+- **建议仍是"contract 做默认、生成器做可选引擎"**：默认流 = 满足 `MacroTestContract` 且在官方模型上过回归的实现；新宏族（1r1w/2rw/其它 PDK）用生成器，IHP 1024×32 暂留本仓控制器（周期更短，且它没有 spare，BISR 不适用）。
+- **本实验没有证明**：生成 RTL 的**综合/时序**（一行都没综合过）、BIRA/BISR 在这颗无 spare 宏上的适用性（不适用）、以及"生成物版本绑定"——真当默认流就得把生成 RTL 的 hash 写进 pattern/test contract，否则同一份 flow 在不同机器上会产出不同 RTL。
+
+怎么跑：
+
+```
+.venv/bin/python -m pip install --target build/autombist-deps jinja2 typer   # 一次性
+.venv/bin/python sim/sram/run_autombist_conformance.py
+pytest tests/test_mbist_autombist_conformance.py      # 同样的两轮，作为回归
+```
+
 ## 7. 两套 flow（DFT 关闭 / 开启），同一份生成源
 
 不做两份 Classic flow 副本。`litex_tapeout/flow/variants.py` 从一份 DFT-free
