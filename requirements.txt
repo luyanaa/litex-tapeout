@@ -3,3 +3,5 @@
 pytest
 pythondata-cpu-vexriscv
 cocotb>=2.0
+# difetto's pattern tools (assemble.py, patterns.py) import it
+bitarray

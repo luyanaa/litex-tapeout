@@ -1755,3 +1755,123 @@ boundary-scan cell，而 cutaway 网表要求每个顶层引脚（以及被 `-ma
 **仍未证明。** ①一个真正包含 BoundaryScan 的完整 flow 产物还没被 assemble 过（要么重跑 flow，要么
 手工补 BSR 插入）；②`-max_chains 4` 的真实分链仍要重跑 PNR（磁盘不够，见 §18.6）；③新执行器仍没有
 仿真器回归。
+
+## 19. 带 BoundaryScan 的完整链：① 做完了，方法是把顺序的六条错误一条条量出来
+
+§18.7 的 ① 是：**没有任何一份包含 BoundaryScan 的产物被 assemble 过**。这一节做完了它，用的不是
+SoC，而是一个能读得完的四个触发器的小设计（`sim/dft/small.v`）：一个输入、两个输出，正好让
+ibsr 和 obsr 两种寄存器都出现。
+
+```
+nix develop .#cut --command env \
+    DIFETTO_PYOSYS_PYTHON=<pyosys 解释器> \
+    python sim/dft/run_chain.py --out build/dft-small
+```
+
+`run_chain.py` 走的就是 `scan_chain.STAGES` 那六步（真的 pass、真的 `nl2bench`、真的 `quaigh`），
+然后调 **difetto 自己的 `assemble.py`**，最后把这六步的产物、合同、链拓扑写进 `evidence.json`。
+`tests/test_dft_chain_end_to_end.py` 里 5 条不需要工具的断言查链的**形状**（每一步的顺序、排除项、
+进程边界），另外 5 条在有工具时查**产物**。实测 3.1 s，10 passed。
+
+### 19.1 实测结果
+
+| 项 | 值 |
+|---|---|
+| 链 | 6 个 cell，其中 4 个是 boundary scan（2 ibsr + 2 obsr） |
+| cutaway | 16 个端口，**0 个时序 cell 残留** |
+| 装配产物 | `8-tvs` / `8-au` / `8-mask` / `8-contract.json` 四件齐全 |
+| 合同 | `pattern_width = 6`、`chains[0].length = 6`、`bit_order = msb-first`，每个输入都有 sha256 |
+| ATPG | 6 条图样，76.3% 覆盖（四个触发器的小设计，覆盖率的绝对值没有意义） |
+
+这是第一次：**一个经过 `boundary_scan` 的网表，被装配成图样并且合同自洽**。§18.7 那次拒绝
+（`69 test vector name(s) ... have no place in the scan chain`）现在有了正确的对照组。
+
+### 19.2 让这条路走通的六个顺序问题（每个都先看到失败，才改）
+
+**① `boundary_scan` 插入的 `$eq`/`$mux` 必须和它插在同一个 Yosys 进程里映射掉。**
+pass 用 `$mux` 做 TEST 选择、用 `$eq` 算选择信号。写成 Verilog 之后它们是 `\$eq`，再读回来
+**不是内部 cell 而是"一个不存在的模块的实例"**——`techmap`、`simplemap`、`opt -full` 都不会再动它，
+`nl2bench` 直接拒绝：
+
+```
+AssertionError: Unknown cell $eq- are you sure the design is combinational?
+```
+
+同一个进程里 `boundary_scan; techmap; opt; abc` 跑完，coarse cell 是 0（实测）。因此
+`STAGES` 里 `boundary` 阶段的脚本把"插入 + 映射"写在一起，不是两个阶段。
+
+**② 这一步写网表必须带属性（`write_verilog -noexpr`，不是 `-noattr`）。**
+pass 给 BSR 实例打了 `keep`，obsr 的输出**按定义**没人接（它只负责把引脚值抄进链里），
+所以任何一次 `opt_clean` 都会把观察寄存器全删掉。属性一被 `-noattr` 抹掉，下一步就救不回来了：
+`2b-bounded.v` 里 `dout.obsr` / `parity.obsr` 直接消失，链只剩 4 个 cell。
+difetto 的 `Difetto.Resynthesis` 里那句 `SYNTH_WRITE_NOATTR` 必须是 `false`，说的是同一件事。
+
+**③ 因此 `boundary` 阶段不做 `opt_clean`。** 映射要（`techmap` + `abc`），清不要。
+
+**④ `cut` 必须读**链上**的网表，并且在 `flatten` 前清掉 `keep_hierarchy`。**
+`bsr.v` 的模块带 `(* keep_hierarchy *)`，`flatten` 尊重它；`sdff_cut` 内部虽然会 flatten 一次，
+但"被切的 flop 该有 `.q`/`.d` 端口"这件事，在扫描模块还没摊平时做不到。实测差距是
+**16 个端口对 8 个端口**，而 8 端口那份 cutaway 里留着 `din.ibsr.rising.bits[0]._store_.q`
+这种"net 还在、驱动被删了"的网——`quaigh` 于是 panic：
+
+```
+thread 'main' panicked at src/io/bench.rs:44:9:
+Gate input din.ibsr.rising.bits[0]._store_.q is not generated anywhere
+```
+
+这条在原来的 `scripts()` 里就存在（`"cut": ... scanned`，读的是未上链的网表），只是没有
+BSR 时看不出来。改成读 `4-chained.v` 并加 `setattr -mod -unset keep_hierarchy` 之后，
+端口数 16、残留时序 cell 0。
+
+**⑤ `ports` 阶段必须先 `select -module <top>`。**
+`add -input` 作用于**当前选择**，而没有选择时是"所有模块"。带 BSR 的网表有子模块，于是三个访问
+端口被加到每个子模块上（日志里 `Added wire scan_enable` 逐模块重复），那些子模块随后就成了
+"有一堆没人驱动的端口"的模块。摊平后无伤，但摊平之前它是错的。
+
+**⑥ 时钟、test_mode、三个 scan 访问口：既要从 BSR 排除，也要从 cutaway 里删掉。**
+只排除不删，`assembler` 依然要为它们找链位置：
+
+```
+Error: 2 test vector name(s) ... have no place in the scan chain: 'scan_enable[0]', 'scan_in[0]'
+```
+
+它们是"链自己驱动"的引脚，本来就不该出现在组合真值表里；`sdff_cut -exclude_io` 只把它们拉成常量、
+端口还在。于是 `cut` 阶段在 `opt_clean` 之后 `delete w:<pin>`，cutaway 只剩链真正承载的东西。
+
+### 19.3 difetto 侧的那一刀：一个 cell 的名字不是唯一的
+
+§18.7 里测到的 BSR 实例名是 `<port>.ibsr/rising.bits\[N\]._store_`（OpenROAD 保留层次，方括号是
+`IdString::str()` 的转义）。我们这条链是拓扑链，先摊平再连，同一个 cell 的名字是
+`<port>.ibsr.rising.bits[N]._store_`——**分隔符和转义都不一样**。`assemble.py` 只认前一种，
+于是拒绝了一份完全正确的链（第一次实测：8 个名字解析不出来）。
+
+在 fork 里改了三处，都只在 `_locations`/`_resolve` 这一层：
+
+| 改动 | 原因 |
+|---|---|
+| `_plain()`：比较前去掉 `\[` / `\]` 转义 | cutaway 端口名是未转义的，链名是转义的，不归一化就永远对不上 |
+| `BSR_RX` 同时接受 `/` 和 `.` 作层次分隔 | 名取决于**生产者**（OpenROAD 保留层次 / 拓扑链已摊平），不取决于设计 |
+| 一个 BSR cell 登记两个键：`<pin>[bit]` **和**实例名 | 它既是"引脚的第 N 位"，也是一个被切开的 flop（cutaway 用 `<inst>.q`/`.d` 称呼它），两个名字指同一个位置 |
+
+改完，8 个解析失败降到 2 个（只剩上面 ⑥ 的访问口），删掉访问口后装配通过。
+
+### 19.4 仍未证明的三件事
+
+- **仿真器回放还没有跑通**（§18.6 的 ③）。`run_tvs.py --replay` 的调用路径是对的，卡在工具链：
+  cocotb 2.1 生成的 `cocotb_iverilog_dump.v` 过不了 icarus 12 的预处理（`$dumpvars(0, small)`
+  那一行）；换 `verilator` 则被 PDK 的 Verilog-1995 UDP 表挡住（`%Error-UNSUPPORTED: Verilog 1995
+  UDP Tables`）。这两条都是环境缺口，不是链的问题，所以 `--replay` 目前是**可选项**，跑不通就
+  fail，不假装通过。
+- **多比特引脚不行。** 引脚宽度 >1 时，cutaway 里会有一个网同时是"模块输入"和"某个被切 flop 的
+  `.d`"，`nl2bench` 拒收（`splitnets did not split this mf net`），加 `splitnets -ports` 之后又在
+  `setundef -zero -undriven` 里撞上 yosys 的 `Assert '++it == cs.end()'`。这个设计和这份链都只要
+  单比特引脚；多比特需要先解决上游。
+- **这条链不是 SoC 的链。** 这里的分链是拓扑排序，SoC 上的是 OpenROAD 的物理链（`Difetto.Chain`），
+  两条链的 YAML 由同一个 parser 读，但"物理链上 BSR 命名也如上"只是 §18.7 的实测，不是这次的。
+
+### 19.5 与 litex-tapeout 的关系
+
+`sim/dft/run_chain.py` 用的是仓库自己的 `scan_chain.command()`，也就是说 §19.2 的六条修正落在
+**两条 flow 共用的那套脚本生成器**上，而不是只落在这个小设计上。SoC 侧的手跑链（
+`build/ihp130/vexriscv/dft` 那套）如果重跑，同样会经过这六个阶段；`-max_chains 4` 的真实分链仍要
+等磁盘（§18.6 ②）。

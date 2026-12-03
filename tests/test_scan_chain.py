@@ -134,8 +134,11 @@ def test_the_netlist_boundaries_between_the_yosys_calls():
     # the scan pass reads what the port step wrote, not the mapped netlist
     assert scan_chain.ARTIFACTS["ported"] in parts["scan"]
     assert "scan_replace -json_mapping" in parts["scan"]
-    # the cut reads the scanned netlist and names both macros
-    assert scan_chain.ARTIFACTS["scanned"] in parts["cut"]
+    # the cut reads the *chained* netlist and names both macros: `sdff_cut`
+    # gives every flop it cuts a `.q`/`.d` port, and a clock the boundary-scan
+    # registers live in a `keep_hierarchy` module leaves them as wires with no
+    # port at all (16 ports instead of 8, measured on the small design)
+    assert scan_chain.ARTIFACTS["chained"] in parts["cut"]
     assert "-macro u_ram" in parts["cut"] and "-macro u_rom" in parts["cut"]
     # and no step tries to do two things at once
     assert "sdff_cut" not in parts["scan"] and "scan_replace" not in parts["cut"]

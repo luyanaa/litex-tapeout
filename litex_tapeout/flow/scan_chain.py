@@ -1,6 +1,6 @@
 """The scan chain and ATPG chain, as reproducible steps plus readers for what they produced.
 
-The five steps, and why the order is not a matter of taste:
+The six steps, and why the order is not a matter of taste:
 
 ``map`` — ``synth -flatten``, ``abc -liberty``, ``dfflibmap -liberty``,
 ``techmap``, ``opt -fast``, ``abc -liberty`` again
@@ -10,6 +10,23 @@ The five steps, and why the order is not a matter of taste:
     this library has no enable cell -- so those muxes have to go back through
     ``techmap`` and ``abc``.  Left alone they come back as ternary ``assign``\\ s
     that a BENCH reader rejects (``Unknown cell $mux-``).
+
+``boundary`` — ``boundary_scan``, then the mapping of what it inserted
+    Every top-level pin gets an input or an output boundary-scan register, which
+    is what gives a pin a *chain position*: ``sdff_cut`` turns the register into
+    a ``.q``/``.d`` pair like any other flop, and the assembler maps the pin bit
+    onto that position.  Without it the cutaway names pins the chain cannot
+    place, which is exactly how a hand run of this chain failed before
+    (``69 test vector name(s) ... have no place in the scan chain``).
+
+    The pass inserts ``$eq``/``$mux`` cells, so the mapping runs in the *same*
+    Yosys process: a Verilog round trip writes them with a backslash, and the next
+    reader then treats them as instances of a module that does not exist --
+    nothing maps them afterwards, and ``nl2bench`` refuses the cutaway with
+    ``Unknown cell $eq``.  For the same reason this stage writes its netlist
+    *with* attributes: the registers carry ``keep``, and an observation
+    register's output is unconnected by construction, so the next stage's
+    cleanup would delete every one of them.
 
 ``ports`` — add ``scan_in``/``scan_out``/``scan_enable`` to the netlist
     A scan chain needs somewhere to enter and leave.  Measured on the LiteX
@@ -92,6 +109,10 @@ __all__ = [
 #: without being told.  The order of this mapping is the order of execution.
 ARTIFACTS = {
     "mapped": "1-mapped.v",
+    # boundary scan and the mapping of what it inserts, written with attributes
+    # (the registers carry `keep`, which is what keeps an observation register
+    # alive through the next stage's cleanup)
+    "bounded": "2b-bounded.v",
     "ported": "2-ported.v",
     "scanned": "3-scanned.v",
     "chained": "4-chained.v",
@@ -164,14 +185,28 @@ STAGES = (
           "abc -liberty {liberty}\n"
           "opt_clean\n"
           "dfflibmap -liberty {liberty}\n"
+          # map what the pass inserted, and deliberately *no* cleanup: an
+          # observation register's output is unconnected until the chain is
+          # stitched, so `opt_clean` would delete every one of them
           "techmap\n"
-          "opt -fast\n"
-          "abc -liberty {liberty}\n"
-          "opt_clean -purge",
+          "abc -liberty {liberty}",
           "scan_replace matches cell type names, so the flops must be library "
           "cells before it can see them"),
+    Stage("boundary", "yosys",
+          "boundary_scan -test_mode {test_mode} -clock {clock} {excludes}\n"
+          "setattr -set keep 1 t:$_DFF_P_ t:$_DFF_N_\n"
+          "dfflibmap -liberty {liberty}\n"
+          # map what the pass inserted, and deliberately *no* cleanup: an
+          # observation register's output is unconnected until the chain is
+          # stitched, so `opt_clean` would delete every one of them
+          "techmap\n"
+          "abc -liberty {liberty}",
+          "a top-level pin has to have a chain position before the cutaway can "
+          "name it, and the pass' own cells have to be mapped in the same "
+          "process that created them (see the note on the process boundary in "
+          "``scripts()``)"),
     Stage("ports", "python",
-          "{port_programme} --input {mapped} --output {ported} --config {config}",
+          "{port_programme} --input {ported_in} --output {ported} --config {config}",
           "a chain has to enter and leave somewhere; the functional RTL has no "
           "scan ports and LiteX drops an unreferenced pad"),
     Stage("scan", "yosys", "scan_replace -json_mapping {mapping}",
@@ -184,7 +219,13 @@ STAGES = (
           "makes 'every scan cell exactly once' checkable"),
     Stage("cut", "yosys",
           "sdff_cut -json_mapping {mapping} -test_mode {test_mode} "
-          "-clock {clock} {macros}\nhierarchy\nflatten\nopt_clean",
+          "-clock {clock} {excludes} {macros}\nhierarchy\n"
+          # the boundary-scan cells live in `keep_hierarchy` modules, and
+          # `flatten` honours that: without this the flops inside them are not
+          # cut, so they have no `.q`/`.d` position and the cutaway is left
+          # reading nets whose drivers it removed
+          "setattr -mod -unset keep_hierarchy\n"
+          "flatten\nopt -fast\nopt_clean{access_deletes}",
           "hard macros are cut by instance name; the netlist must be flattened "
           "for those names to be unambiguous"),
 )
@@ -225,6 +266,12 @@ def main():
     ys.run_pass(f"hierarchy -top {config['top']}", design)
     module = design.top_module()
 
+    # `add` works on whatever is selected, and with boundary-scan registers in
+    # the netlist the design still has submodules: without this selection the
+    # access ports are added to every one of them as well (measured: the pass
+    # announced `Added wire scan_enable` once per module), which leaves the
+    # submodules with ports nothing drives.
+    ys.run_pass(f"select -module {module.name.str()}", design)
     added, existing = {}, {}
     for name, direction in config["scan_ports"].items():
         wire = module.wire(f"\\\\{name}")
@@ -238,6 +285,7 @@ def main():
         else:
             existing[name] = ("input" if wire.port_input else
                               "output" if wire.port_output else "internal")
+    ys.run_pass("select -clear", design)
 
     ys.run_pass(f"write_verilog -noexpr -noattr {args.output}", design)
     print(json.dumps({"added": added, "existing": existing}))
@@ -353,6 +401,29 @@ def _ys(sources, *lines):
                      + list(lines)) + "\n"
 
 
+#: The pins that must never receive a boundary-scan register: the clock and the
+#: test-mode select, because a registered clock is not a clock and a registered
+#: test-mode pin cannot select test mode, and the three scan access pins, which
+#: the chain itself drives.  The same list is given to ``sdff_cut``, which ties
+#: them off, and then they are deleted from the cutaway: a pin the chain
+#: deliberately does not carry must not be a port of the truth table either.
+ACCESS_PORTS = ("scan_enable", "scan_in", "scan_out")
+
+
+def boundary_excludes(test_mode="test_mode", clock="sys_clk", access=ACCESS_PORTS):
+    """``-exclude_io`` for every pin that must stay out of the boundary chain."""
+
+    pins = [clock, test_mode, *access]
+    return " ".join(f"-exclude_io {pin}" for pin in pins if pin)
+
+
+def access_deletes(test_mode="test_mode", clock="sys_clk", access=ACCESS_PORTS):
+    """The ``delete`` lines that drop the access pins from the cutaway."""
+
+    pins = [clock, test_mode, *access]
+    return "".join(f"\ndelete w:{pin}" for pin in pins if pin)
+
+
 def scripts(sources, liberty, mapping, out_dir, top="vexriscv",
             test_mode="test_mode", clock="sys_clk", macros=("u_ram", "u_rom"),
             config=None, stat=True, definitions=()):
@@ -375,6 +446,7 @@ def scripts(sources, liberty, mapping, out_dir, top="vexriscv",
     macro_args = " ".join(f"-macro {name}" for name in macros)
     definitions = [Path(item) for item in definitions]
     mapped = out / ARTIFACTS["mapped"]
+    bounded = out / ARTIFACTS["bounded"]
     scanned = out / ARTIFACTS["scanned"]
     cutaway = out / ARTIFACTS["cutaway"]
 
@@ -386,9 +458,22 @@ def scripts(sources, liberty, mapping, out_dir, top="vexriscv",
         map_lines.append("stat")
     map_lines.append(f"write_verilog -noexpr -noattr {mapped}")
 
+    boundary_lines = [
+        f"hierarchy -top {top}",
+        *STAGES[1].render(top=top, liberty=liberty, test_mode=test_mode,
+                          clock=clock,
+                          excludes=boundary_excludes(test_mode, clock)).splitlines(),
+    ]
+    if stat:
+        boundary_lines.append("stat")
+    # attributes, not `-noattr`: the boundary-scan cells carry `keep`, and the
+    # next stage's cleanup removes an observation register whose output nothing
+    # reads -- which is every observation register, by construction
+    boundary_lines.append(f"write_verilog -noexpr {bounded}")
+
     scan_lines = [
         f"hierarchy -top {top}",
-        STAGES[2].render(mapping=mapping),
+        STAGES[3].render(mapping=mapping),
     ]
     if stat:
         scan_lines.append("stat")
@@ -396,8 +481,10 @@ def scripts(sources, liberty, mapping, out_dir, top="vexriscv",
 
     cut_lines = [
         f"hierarchy -top {top}",
-        *STAGES[4].render(mapping=mapping, test_mode=test_mode, clock=clock,
-                          macros=macro_args).splitlines(),
+        *STAGES[5].render(mapping=mapping, test_mode=test_mode, clock=clock,
+                          excludes=boundary_excludes(test_mode, clock),
+                          macros=macro_args,
+                          access_deletes=access_deletes(test_mode, clock)).splitlines(),
     ]
     if stat:
         cut_lines.append("stat")
@@ -410,8 +497,14 @@ def scripts(sources, liberty, mapping, out_dir, top="vexriscv",
         # cell bodies it does not need, so the blackbox has to be there again
         # for every later reader of a written netlist
         "map": _ys([*definitions, *sources], *map_lines),
+        "boundary": _ys([*definitions, mapped], *boundary_lines),
         "scan": _ys([*definitions, out / ARTIFACTS["ported"]], *scan_lines),
-        "cut": _ys([*definitions, scanned], *cut_lines),
+        # the cut reads the *chained* netlist: `sdff_cut` creates the `.q`/`.d`
+        # port of every flop it cuts, and a clock the boundary-scan registers
+        # live in a `keep_hierarchy` module leaves them as wires with no port at
+        # all (measured: 8 ports instead of 19, and a cutaway that reads nets
+        # whose drivers it removed)
+        "cut": _ys([*definitions, out / ARTIFACTS["chained"]], *cut_lines),
     }
 
 
@@ -438,8 +531,9 @@ def chain_script(sources, liberty, mapping, out_dir, top="vexriscv",
 
 
 _PLACEHOLDERS = ("top", "liberty", "mapping", "test_mode", "clock", "macros",
-                 "mapped", "ported", "scanned", "chained", "chain_yml",
-                 "chain_report", "config", "port_programme", "stitch_programme")
+                 "mapped", "bounded", "ported", "ported_in", "scanned", "chained",
+                 "chain_yml", "chain_report", "config", "port_programme",
+                 "stitch_programme", "excludes", "access_deletes")
 
 
 def chain_config(mapping, top="vexriscv", scan_cell_types=None):
@@ -463,14 +557,15 @@ def chain_config(mapping, top="vexriscv", scan_cell_types=None):
 
 
 def command(out_dir, *, liberty, mapping, sources, top="vexriscv",
-            macros=("u_ram", "u_rom"), stat=True, definitions=()):
+            macros=("u_ram", "u_rom"), stat=True, definitions=(),
+            test_mode="test_mode", clock="sys_clk"):
     """The shell command that runs the whole chain, one step after another.
 
     ``set -e`` rather than ``&&``: the heredocs that carry the two Python steps
     need their terminator line to itself, and a chain that stops at the first
     failure is the same guarantee without fighting the shell.
 
-    The Yosys steps are three processes and the Python steps two more, because a
+    The Yosys steps are four processes and the Python steps two more, because a
     failing step has to fail alone: a netlist that is not gate level is a
     ``nl2bench`` error, a chain that is not connected is the stitch report's
     ``scd_chained: false``, and neither is reported by Yosys.
@@ -478,7 +573,8 @@ def command(out_dir, *, liberty, mapping, sources, top="vexriscv",
 
     out = Path(out_dir)
     parts = scripts(sources, liberty, mapping, out, top=top, macros=macros,
-                    stat=stat, definitions=definitions)
+                    stat=stat, definitions=definitions, test_mode=test_mode,
+                    clock=clock)
     config = chain_config(mapping, top=top)
     config_path = out / "chain-config.json"
     steps = ["set -e", f"mkdir -p {out}",
@@ -489,14 +585,22 @@ def command(out_dir, *, liberty, mapping, sources, top="vexriscv",
         steps.append(f"cat > {script} <<'__{name.upper()}__'\n"
                      + body + f"__{name.upper()}__")
         steps.append(f"yosys -m \"$DIFETTO_PLUGIN\" -s {script}")
-        if name == "map":
+        if name == "boundary":
             steps.append(f"cat > {out / 'ports.py'} <<'__PORTS__'\n"
                          + PORT_PROGRAMME + "__PORTS__")
             steps.append(f"python3 {out / 'ports.py'} "
-                         f"--input {out / ARTIFACTS['mapped']} "
+                         f"--input {out / ARTIFACTS['bounded']} "
                          f"--output {out / ARTIFACTS['ported']} "
                          f"--config {config_path}")
         elif name == "scan":
+            steps.append(f"cat > {out / 'stitch.py'} <<'__STITCH__'\n"
+                         + STITCH_PROGRAMME + "__STITCH__")
+            steps.append(f"python3 {out / 'stitch.py'} "
+                         f"--input {out / ARTIFACTS['scanned']} "
+                         f"--output {out / ARTIFACTS['chained']} "
+                         f"--chain-out {out / ARTIFACTS['chain_yml']} "
+                         f"--report {out / ARTIFACTS['chain_report']} "
+                         f"--config {config_path}")
             steps.append(f"cat > {out / 'stitch.py'} <<'__STITCH__'\n"
                          + STITCH_PROGRAMME + "__STITCH__")
             steps.append(f"python3 {out / 'stitch.py'} "
