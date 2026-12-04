@@ -145,6 +145,8 @@ class MarchCController(Module):
         self.bist = BistPorts()
         self.dout = Signal(WIDTH, name="mbist_dout")  # A_DOUT, one cycle after a read
         self.start = Signal(name="mbist_start")
+        self.abort = Signal(name="mbist_abort")
+        self.abort_ack = Signal(name="mbist_abort_ack")
         self.busy = Signal(name="mbist_busy")
         self.done = Signal(name="mbist_done")
         self.failed = Signal(name="mbist_failed")
@@ -216,8 +218,13 @@ class MarchCController(Module):
             advance.eq(fsm.ongoing("CHECK") | fsm.ongoing("WRITE")),
             finish.eq(fsm.ongoing("CHECK") & last & (phase == PHASE_COUNT - 1)),
             self.busy.eq(~fsm.ongoing("IDLE") & ~fsm.ongoing("DONE")),
-            # BIST owns the array only while the run is in progress.
-            self.bist.en.eq(~fsm.ongoing("IDLE") & ~fsm.ongoing("DONE")),
+            # BIST owns the array only while the run is in progress, and only
+            # after the wrapper granted it.  The grant is the handover point:
+            # the functional bridge has no pending transaction, so the macro's
+            # clock mux switches with MEN/WEN/REN deasserted.
+            self.bist.en.eq((~fsm.ongoing("IDLE") & ~fsm.ongoing("DONE"))
+                            & self.bist.grant),
+            self.abort_ack.eq(self.abort & fsm.ongoing("IDLE")),
             self.bist.adr.eq(addr),
             self.bist.bm.eq(FULL),
             self.bist.men.eq(fsm.ongoing("READ") | write_now),
@@ -266,7 +273,7 @@ class MarchCController(Module):
         ]
 
         fsm.act("IDLE",
-                If(self.start,
+                If(self.start & self.bist.grant,
                    If(has_read,
                       NextState("READ"),
                       ).Else(
@@ -277,7 +284,9 @@ class MarchCController(Module):
                 NextState("CHECK"),
                 )
         fsm.act("CHECK",
-                If(finish,
+                If(self.abort,
+                   NextState("IDLE"),
+                   ).Elif(finish,
                    NextState("DONE"),
                    ).Elif(has_next_read,
                           NextState("READ"),
@@ -286,7 +295,9 @@ class MarchCController(Module):
                           ),
                 )
         fsm.act("WRITE",
-                If(finish,
+                If(self.abort,
+                   NextState("IDLE"),
+                   ).Elif(finish,
                    NextState("DONE"),
                    ).Elif(has_next_read,
                           NextState("READ"),
@@ -295,7 +306,9 @@ class MarchCController(Module):
                           ),
                 )
         fsm.act("DONE",
-                If(~self.start,
+                If(self.abort,
+                   NextState("IDLE"),
+                   ).Elif(~self.start,
                    NextState("IDLE"),
                    ),
                 )
@@ -349,15 +362,24 @@ class MbistCSR(Module, AutoCSR):
         self.fail_addr = self.ctrl.fail_addr
         self.fail_bitmask = self.ctrl.fail_bitmask
         self.external_start = Signal()
+        #: High for a whole external test session (test mode entered, not just
+        #: the start pulse).  It is a *hold* input, kept separate from the start
+        #: command so a start pin cannot pin the CPU forever.
+        self.test_session = Signal()
+        self.test_reset = Signal()
         self.cpu_hold = Signal()
+        #: the inverse of ``cpu_hold``: the explicit release condition
+        self.cpu_release = Signal()
 
         self._start = CSRStorage(1, description=(
-            "Write 1 to run March C-. The write is taken as an edge, so a "
-            "second run needs another 0->1 transition. Status stays readable "
-            "after the run finishes."))
-        self._status = CSRStatus(3, description=(
+            "Write 1 to run March C-. The write is a command, not a hold: the "
+            "CPU is held by run_active for the run only, and is released when "
+            "the controller finishes even if this bit is still set. A second "
+            "run needs another 0->1 transition."))
+        self._status = CSRStatus(5, description=(
             "bit 0: done (latched until the next start, bit 1: failed, "
-            "bit 2: busy"))
+            "bit 2: busy, bit 3: start rejected while busy, bit 4: test-clock "
+            "stall timed out"))
         self._errors = CSRStatus(16, description=(
             "Mismatching words in the last run; a fault in one address is "
             "reported once per phase that reads it"))
@@ -385,12 +407,26 @@ class MbistCSR(Module, AutoCSR):
                                   | (self.external_start & ~prev_pin))
 
         if bist_clock_domain is None:
+            run_active = Signal(name="mbist_run_active")
+            start_pending = Signal(name="mbist_start_pending")
+            start_rejected = Signal(name="mbist_start_rejected")
+            self.comb += self.bist.req.eq(run_active)
             self.sync += [
-                If(self.ctrl.busy,
-                   done_sticky.eq(0),
-                   ).Elif(self.ctrl.done,
-                         done_sticky.eq(1),
-                         ),
+                If(start_req,
+                   If(run_active | start_pending | self.ctrl.busy,
+                      start_rejected.eq(1),
+                      ).Else(
+                      run_active.eq(1),
+                      start_pending.eq(1),
+                      done_sticky.eq(0),
+                      start_rejected.eq(0),
+                      ),
+                   ).Elif(start_pending & self.bist.grant & ~self.ctrl.busy,
+                         start_pending.eq(0),
+                         ).Elif(self.ctrl.done,
+                               run_active.eq(0),
+                               done_sticky.eq(1),
+                               ),
                 # the first failure of a run, taken from the same strobe the
                 # analyzer sees; `ctrl.failed` is one run behind by a cycle, which
                 # is what makes this the *first* one
@@ -401,11 +437,18 @@ class MbistCSR(Module, AutoCSR):
                          ),
             ]
             self.comb += [
-                self.ctrl.start.eq(start_req),
-                self.cpu_hold.eq(self.ctrl.busy | self.external_start
-                                 | self._start.storage),
+                # the command only arms the start; the wrapper grants the array
+                # first, so the first BIST cycle cannot overlap a functional one
+                self.ctrl.start.eq(start_pending & self.bist.grant
+                                   & ~self.ctrl.busy),
+                self.ctrl.abort.eq(0),
+                self.cpu_hold.eq(run_active | self.test_session
+                                 | self.test_reset),
+                self.cpu_release.eq(~(run_active | self.test_session
+                                      | self.test_reset)),
                 self._status.status.eq(Cat(done_sticky, self.ctrl.failed,
-                                           self.ctrl.busy)),
+                                           run_active, start_rejected,
+                                           Constant(0, 1))),
                 self._errors.status.eq(self.ctrl.errors),
                 self._fail.status.eq(Cat(self.ctrl.first_fail_addr,
                                          self.ctrl.first_fail_phase)),
@@ -416,18 +459,58 @@ class MbistCSR(Module, AutoCSR):
         # ---- two clock domains ------------------------------------------------
         sync_bist = getattr(self.sync, bist_clock_domain)
 
-        start_toggle = Signal(name="mbist_start_toggle")
+        # Start: a four-phase request/acknowledge level, not a toggle.  The
+        # request stays high until the BIST side has either accepted it or
+        # refused it because the engine is still busy; a second request while
+        # one is outstanding is refused in the system domain, so two toggles can
+        # never cancel each other before the receiver samples them.
+        start_level = Signal(name="mbist_start_level")
         start_sync = Signal(name="mbist_start_sync")
         start_sync_prev = Signal(name="mbist_start_sync_prev")
-        self.sync += If(start_req, start_toggle.eq(~start_toggle))
+        start_seen = Signal(name="mbist_start_seen")
+        start_ack_bist = Signal(name="mbist_start_ack")
+        start_reject_bist = Signal(name="mbist_start_reject")
+        start_ack_sync = Signal(name="mbist_start_ack_sync")
+        start_ack_prev = Signal(name="mbist_start_ack_prev")
+        start_reject_sync = Signal(name="mbist_start_reject_sync")
+        start_reject_prev = Signal(name="mbist_start_reject_prev")
+        grant_sync = Signal(name="mbist_grant_sync")
+        grant_sync_prev = Signal(name="mbist_grant_sync_prev")
+        for signal in (start_sync, start_sync_prev, start_ack_sync,
+                       start_ack_prev, start_reject_sync, start_reject_prev,
+                       grant_sync, grant_sync_prev):
+            signal.attr.add("async_reg")
         sync_bist += [
-            start_sync.eq(start_toggle),
+            start_sync.eq(start_level),
             start_sync_prev.eq(start_sync),
+            grant_sync.eq(self.bist.grant),
+            grant_sync_prev.eq(grant_sync),
         ]
 
+        start_fire = Signal(name="mbist_start_fire")
+        self.comb += start_fire.eq(start_sync & ~start_seen
+                                   & ~self.ctrl.busy & grant_sync)
+        sync_bist += [
+            If(~start_sync,
+               start_seen.eq(0),
+               start_ack_bist.eq(0),
+               start_reject_bist.eq(0),
+               ).Elif(start_fire,
+                     start_seen.eq(1),
+                     start_ack_bist.eq(1),
+                     ).Elif(start_sync & ~start_seen & self.ctrl.busy,
+                           start_seen.eq(1),
+                           start_reject_bist.eq(1),
+                           ),
+        ]
+
+        # Completion still uses a toggle: it is one bit, and the multi-bit result
+        # is copied into sys only after that event has crossed.
         done_toggle = Signal(name="mbist_done_toggle")
         done_sync = Signal(name="mbist_done_sync")
         done_sync_prev = Signal(name="mbist_done_sync_prev")
+        for signal in (done_sync, done_sync_prev):
+            signal.attr.add("async_reg")
         sync_bist += If(self.ctrl.done, done_toggle.eq(~done_toggle))
         self.sync += [
             done_sync.eq(done_toggle),
@@ -436,18 +519,106 @@ class MbistCSR(Module, AutoCSR):
         run_done = Signal(name="mbist_run_done")
         self.comb += run_done.eq(done_sync ^ done_sync_prev)
 
+        # A stalled test clock is detected in sys and turned into an abort
+        # request.  If the clock returns, the abort parks the FSM in IDLE and
+        # drops A_BIST_EN before the CPU is released.  If it never returns, the
+        # sys-side release below drops `req` after a bounded grace period: the
+        # wrapper then deasserts `grant`, so every A_BIST_* signal is gated off
+        # even though the BIST FSM is still parked in a non-IDLE state.  The CPU
+        # is no longer held by a clock that may never tick again.
+        start_timeout = Signal(name="mbist_start_timeout")
+        timeout_count = Signal(20, name="mbist_timeout_count")
+        timeout_limit = run_cycles(words) * 8 + 256
+        timeout_release = Signal(name="mbist_timeout_release")
+        release_count = Signal(9, name="mbist_timeout_release_count")
+        abort_sync = Signal(name="mbist_abort_sync")
+        abort_sync_prev = Signal(name="mbist_abort_sync_prev")
+        abort_ack_sync = Signal(name="mbist_abort_ack_sync")
+        abort_ack_prev = Signal(name="mbist_abort_ack_prev")
+        for signal in (abort_sync, abort_sync_prev, abort_ack_sync,
+                       abort_ack_prev):
+            signal.attr.add("async_reg")
+        sync_bist += [
+            abort_sync.eq(start_timeout),
+            abort_sync_prev.eq(abort_sync),
+        ]
+        self.sync += [
+            abort_ack_sync.eq(self.ctrl.abort_ack),
+            abort_ack_prev.eq(abort_ack_sync),
+            start_ack_sync.eq(start_ack_bist),
+            start_ack_prev.eq(start_ack_sync),
+            start_reject_sync.eq(start_reject_bist),
+            start_reject_prev.eq(start_reject_sync),
+        ]
+
         # The CSR side keeps its own run-in-progress flag instead of
         # synchronising the controller's `busy` level: it is set by the event that
         # starts the run and cleared by the event that ends it, so it is never
         # sampled halfway through a handshake.
         run_active = Signal(name="mbist_run_active")
-        self.sync += If(start_req,
-                        run_active.eq(1),
-                        done_sticky.eq(0),
-                        ).Elif(run_done,
-                              run_active.eq(0),
-                              done_sticky.eq(1),
-                              )
+        start_rejected = Signal(name="mbist_start_rejected")
+        self.comb += [
+            self.bist.req.eq(run_active),
+            self.ctrl.start.eq(start_fire),
+            self.ctrl.abort.eq(abort_sync),
+        ]
+        ack_event = Signal(name="mbist_start_ack_event")
+        reject_event = Signal(name="mbist_start_reject_event")
+        abort_event = Signal(name="mbist_abort_ack_event")
+        self.comb += [
+            ack_event.eq(start_ack_sync & ~start_ack_prev),
+            reject_event.eq(start_reject_sync & ~start_reject_prev),
+            abort_event.eq(abort_ack_sync & ~abort_ack_prev),
+        ]
+        self.sync += [
+            If(start_req,
+               If(run_active | start_level,
+                  start_rejected.eq(1),
+                  ).Else(
+                  start_level.eq(1),
+                  run_active.eq(1),
+                  done_sticky.eq(0),
+                  start_rejected.eq(0),
+                  start_timeout.eq(0),
+                  timeout_count.eq(0),
+                  timeout_release.eq(0),
+                  release_count.eq(0),
+                  ),
+               ).Elif(ack_event,
+                     start_level.eq(0),
+                     ).Elif(reject_event,
+                           start_level.eq(0),
+                           run_active.eq(0),
+                           start_rejected.eq(1),
+                           ).Elif(abort_event,
+                                 start_level.eq(0),
+                                 run_active.eq(0),
+                                 ).Elif(timeout_release,
+                                       start_level.eq(0),
+                                       run_active.eq(0),
+                                       ).Elif(run_done & run_active,
+                                             run_active.eq(0),
+                                             done_sticky.eq(1),
+                                             ),
+            If(run_active,
+               If(timeout_count == timeout_limit,
+                  start_timeout.eq(1),
+                  ).Else(
+                  timeout_count.eq(timeout_count + 1),
+                  ),
+               ).Else(
+               timeout_count.eq(0),
+               ),
+            If(start_timeout,
+               If(release_count == 255,
+                  timeout_release.eq(1),
+                  ).Else(
+                  release_count.eq(release_count + 1),
+                  ),
+               ).Else(
+               release_count.eq(0),
+               ),
+        ]
 
         # The first failing mask is latched where the comparison happens -- it has
         # to be, the strobe lasts one cycle -- and everything the CSR bank reports
@@ -463,7 +634,7 @@ class MbistCSR(Module, AutoCSR):
                      fail_bits.eq(self.ctrl.fail_bitmask),
                      ),
         ]
-        self.sync += If(run_done,
+        self.sync += If(run_done & run_active,
                         failed_snapshot.eq(self.ctrl.failed),
                         errors_snapshot.eq(self.ctrl.errors),
                         fail_snapshot.eq(Cat(self.ctrl.first_fail_addr,
@@ -472,12 +643,11 @@ class MbistCSR(Module, AutoCSR):
                         )
 
         self.comb += [
-            # recomputing the pulse in the BIST domain keeps its width that
-            # domain's, whatever the system period is
-            self.ctrl.start.eq(start_sync ^ start_sync_prev),
-            self.cpu_hold.eq(run_active | self.external_start
-                             | self._start.storage),
-            self._status.status.eq(Cat(done_sticky, failed_snapshot, run_active)),
+            self.cpu_hold.eq(run_active | self.test_session | self.test_reset),
+            self.cpu_release.eq(~(run_active | self.test_session
+                                  | self.test_reset)),
+            self._status.status.eq(Cat(done_sticky, failed_snapshot, run_active,
+                                       start_rejected, start_timeout)),
             self._errors.status.eq(errors_snapshot),
             self._fail.status.eq(fail_snapshot),
             self._fail_bits.status.eq(fail_bits_snapshot),

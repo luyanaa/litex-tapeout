@@ -139,15 +139,15 @@ async def a_csr_write_runs_march_c_on_the_test_clock(dut):
     assert result["held_cycles"] >= result["bist_en_cycles"], (
         "the core must stay held at least as long as BIST owns the array")
 
-    # hand-back: BIST is off the port as soon as the run ends, but the core stays
-    # held while the start bit is still set -- the register is a request, not a
-    # pulse, so software releases the CPU by clearing it.  That is also why a
-    # second run has to write 0 first.
+    # hand-back: BIST is off the port as soon as the run ends, and the core is
+    # released even though the start bit is still set -- the register is a
+    # command, not a hold.  Clearing it is only what arms the next 0->1 edge.
     assert int(dut.obs_bist_en.value) == 0, "the array was not handed back"
-    await _csr_write(dut, 0)
     await RisingEdge(dut.sys_clk)
     await ReadOnly()
-    assert int(dut.obs_cpu_hold.value) == 0, "the core is still held after clearing start"
+    assert int(dut.obs_cpu_hold.value) == 0, (
+        "the core is still held by a start bit that is only a command")
+    await _csr_write(dut, 0)
 
     # and a functional read now sees what the last write phase of March C- left
     # behind, which is zeros
@@ -169,6 +169,41 @@ async def a_second_run_rearms_the_handshake(dut):
     assert second["done"] == 1, "the second start never reached the engine"
     assert second["errors"] == 0
     assert second["fail_bits"] == 0
+
+
+@cocotb.test()
+async def the_functional_port_is_locked_out_during_a_run(dut):
+    """While the BIST side owns the macro, a Wishbone master gets no ACK.
+
+    This is the end-to-end version of the ownership test: the run was started
+    through the CSR path, so the request comes from ``run_active`` and the grant
+    from the SRAM wrapper -- not from a testbench tying ``bist_en`` high.
+    """
+
+    await _start_clocks(dut)
+    await _csr_start(dut)
+    for _ in range(200):
+        await RisingEdge(dut.sys_clk)
+        await ReadOnly()
+        if int(dut.obs_bist_en.value):
+            break
+    else:
+        raise AssertionError("the run never asserted A_BIST_EN")
+
+    aborted, err, dat, _ = await master_txn(
+        dut, adr=0, we=1, data=0xDEADBEEF, hold_cyc=True)
+    assert aborted and not err, (
+        "the functional bridge acknowledged a transaction while BIST owned the array")
+
+    for _ in range(run_cycles(WORDS) * 4 + 128):
+        await RisingEdge(dut.sys_clk)
+        await ReadOnly()
+        if int(dut.obs_status.value) & 1:
+            break
+    else:
+        raise AssertionError("the run did not finish after the functional attempt")
+    assert int(dut.obs_status.value) & 1
+    assert int(dut.obs_bist_en.value) == 0
 
 
 @cocotb.test()

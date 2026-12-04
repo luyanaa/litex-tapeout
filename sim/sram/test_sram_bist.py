@@ -143,8 +143,13 @@ async def bist_excludes_functional_access(dut):
     assert await drv.read(5) == 0x0BADF00D
 
     # BIST_EN stays high: the macro interface is muxed away from the adapter.
-    aborted, err, dat, _ = await master_txn(dut, adr=5, we=1, data=0xDEADBEEF)
-    assert not aborted and not err
+    # The master drops STB after the request cycle while CYC stays high; a
+    # functional ACK here would complete the transaction, so `aborted` is the
+    # proof that the adapter stayed silent instead of acknowledging a write the
+    # macro never saw.
+    aborted, err, dat, _ = await master_txn(
+        dut, adr=5, we=1, data=0xDEADBEEF, hold_cyc=True)
+    assert aborted and not err
     assert await drv.read(5) == 0x0BADF00D, "functional write reached the array during BIST"
 
     # Handing the array back lets the functional path see the same contents.

@@ -256,7 +256,8 @@ class BistHarness(Module):
         self.bist = BistPorts()
         self.submodules.master = WishboneMasterFixture()
         self.submodules.sram = WishboneSRAM(instance="u_sram", rst=self.cd_sys.rst,
-                                            bist=self.bist)
+                                            bist=self.bist,
+                                            bist_handshake=False)
         self.comb += _wire(self.master.bus, self.sram.bus)
         self.bist_clk = self.bist.clk
         self.obs_ack = Signal()
@@ -285,6 +286,10 @@ class MbistHarness(Module):
                                             bist=self.ctrl.bist)
         self.comb += [
             self.ctrl.bist.clk.eq(self.cd_sys.clk),
+            # this harness has no CSR layer: the controller asks for the array
+            # while a start is pending or a run is in progress, and the wrapper
+            # grants it only when the functional master is idle
+            self.ctrl.bist.req.eq(self.ctrl.start | self.ctrl.busy),
             self.ctrl.dout.eq(self.sram.dout),
             _wire(self.master.bus, self.sram.bus),
         ]
@@ -336,7 +341,7 @@ class MbistCSRHarness(Module):
             start_csr.wr_data.eq(self.csr_start_data),
         ]
 
-        self.obs_status = Signal(3)
+        self.obs_status = Signal(5)
         self.obs_errors = Signal(16)
         self.obs_fail = Signal(ADDR_WIDTH + 3)
         self.obs_fail_bits = Signal(WIDTH)

@@ -83,6 +83,8 @@ class Dut(Module):
             self.mem.adr.eq(self.csr.bist.adr),
             self.mem.din.eq(self.csr.bist.din),
             self.csr.dout.eq(self.mem.dout),
+            # the stub has no functional port, so it can grant immediately
+            self.csr.bist.grant.eq(1),
         ]
 
 

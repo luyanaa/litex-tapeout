@@ -97,6 +97,8 @@ class Dut(Module):
             self.mem.adr.eq(self.csr.bist.adr),
             self.mem.din.eq(self.csr.bist.din),
             self.csr.dout.eq(self.mem.dout),
+            # the stub has no functional port, so it can grant immediately
+            self.csr.bist.grant.eq(self.csr.bist.req),
         ]
 
 
@@ -171,8 +173,14 @@ def test_the_state_machine_is_not_left_behind_in_the_system_domain():
     source = _netlist(Dut(bist_clock_domain="bist"))
     handshake = {
         "mbist_run_active", "mbist_done_sticky", "mbist_start_csr_prev",
-        "mbist_start_pin_prev", "mbist_start_toggle", "mbist_done_sync",
-        "mbist_done_sync_prev", "mbist_failed_csr", "mbist_errors_csr",
+        "mbist_start_pin_prev", "mbist_start_level", "mbist_start_seen",
+        "mbist_done_sync", "mbist_done_sync_prev", "mbist_start_ack_sync",
+        "mbist_start_ack_prev", "mbist_start_reject_sync",
+        "mbist_start_reject_prev", "mbist_start_rejected",
+        "mbist_start_timeout", "mbist_timeout_count", "mbist_abort_sync",
+        "mbist_timeout_release", "mbist_timeout_release_count",
+        "mbist_abort_sync_prev", "mbist_abort_ack_sync", "mbist_abort_ack_prev",
+        "mbist_failed_csr", "mbist_errors_csr",
         "mbist_fail_csr", "mbist_fail_bits_csr",
     }
     for clock, names in _clocked_blocks(source):
@@ -191,7 +199,7 @@ class _Done(Exception):
         self.results = results
 
 
-def simulate(*faults, bist_clock_domain="bist"):
+def simulate(*faults, bist_clock_domain="bist", leave_start_set=False):
     """One March C- run per entry of ``faults``; the CSR readings after each."""
 
     dut = Dut(bist_clock_domain=bist_clock_domain)
@@ -204,7 +212,8 @@ def simulate(*faults, bist_clock_domain="bist"):
                 yield dut.csr.ctrl.fault_addr.eq(fault)
             yield dut.csr._start.storage.eq(1)
             yield
-            yield dut.csr._start.storage.eq(0)
+            if not leave_start_set:
+                yield dut.csr._start.storage.eq(0)
             # the run is counted in BIST cycles; a system cycle covers at most
             # ceil(BIST/SYS) of them, and the handshake costs a few more
             budget = run_cycles(WORDS) * (BIST_PERIOD // SYS_PERIOD + 2) + 64
@@ -224,10 +233,20 @@ def simulate(*faults, bist_clock_domain="bist"):
                 raise AssertionError(
                     f"no completion within {budget} system cycles")
             status = yield dut.csr._status.status
+            # The start bit is deliberately left set: the CSR write is a
+            # command, not a hold.  If it were still in cpu_hold this would
+            # deadlock the core (the core cannot clear a register while it is
+            # held in reset).
+            hold_after = 1
+            for _ in range(9):
+                yield
+                hold_after = yield dut.csr.cpu_hold
             results.append({
                 "done": status & 1,
                 "failed": (status >> 1) & 1,
                 "busy_now": (status >> 2) & 1,
+                "storage": (yield dut.csr._start.storage),
+                "hold_after_done": hold_after,
                 "errors": (yield dut.csr._errors.status),
                 "fail": (yield dut.csr._fail.status),
                 "fail_bits": (yield dut.csr._fail_bits.status),
@@ -252,15 +271,61 @@ def simulate(*faults, bist_clock_domain="bist"):
     return box["results"]
 
 
-def test_a_run_started_from_the_csr_completes():
-    (result,) = simulate(None)
+def test_the_cpu_is_released_even_when_the_start_bit_stays_set():
+    """The CSR bit is a command, not the CPU-hold condition.
 
-    assert result["done"] == 1
-    assert result["failed"] == 0
-    assert result["errors"] == 0
-    assert result["fail"] == 0
-    assert result["fail_bits"] == 0
-    assert result["busy_now"] == 0, "the run is over, so it is not busy"
+    This is the deadlock the hold expression used to have: a ``1`` written to
+    ``_start.storage`` held the core in reset, but the core is the only thing
+    that can clear the register.  The run ends, the hold must drop, and only
+    then can software write the zero that arms the next run.
+    """
+
+    (result,) = simulate(None, leave_start_set=True)
+    assert result["storage"] == 1, "the test did not leave the command bit set"
+    assert result["hold_after_done"] == 0, "the core is still held by the start bit"
+
+
+def test_a_start_while_busy_is_rejected_not_queued():
+    """A second command during a run must not start a second run."""
+
+    dut = Dut(bist_clock_domain="bist")
+    seen = {}
+
+    def bench():
+        yield dut.csr._start.storage.eq(1)
+        yield
+        yield dut.csr._start.storage.eq(0)
+        # let the first run reach the engine
+        for _ in range(40):
+            yield
+        status = yield dut.csr._status.status
+        assert status & 4, "the first run never became busy"
+        yield dut.csr._start.storage.eq(1)
+        yield
+        yield dut.csr._start.storage.eq(0)
+        yield
+        status = yield dut.csr._status.status
+        seen["rejected"] = bool(status & 8)
+        seen["busy"] = bool(status & 4)
+        # the first run is still the only one; wait for it to finish
+        for _ in range(run_cycles(WORDS) * 3 + 64):
+            yield
+            status = yield dut.csr._status.status
+            if status & 1:
+                break
+        seen["done"] = bool((yield dut.csr._status.status) & 1)
+        raise _Done(seen)
+
+    def wrapped():
+        try:
+            yield from bench()
+        except _Done as finished:
+            seen.update(finished.results)
+
+    run_simulation(dut, {"sys": wrapped()},
+                   clocks={"sys": SYS_PERIOD, "bist": BIST_PERIOD})
+    assert seen["busy"] and seen["rejected"], seen
+    assert seen["done"], seen
 
 
 def test_the_run_is_paced_by_the_test_clock():
@@ -315,6 +380,129 @@ def test_a_second_run_rearms_the_handshake():
     assert second["failed"] == 0
     assert second["errors"] == 0
     assert second["fail_bits"] == 0, "the next start clears the mask"
+
+
+def test_a_stalled_test_clock_times_out_and_aborts():
+    """A very slow BIST clock must not hold the CPU forever.
+
+    The timeout is counted in the system domain.  When it fires it raises the
+    abort request; the engine can only act on it on its next clock, and then
+    parks in IDLE and drops A_BIST_EN before the CPU is released.  The result is
+    ``timeout``, not ``done`` -- a run that did not finish must not be reported
+    as a pass.
+    """
+
+    dut = Dut(bist_clock_domain="bist")
+    seen = {}
+
+    def bench():
+        yield dut.csr._start.storage.eq(1)
+        yield
+        yield dut.csr._start.storage.eq(0)
+        for _ in range(2000):
+            yield
+            status = yield dut.csr._status.status
+            if status & 16:
+                break
+        seen["timeout"] = bool(status & 16)
+        seen["done"] = bool(status & 1)
+        # the abort has to cross to the slow BIST domain and back; give it a
+        # few BIST periods before sampling the release
+        for _ in range(400):
+            yield
+        seen["hold"] = yield dut.csr.cpu_hold
+        raise _Done(seen)
+
+    def wrapped():
+        try:
+            yield from bench()
+        except _Done as finished:
+            seen.update(finished.results)
+
+    run_simulation(dut, {"sys": wrapped()},
+                   clocks={"sys": SYS_PERIOD, "bist": 200})
+    assert seen["timeout"], "the system-side watchdog never fired"
+    assert not seen["done"], "a timed-out run must not report done"
+    assert seen["hold"] == 0, "the abort did not release the CPU"
+
+
+def test_a_stopped_test_clock_still_releases_the_cpu():
+    """If the BIST clock never returns, the sys watchdog still lets the CPU go.
+
+    The first recovery path waits for an abort acknowledge, which requires a
+    BIST edge.  This test removes that edge entirely: after the timeout plus its
+    grace window, sys drops ``bist.req``, the wrapper's grant follows, and every
+    A_BIST_* output is gated off.  The run must report ``timeout`` and must not
+    report ``done``.
+    """
+
+    dut = Dut(bist_clock_domain="bist")
+    seen = {}
+
+    def bench():
+        yield dut.csr._start.storage.eq(1)
+        yield
+        yield dut.csr._start.storage.eq(0)
+        for _ in range(run_cycles(WORDS) * 8 + 256 + 512):
+            yield
+            status = yield dut.csr._status.status
+            if (status & 16) and not (yield dut.csr.cpu_hold):
+                break
+        seen["timeout"] = bool(status & 16)
+        seen["done"] = bool(status & 1)
+        seen["hold"] = yield dut.csr.cpu_hold
+        seen["req"] = yield dut.csr.bist.req
+        raise _Done(seen)
+
+    def wrapped():
+        try:
+            yield from bench()
+        except _Done as finished:
+            seen.update(finished.results)
+
+    # Deliberately no "bist" entry: cd_bist.clk never gets an edge.
+    run_simulation(dut, {"sys": wrapped()}, clocks={"sys": SYS_PERIOD})
+    assert seen["timeout"], "the system-side watchdog never fired"
+    assert not seen["done"], "a timed-out run must not report done"
+    assert seen["hold"] == 0, "the CPU is still held by a clock that never ticked"
+    assert seen["req"] == 0, "the BIST request was not withdrawn"
+
+
+def test_test_session_holds_the_cpu_without_a_run():
+    """TEST_SESSION is a separate input from START_COMMAND.
+
+    A tester can hold test mode for a whole session without asserting a start
+    pulse, and releasing the session releases the core even if no March run ever
+    started.  This is the distinction the old ``external_start | storage``
+    expression did not have.
+    """
+
+    dut = Dut(bist_clock_domain="bist")
+    seen = {}
+
+    def bench():
+        yield dut.csr.test_session.eq(0)
+        yield
+        seen["before"] = yield dut.csr.cpu_hold
+        yield dut.csr.test_session.eq(1)
+        yield
+        yield
+        seen["during"] = yield dut.csr.cpu_hold
+        yield dut.csr.test_session.eq(0)
+        yield
+        yield
+        seen["after"] = yield dut.csr.cpu_hold
+        raise _Done(seen)
+
+    def wrapped():
+        try:
+            yield from bench()
+        except _Done as finished:
+            seen.update(finished.results)
+
+    run_simulation(dut, {"sys": wrapped()},
+                   clocks={"sys": SYS_PERIOD, "bist": BIST_PERIOD})
+    assert seen == {"before": 0, "during": 1, "after": 0}, seen
 
 
 def test_the_single_clock_path_still_works():

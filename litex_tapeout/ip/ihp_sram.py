@@ -65,6 +65,16 @@ class BistPorts:
     array away from the Wishbone port entirely.  Exposing them as a record is
     what lets an MBIST engine exist at all; leaving them tied to zero, as before,
     made the BIST feature of the macro unreachable.
+
+    ``req``/``grant`` are the ownership handshake around that mux.  The
+    controller raises ``req`` for the whole run; the wrapper raises ``grant``
+    only after the functional bridge is idle (no pending transaction and no
+    CYC/STB), and only then is the macro allowed to see ``A_BIST_EN``.  This is
+    what keeps a Wishbone ACK from appearing while the array is on the BIST
+    port, and it makes the clock-mux switch happen with MEN/WEN/REN deasserted.
+    The switch itself is still a plain mux inside the hard macro: the protocol
+    cannot remove a possible narrow pulse from it, it can only guarantee that
+    the pulse is not accompanied by a memory operation.
     """
 
     def __init__(self):
@@ -72,6 +82,11 @@ class BistPorts:
         # harnesses, where bare ``adr``/``en``/``clk`` would be ambiguous with
         # the Wishbone and system signals.
         self.clk = Signal(name="bist_clk")
+        #: the controller asks for the array; the wrapper grants it only when the
+        #: functional port is idle.  ``en`` is the controller's own "run in
+        #: progress" level and is gated by ``grant`` at the macro.
+        self.req = Signal(name="bist_req")
+        self.grant = Signal(name="bist_grant")
         self.en = Signal(name="bist_en")
         self.men = Signal(name="bist_men")
         self.wen = Signal(name="bist_wen")
@@ -91,7 +106,8 @@ class WishboneSRAM(Module):
     mapped window.
     """
 
-    def __init__(self, instance, read_only=False, rst=None, bist=None):
+    def __init__(self, instance, read_only=False, rst=None, bist=None,
+                 bist_handshake=True):
         self.bus = wishbone.Interface(data_width=WIDTH, address_width=32, addressing="word")
         self.instance = instance
         self.read_only = read_only
@@ -103,10 +119,46 @@ class WishboneSRAM(Module):
         dout = Signal(WIDTH)
         bit_mask = Signal(WIDTH)
 
-        accepted = self.bus.cyc & self.bus.stb & ~ack & ~pending
+        # Ownership: a request from the BIST controller blocks *new* functional
+        # requests immediately, but a transaction already accepted is allowed to
+        # finish.  ``grant`` is only raised once that transaction is gone, so the
+        # macro never sees the functional and BIST ports active together.
+        #
+        # ``bist_handshake=False`` is the raw-port escape hatch used by the
+        # macro-level testbenches: they drive ``bist.en`` directly and have no
+        # controller to raise ``req``.  The functional port is still locked out
+        # by that level; only the request/grant sequencing is bypassed.
+        if bist is None:
+            bist_req = Constant(0)
+            bist_grant = Constant(0)
+            bist_lockout = Constant(0)
+        elif bist_handshake:
+            bist_req = bist.req
+            bist_grant = bist.grant
+            bist_lockout = bist.grant
+        else:
+            bist_req = Constant(0)
+            bist_grant = Constant(1)
+            bist_lockout = bist.en
+        accepted = (self.bus.cyc & self.bus.stb & ~ack & ~pending
+                    & ~bist_req & ~bist_lockout)
         if rst is not None:
             accepted = accepted & ~rst
         self.comb += request.eq(accepted)
+        if bist is not None and bist_handshake:
+            grant_logic = [
+                If(~bist.req,
+                   bist.grant.eq(0),
+                   ).Elif(~bist.grant,
+                         If(~pending & ~ack & ~(self.bus.cyc & self.bus.stb),
+                            bist.grant.eq(1),
+                            ),
+                         ),
+            ]
+            if rst is None:
+                self.sync += grant_logic
+            else:
+                self.sync += If(rst, bist.grant.eq(0)).Else(*grant_logic)
         fsm = [
             If(request,
                 pending.eq(1),
@@ -132,7 +184,7 @@ class WishboneSRAM(Module):
         # Gate the response with CYC/STB (and reset): a LiteX wishbone
         # Decoder ORs all slave ACK/ERR, so a deselected or aborted slave
         # must never drive a stale response onto the shared bus.
-        response_valid = ack & self.bus.cyc & self.bus.stb
+        response_valid = ack & self.bus.cyc & self.bus.stb & ~bist_lockout
         if rst is not None:
             response_valid = response_valid & ~rst
         if read_only:
@@ -149,6 +201,8 @@ class WishboneSRAM(Module):
         self.comb += self.bus.dat_r.eq(dout)
 
         self.bist = bist
+        #: the functional bridge is locked out while the BIST side owns the macro
+        self.bist_owned = bist_lockout
         # The macro's read data register (``A_DOUT``), exposed so a BIST
         # comparator can watch the array without touching the bus path.
         self.dout = dout
@@ -165,12 +219,15 @@ class WishboneSRAM(Module):
             o_A_DOUT=dout,
             i_A_BM=bit_mask,
             # BIST access is opt-in: without a controller the ports stay tied
-            # off, exactly as before, so an existing design is unchanged.
+            # off, exactly as before, so an existing design is unchanged.  The
+            # whole group is gated by ``grant``: a BIST request that has not yet
+            # been granted must not reach the macro, and the handover therefore
+            # always happens with MEN/WEN/REN low.
             i_A_BIST_CLK=(bist.clk if bist is not None else 0),
-            i_A_BIST_EN=(bist.en if bist is not None else 0),
-            i_A_BIST_MEN=(bist.men if bist is not None else 0),
-            i_A_BIST_WEN=(bist.wen if bist is not None else 0),
-            i_A_BIST_REN=(bist.ren if bist is not None else 0),
+            i_A_BIST_EN=(bist.en & bist_grant if bist is not None else 0),
+            i_A_BIST_MEN=(bist.men & bist_grant if bist is not None else 0),
+            i_A_BIST_WEN=(bist.wen & bist_grant if bist is not None else 0),
+            i_A_BIST_REN=(bist.ren & bist_grant if bist is not None else 0),
             i_A_BIST_ADDR=(bist.adr if bist is not None else Constant(0, ADDR_WIDTH)),
             i_A_BIST_DIN=(bist.din if bist is not None else Constant(0, WIDTH)),
             i_A_BIST_BM=(bist.bm if bist is not None else Constant(0, WIDTH)),

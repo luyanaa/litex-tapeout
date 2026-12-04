@@ -83,7 +83,7 @@ class SRAMHarnessElaborationTest(unittest.TestCase):
         self.assertIsNotNone(clock, "A_BIST_CLK is not connected")
         self.assertIn(f"assign {clock.group(1)} = bist_clk;", text,
                       "A_BIST_CLK does not come from the second clock")
-        enable = re.search(r"\.A_BIST_EN\s*\(\s*(\w+)\s*\)", text)
+        enable = re.search(r"\.A_BIST_EN\s*\(\s*(.*?)\s*\)", text)
         self.assertIsNotNone(enable)
         self.assertNotIn("1'd0", enable.group(1), "A_BIST_EN is tied off")
         # the signal the start edge is taken from is a register with a write path
