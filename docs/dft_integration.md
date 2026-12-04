@@ -2068,9 +2068,12 @@ sys 侧只在 `run_active == 0` 且没有未完成的 `start_level` 时发新请
 * `cd_bist.rst` 由 `AsyncResetSynchronizer` 驱动，`ASICPlatform` 把它 lower 成
   `litex_tapeout_reset_sync`（异步置位、两级同步释放，`async_reg` + `keep` 属性）。测试时钟
   停住时，reset 仍然可以异步拉高。
-* `test_mode`/`mbist_start` 在 SoC 侧各有一组 2FF（`async_reg`），之后才参与
+* `test_mode`/`mbist_start` 在 SoC 侧各有一组 2FF（`async_reg` + `keep`），之后才参与
   `external_start` 和 `TEST_SESSION`；DFT endpoint 自带 `test_mode`/`test_reset`/
   `scan_enable` 的 2FF。
+* 这些属性覆盖综合与 STA：`keep` 防止同步器被优化/合并，`async_reg` 供 STA 识别；SDC 用
+  `set_max_delay -datapath_only` 和 `set_bus_skew` 约束跨域路径与结果总线。**尚未做**的是
+  同步器之间的相对布局约束（例如 `set_dont_touch`/手工摆放），这要在真实 PnR 后检查。
 * sys 侧 watchdog 以 `run_cycles*8 + 256` 为上限；超时后置 status bit 4 并发 abort 请求。
   BIST 时钟恢复后 FSM 回 IDLE、`A_BIST_EN` 拉低、`abort_ack` 回 sys，CPU 才释放。如果测试
   时钟**永远不回来**，sys 在超时后再等 256 个周期就主动撤掉 `bist.req`：`grant` 随之下拉，
