@@ -2113,11 +2113,129 @@ glitch-free。库级 clock mux/ICG 或 tester 同时停两路时钟仍是下一�
 * `tests/test_vexriscv_dft_soc.py` 检查生成网表里的 hold/scan_reset 分离、2FF、pad 接线和
   yosys 无多驱动。
 
-真正的 `TestModeController`（JTAG DR router、loader access、analog test access）还没有实现；
-现在接到 SoC 的是 endpoint + scan reset policy，JTAG 部分继续复用 LiteX 现有组件，不在
-Difetto 里重写一套 SoC debug。
+在 §21 这一轮，真正的 `TestModeController`（JTAG DR router、loader access、analog test
+access）还没有实现；当时接到 SoC 的只是 endpoint + scan reset policy。 §22 补上了策略层和
+SoC 的 MBIST/CPU-hold 接线；JTAG TAP、loader 总线和 analog pad 仍按 §22.8 的边界处理。
 
 ### 21.6 DFFRAM
 
 保持 deps 子模块，不在任何 flow 路径上；适用/不适用场景见 `docs/dffram.md`。大容量主 SRAM
 替代需要 PPA 比较，非易失 Boot ROM 不适用。
+
+## 22. TestModeController：从预算端点走到策略层
+
+`ASICDftEndpoint` 只负责“预留资源 + 同步测试引脚”，它不知道 scan、MBIST、loader 和 analog
+之间的所有权关系。 §21.5 留下的空位现在由 `litex_tapeout/ip/test_access.py` 中的
+`TestModeController` 填补。控制器不实现 TAP，也不把 LiteX 的 debug 系统重写一遍；它只把
+一个已经同步到 `sys` 域的 `TestRequest` 翻译成各模块的 enable/start/reset，并在任何不一致
+时选择“谁都不许动”。
+
+### 22.1 request / status 与单一 owner
+
+`TestRequest` 的字段是电平：
+
+| 字段 | 含义 |
+| --- | --- |
+| `test_mode` | 整个测试会话；CPU hold 只由它驱动 |
+| `mode` | `IDLE/SCAN/MBIST/LOADER/ANALOG`，同一时刻只能有一个 owner |
+| `scan_enable` / `scan_reset` / `scan_clock_enable` | scan 链控制 |
+| `mbist_start` / `mbist_abort` | MBIST 命令 |
+| `loader_enable` | loader 总线授权 |
+| `analog_enable` / `analog_select` | 模拟测试总线 |
+
+`MbistOwnership` 把 `mode` 解码成 `scan_owner/mbist_owner/loader_owner/analog_owner`。它不
+信任“模式字段”和“组件 enable”一定一致：如果 `mode=SCAN` 而 `mbist_start=1`，或者
+`scan_clock_enable=1` 出现在 MBIST 模式，`conflict` 拉高，四个 owner 的输出全部被压低。
+`conflict` 同时进入 `TestStatus`，软件/测试机可以读到拒绝原因，而不是只看到“没有反应”。
+`mode > MODE_ANALOG` 也按冲突处理，避免保留编码落进某个 owner。
+
+### 22.2 CPU hold、scan reset 和 scan clock 是三条独立策略
+
+`TestModeController.cpu_hold` 只等于 `request.test_mode`：
+
+* `scan_reset` 不参与 CPU hold。 把 scan reset 接到被扫描 FF 的异步 reset 是 scan 插入的
+  正常要求；如果它同时参与 CPU hold，shift 期间就会把 CPU 一直按住或把链清零。 这两件事
+  必须分开。
+* `ScanClockControl` 内部是 `scan_clk = scan_clk_in & scan_clock_enable & test_mode`；
+  控制器把这个 `test_mode` 驱动成 `request.test_mode & scan_owner`，`scan_enable_out`
+  和 `scan_reset_out` 也经过同一个 owner 限定。 因而 MBIST/loader 模式即使有人把
+  `scan_clock_enable` 留在 1，scan 时钟也不会跑。
+* 这个门是**组合 AND**，不是库级 ICG。 它要求 tester 在 `scan_clk` 为低时改变
+  `scan_clock_enable`；RTL 不声称 glitch-free。 真正的 clock mux/ICG 和“两路时钟都停”的
+  切换协议仍要在库单元和 PnR 层完成。
+* `scan_clock_enable` 状态位报告的是策略门状态，不是被门控后的波形；后者在 tester 停钟时
+  恒为 0，无法区分“没有使能”和“时钟停了”。
+
+### 22.3 MBIST：session 和 start 继续分离
+
+`mbist_session = request.test_mode`，它是 CPU hold 的会话条件；`mbist_start` 只在
+`mode=MBIST`、`test_mode=1`、且没有 conflict 时有效。 `mbist_start` 保持电平，由
+`MbistCSR` 自己的边沿检测变成一次命令，控制器不再叠加第二级边沿检测。 这避免 §21.1 的
+死锁，也避免两个边沿检测器在慢时钟下把命令宽度变成不可预测的值。
+
+`TestModeController` 还收集 `mbist_busy/done/failed/timeout`。 `MbistCSR` 现在公开
+`busy/done/failed/timeout` 四个状态信号，SoC 把 ROM/RAM 两个控制器的状态 OR 后送入
+`TestStatus`；`done` 是控制器的一周期 strobe，不是 CSR 的 sticky 位。
+
+### 22.4 loader：未授权时 flush 常高
+
+`LoaderAccess` 包装现有的 `WishboneStreamLoader`，`flush = ~enable | flush_ext`。 控制器
+没有把 loader 选为 owner 时，flush 常高：loader 状态被复位，CYC/STB 被清掉，已经在传输
+中的帧也会被丢弃，不会在总线上留下半截事务。 这比只挡新帧更接近 `WishboneSRAM` 的 abort
+约定。 loader 的 Wishbone master 还没有接进 SoC 总线；当前 SoC 以
+`with_loader=False` 例化控制器，等地址窗口/总线仲裁确定后再接。
+
+### 22.5 analog：只保证数字安全态
+
+`AnalogTestAccess` 只在 `test_mode & enable` 时拉高 `analog_enable`，未使能时
+`analog_select` 清零。 RTL 无法建模模拟传输门，真正的 analog switch 是库单元；这里能做
+的是保证错误传输状态不会把参考源或探针接进功能模拟岛。 模拟 pad/开关还没有在 SoC 中接线。
+
+### 22.6 JTAG IR / DR router
+
+`JtagDataRegister` 只实现 capture/shift/update 三个 TAP stroke：capture 采样
+`capture_value`，shift 把 TDI 从 LSB 移入，update 把当前 shift 值锁到 `update_value`，
+TDO 是当前 LSB。 `JtagInstructionRegister` 单独保存 IR，reset 回 IDCODE；IR 和 DR 不共用
+移位寄存器，否则 Update-IR 后一个 TCK 里指令会作为数据被看到。
+
+`JtagDRRouter` 按 instruction code 选择 DR，未选中的 DR 不收到 capture/shift/update，TDO
+由 `Case` 多路选择；未知 code 回退到 1-bit bypass（TDO=TDI）。 它只消费 TAP 的三个 stroke，
+**不产生 TAP 状态机**；TCK/TMS/TRST 的 TAP 仍应复用 LiteX 的 JTAG 组件，而不是在 Difetto
+里重写一套 SoC debug。
+
+### 22.7 SoC 接线
+
+`examples/gen_vexriscv_soc.py` 在 `LITEX_TAPEOUT_WITH_DFT=1` 时：
+
+* 仍然例化 `ASICDftEndpoint` 接 `test_mode/test_reset/scan_clk/scan_enable/scan_in/scan_out`
+  pad；
+* 新增 `TestRequest` 和 `TestModeController(with_loader=False)`；
+* `test_mode` 用 endpoint 的 2FF 输出，`scan_enable` 用 endpoint 的 2FF 输出，
+  `scan_reset` 用 endpoint 的独立输出，`mbist_start` 用 SoC 的 2FF；
+* `mode` 由 `mbist_start_sync` 优先选 `MBIST`，否则由 `scan_enable_sync` 选 `SCAN`，
+  否则 `IDLE`；两者同时为高会形成 conflict，而不是悄悄让一个模式赢；
+* CPU reset 使用 `test_mode_cpu_hold`，`mbist_*_test_session` 使用
+  `test_mode_mbist_session`，`mbist_*_external_start` 使用 `test_mode_mbist_start`；
+* `test_mode.conflict`、`scan_clock_enabled`、MBIST 状态写入 `TestStatus`；目前 status
+  只生成网表，没有接到 CSR/SoC 可读端口。
+
+`tests/test_vexriscv_dft_soc.py` 因此改成检查控制器路径：CPU reset 必须出现
+`test_mode_cpu_hold`，MBIST session 必须来自 `test_mode_mbist_session`，start 必须经过
+`test_mode_ownership_mbist_start`，scan clock 必须带 `test_mode_scan_owner`，并且 yosys
+无多驱动。 `tests/test_test_access.py` 用 migen 仿真覆盖：CPU hold 与 scan reset 分离、
+冲突请求谁都不使能、MBIST session/start 分离、loader 未授权 flush、analog 安全态、JTAG
+DR 的 capture/shift/update、IR 的 LSB-first 移位。
+
+### 22.8 仍未完成的部分
+
+这一轮让控制器成为**可仿真的策略层并接入 SoC 的 MBIST/CPU hold 路径**，但不是完整的
+manufacturing test controller：
+
+* 没有 TCK/TMS/TDI/TDO/TRST 的软 TAP；`JtagDRRouter` 只有 DR 侧协议。
+* `TestRequest` 假定已经在 `sys` 域；从 TCK 到 `sys` 的多比特 CDC 还没有实现。 多比特
+  request 不能简单打两拍，需要握手或稳定寄存器 + 使能。
+* loader Wishbone master 未接 SoC 总线；analog select 未接 pad/开关。
+* `scan_clk` 的控制器输出没有替代 endpoint 的 `scan_clk` pad；DFT 插入仍直接使用 pad。
+  §22.2 的 owner gate 只在控制器内部可见/可测，尚未成为 scan chain 的真实时钟。
+* `TestStatus` 未接 CSR 或 JTAG status DR，软件目前读不到 owner/conflict/timeout。
+* `ScanClockControl` 是组合门，不是库级 ICG；clock mux 的 glitch-free 切换仍未证明。

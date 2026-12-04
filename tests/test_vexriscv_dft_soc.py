@@ -2,9 +2,10 @@
 
 ``ASICDftEndpoint`` used to be a set of reserved ports that the generator never
 instantiated.  This test builds the SoC with both MBIST and DFT enabled and
-checks the generated netlist: the endpoint is present, the CPU reset uses its
-hold, the scan reset is *not* the same signal as the CPU hold, and the MBIST
-test session uses the synchronised test-mode output rather than the raw pad.
+checks the generated netlist: the endpoint is present, the CPU reset uses the
+TestModeController hold, the scan reset is *not* the same signal as the CPU
+hold, and the MBIST session/start come from the controller's ownership logic
+rather than the raw pad.
 """
 
 import json
@@ -53,11 +54,11 @@ class VexRiscvDftSoCTest(unittest.TestCase):
         self.assertIn("assign dft_scan_in_0 = scan_in;", self.verilog)
         self.assertIn("assign scan_out = dft_scan_out_0;", self.verilog)
 
-    def test_the_cpu_reset_uses_the_endpoint_hold_not_its_scan_reset(self):
+    def test_the_cpu_reset_uses_the_controller_hold_not_its_scan_reset(self):
         assignments = re.findall(r"^\s*reset = (.*?);", self.verilog, re.MULTILINE)
         self.assertTrue(assignments)
         final = assignments[-1]
-        self.assertIn("dft_dft_cpu_hold", final, final)
+        self.assertIn("test_mode_cpu_hold", final, final)
         self.assertIn("mbist_ram_cpu_hold", final, final)
         self.assertIn("mbist_rom_cpu_hold", final, final)
         self.assertNotIn("dft_dft_scan_reset", final, final)
@@ -67,8 +68,27 @@ class VexRiscvDftSoCTest(unittest.TestCase):
             assignment = re.search(
                 rf"assign {controller}_test_session = (\w+);", self.verilog)
             self.assertIsNotNone(assignment, controller)
-            self.assertIn("test_mode_sync", assignment.group(1),
-                          "the MBIST session must use the endpoint's 2FF output")
+            self.assertEqual(assignment.group(1), "test_mode_mbist_session",
+                             "the MBIST session must come from the controller")
+
+    def test_the_controller_start_is_the_only_mbist_start(self):
+        self.assertIn("assign test_mode_mbist_start = "
+                      "test_mode_ownership_mbist_start;", self.verilog)
+        self.assertIn("assign test_mode_ownership_mbist_start = ", self.verilog)
+        self.assertRegex(
+            self.verilog,
+            r"assign mbist_ram_external_start = test_mode_mbist_start;")
+        self.assertRegex(
+            self.verilog,
+            r"assign mbist_rom_external_start = test_mode_mbist_start;")
+
+    def test_the_controller_scan_clock_is_owned_and_gated(self):
+        self.assertIn("assign test_mode_scan_test_mode = "
+                      "(test_mode_test_mode & test_mode_ownership_scan_owner);",
+                      self.verilog)
+        self.assertIn("assign test_mode_scan_clock_enable = ", self.verilog)
+        self.assertIn("test_mode_scan_scan_clock_enable", self.verilog)
+        self.assertIn("wire          test_mode_conflict;", self.verilog)
 
     def test_the_endpoint_is_wired_into_the_soc(self):
         # scan_enable is synchronised and kept, and the reset is a separate
@@ -83,6 +103,8 @@ class VexRiscvDftSoCTest(unittest.TestCase):
         self.assertEqual(self.summary["scan_reset"],
                          "dft_scan_reset is separate from dft_cpu_hold")
         self.assertIn("Wishbone ACK", self.summary["bist_ownership"])
+        self.assertIn("TestModeController", self.summary["test_session"])
+        self.assertIn("TestModeController", self.summary["test_mode_controller"])
 
     def test_synthesis_has_no_conflicting_drivers(self):
         result = subprocess.run(

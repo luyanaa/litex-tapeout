@@ -1,0 +1,290 @@
+"""Tests for the test-mode policy layer and the JTAG DR plumbing.
+
+These are deliberately migen simulations, not SoC netlist greps: the failure
+modes are "the CPU is held by the wrong term", "two owners are enabled at the
+same time", "a disabled loader still drives CYC", and "TDO comes from the wrong
+DR".  Those are protocol properties and have to be exercised cycle by cycle.
+"""
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from migen import Module, Signal  # noqa: E402
+from migen.sim import run_simulation  # noqa: E402
+
+from litex_tapeout.ip.loader import FRAME_SYNC, CMD_WRITE  # noqa: E402
+from litex_tapeout.ip.test_access import (  # noqa: E402
+    AnalogTestAccess,
+    JtagDRRouter,
+    JtagDataRegister,
+    JtagInstructionRegister,
+    LoaderAccess,
+    MODE_ANALOG,
+    MODE_IDLE,
+    MODE_LOADER,
+    MODE_MBIST,
+    MODE_SCAN,
+    TestModeController,
+    TestRequest,
+)
+
+
+def _step(dut, cycles=2):
+    for _ in range(cycles):
+        yield
+
+
+def test_the_cpu_hold_does_not_include_scan_reset():
+    dut = TestModeController(with_loader=False)
+
+    def bench():
+        yield dut.request.test_mode.eq(1)
+        yield dut.request.mode.eq(MODE_SCAN)
+        yield dut.request.scan_enable.eq(1)
+        yield dut.request.scan_clock_enable.eq(1)
+        yield dut.request.scan_reset.eq(1)
+        yield dut.scan_clk_in.eq(1)
+        yield
+        assert (yield dut.cpu_hold) == 1
+        assert (yield dut.scan_reset) == 1
+        assert (yield dut.scan_enable) == 1
+        assert (yield dut.scan_clk) == 1
+        assert (yield dut.scan_clock_enable) == 1
+
+        # Releasing the scan reset must not release the CPU, and releasing the
+        # CPU must also release the scan reset.
+        yield dut.request.scan_reset.eq(0)
+        yield
+        assert (yield dut.cpu_hold) == 1
+        assert (yield dut.scan_reset) == 0
+
+        yield dut.request.test_mode.eq(0)
+        yield
+        assert (yield dut.cpu_hold) == 0
+        assert (yield dut.scan_reset) == 0
+        assert (yield dut.scan_enable) == 0
+        assert (yield dut.scan_clk) == 0
+
+    run_simulation(dut, bench())
+
+
+def test_a_conflicting_request_enables_nobody():
+    dut = TestModeController(with_loader=True)
+
+    def bench():
+        # Scan mode with an MBIST command is the exact "two owners" case.
+        yield dut.request.test_mode.eq(1)
+        yield dut.request.mode.eq(MODE_SCAN)
+        yield dut.request.scan_enable.eq(1)
+        yield dut.request.mbist_start.eq(1)
+        yield
+        assert (yield dut.conflict) == 1
+        assert (yield dut.mbist_start) == 0
+        assert (yield dut.loader.flush) == 1
+        assert (yield dut.cpu_hold) == 1, "test mode must still hold the CPU"
+
+        # A valid scan request is not a conflict.
+        yield dut.request.mbist_start.eq(0)
+        yield
+        assert (yield dut.conflict) == 0
+        assert (yield dut.scan_enable) == 1
+
+        # A loader enable outside loader mode is another conflict.
+        yield dut.request.mode.eq(MODE_MBIST)
+        yield dut.request.scan_enable.eq(0)
+        yield dut.request.loader_enable.eq(1)
+        yield
+        assert (yield dut.conflict) == 1
+        assert (yield dut.loader.flush) == 1
+
+    run_simulation(dut, bench())
+
+
+def test_mbist_session_and_start_are_separate():
+    dut = TestModeController(with_loader=False)
+
+    def bench():
+        yield dut.request.test_mode.eq(1)
+        yield dut.request.mode.eq(MODE_MBIST)
+        yield dut.request.mbist_start.eq(1)
+        yield
+        assert (yield dut.cpu_hold) == 1
+        assert (yield dut.mbist_session) == 1
+        assert (yield dut.mbist_start) == 1
+
+        # The start command can be deasserted without ending the test session.
+        yield dut.request.mbist_start.eq(0)
+        yield
+        assert (yield dut.cpu_hold) == 1
+        assert (yield dut.mbist_session) == 1
+        assert (yield dut.mbist_start) == 0
+
+        # Loading or scanning also keeps the session, but cannot start MBIST.
+        yield dut.request.mode.eq(MODE_SCAN)
+        yield dut.request.scan_enable.eq(1)
+        yield
+        assert (yield dut.mbist_session) == 1
+        assert (yield dut.mbist_start) == 0
+
+    run_simulation(dut, bench())
+
+
+def test_scan_clock_reset_and_enable_are_off_when_mbist_owns_the_design():
+    dut = TestModeController(with_loader=False)
+
+    def bench():
+        yield dut.request.test_mode.eq(1)
+        yield dut.request.mode.eq(MODE_MBIST)
+        yield dut.request.mbist_start.eq(1)
+        yield dut.request.scan_clock_enable.eq(1)
+        yield dut.request.scan_reset.eq(1)
+        yield dut.request.scan_enable.eq(1)
+        yield dut.scan_clk_in.eq(1)
+        yield
+        assert (yield dut.conflict) == 1, \
+            "scan enables in MBIST mode must be rejected"
+        assert (yield dut.scan_clk) == 0
+        assert (yield dut.scan_clock_enable) == 0
+        assert (yield dut.scan_enable) == 0
+        assert (yield dut.scan_reset) == 0
+        assert (yield dut.mbist_start) == 0
+
+        # Drop the scan enables: the MBIST owner can now start, and the
+        # scan clock stays off because the owner is still MBIST.
+        yield dut.request.scan_clock_enable.eq(0)
+        yield dut.request.scan_reset.eq(0)
+        yield dut.request.scan_enable.eq(0)
+        yield
+        assert (yield dut.conflict) == 0
+        assert (yield dut.mbist_start) == 1
+        assert (yield dut.scan_clk) == 0
+        assert (yield dut.scan_reset) == 0
+
+    run_simulation(dut, bench())
+
+
+def test_the_loader_is_flushed_when_it_is_not_granted():
+    dut = LoaderAccess()
+
+    def bench():
+        yield dut.enable.eq(0)
+        yield dut.source.valid.eq(1)
+        yield dut.source.data.eq(FRAME_SYNC)
+        yield
+        assert (yield dut.flush) == 1
+        assert (yield dut.bus.cyc) == 0
+        assert (yield dut.bus.stb) == 0
+
+        yield dut.enable.eq(1)
+        yield dut.source.data.eq(CMD_WRITE)
+        yield
+        assert (yield dut.flush) == 0
+
+    run_simulation(dut, bench())
+
+
+def test_analog_access_is_zero_outside_test_mode():
+    dut = AnalogTestAccess()
+
+    def bench():
+        yield dut.enable.eq(1)
+        yield dut.select.eq(0b1010)
+        yield
+        assert (yield dut.analog_enable) == 0
+        assert (yield dut.analog_select) == 0
+
+        yield dut.test_mode.eq(1)
+        yield
+        assert (yield dut.analog_enable) == 1
+        assert (yield dut.analog_select) == 0b1010
+
+        yield dut.enable.eq(0)
+        yield
+        assert (yield dut.analog_enable) == 0
+        assert (yield dut.analog_select) == 0
+
+    run_simulation(dut, bench())
+
+
+class _JtagDut(Module):
+    def __init__(self):
+        self.instruction = Signal(4)
+        self.reg = JtagDataRegister(8)
+        self.router = JtagDRRouter(self.instruction, {1: self.reg})
+        self.submodules += self.router
+
+
+def test_jtag_router_captures_shifts_and_updates_the_selected_dr():
+    dut = _JtagDut()
+
+    def bench():
+        yield dut.reg.capture_value.eq(0xA5)
+        yield dut.instruction.eq(1)
+        yield dut.router.capture.eq(1)
+        yield
+        yield dut.router.capture.eq(0)
+        yield
+        assert (yield dut.reg.shift_value) == 0xA5
+        assert (yield dut.router.tdo) == 1  # LSB of 0xA5
+
+        yield dut.router.tdi.eq(1)
+        yield dut.router.shift.eq(1)
+        yield
+        yield dut.router.shift.eq(0)
+        yield
+        assert (yield dut.reg.shift_value) == 0x4B  # (0xA5 << 1 | 1) & 0xff
+
+        yield dut.router.update.eq(1)
+        yield
+        yield dut.router.update.eq(0)
+        yield
+        assert (yield dut.reg.update_value) == 0x4B
+
+        # An unknown instruction falls back to bypass: TDI on TDO and no
+        # update pulse to the selected DR.
+        yield dut.instruction.eq(7)
+        yield dut.router.update.eq(1)
+        yield
+        assert (yield dut.router.tdo) == 1
+
+    run_simulation(dut, bench())
+
+
+def test_instruction_register_shifts_lsb_first_and_only_updates_on_update():
+    dut = JtagInstructionRegister(width=4)
+
+    def bench():
+        yield dut.shift.eq(1)
+        for bit in (1, 0, 1, 0):
+            yield dut.tdi.eq(bit)
+            yield
+        yield dut.shift.eq(0)
+        yield
+        yield dut.update.eq(1)
+        yield
+        yield
+        # The IR reset value is 1 (IDCODE), so the first bit sent after reset
+        # is the reset LSB; the sequence 1,0,1,0 becomes 0b1010.
+        assert (yield dut.instruction) == 0b1010
+        yield dut.update.eq(0)
+        yield
+
+        # An unselected shift does not change the instruction; reset does.
+        yield dut.shift.eq(1)
+        yield dut.tdi.eq(1)
+        yield
+        yield dut.shift.eq(0)
+        yield
+        assert (yield dut.instruction) == 0b1010
+        yield dut.reset.eq(1)
+        yield
+        yield
+        yield dut.reset.eq(0)
+        yield
+        assert (yield dut.instruction) == 1
+        assert (yield dut.tdo) == 1
+
+    run_simulation(dut, bench())

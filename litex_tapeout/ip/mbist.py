@@ -370,6 +370,13 @@ class MbistCSR(Module, AutoCSR):
         self.cpu_hold = Signal()
         #: the inverse of ``cpu_hold``: the explicit release condition
         self.cpu_release = Signal()
+        # Public status for a test-mode controller.  `done` is the controller's
+        # one-cycle strobe, not the latched CSR bit; a policy block that needs
+        # the sticky version reads the CSR or extends it itself.
+        self.busy = self.ctrl.busy
+        self.done = self.ctrl.done
+        self.failed = self.ctrl.failed
+        self.timeout = Signal()
 
         self._start = CSRStorage(1, description=(
             "Write 1 to run March C-. The write is a command, not a hold: the "
@@ -446,6 +453,7 @@ class MbistCSR(Module, AutoCSR):
                                  | self.test_reset),
                 self.cpu_release.eq(~(run_active | self.test_session
                                       | self.test_reset)),
+                self.timeout.eq(0),
                 self._status.status.eq(Cat(done_sticky, self.ctrl.failed,
                                            run_active, start_rejected,
                                            Constant(0, 1))),
@@ -656,6 +664,7 @@ class MbistCSR(Module, AutoCSR):
             self.cpu_hold.eq(run_active | self.test_session | self.test_reset),
             self.cpu_release.eq(~(run_active | self.test_session
                                   | self.test_reset)),
+            self.timeout.eq(start_timeout),
             self._status.status.eq(Cat(done_sticky, failed_snapshot, run_active,
                                        start_rejected, start_timeout)),
             self._errors.status.eq(errors_snapshot),

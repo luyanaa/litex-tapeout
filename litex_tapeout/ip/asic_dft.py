@@ -22,9 +22,36 @@ the scan path look like functional logic to synthesis.
 
 from migen import Module, Signal
 
+from litex_tapeout.ip.test_access import (
+    JtagDRRouter,
+    JtagDataRegister,
+    JtagInstructionRegister,
+    MODE_ANALOG,
+    MODE_COUNT,
+    MODE_IDLE,
+    MODE_LOADER,
+    MODE_MBIST,
+    MODE_SCAN,
+    TestModeController,
+    TestRequest,
+    TestStatus,
+)
+
 __all__ = [
     "ASICDftEndpoint",
     "BudgetError",
+    "JtagDRRouter",
+    "JtagDataRegister",
+    "JtagInstructionRegister",
+    "MODE_ANALOG",
+    "MODE_COUNT",
+    "MODE_IDLE",
+    "MODE_LOADER",
+    "MODE_MBIST",
+    "MODE_SCAN",
+    "TestModeController",
+    "TestRequest",
+    "TestStatus",
     "add_asic_dft",
     "budget_from",
     "check_budget",
