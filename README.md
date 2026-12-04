@@ -24,7 +24,8 @@ RAM/register-file compiler (fork `luyanaa/DFFRAM`, tag `2025.11.10`, commit
 memory work, but it is **not on any flow path yet** -- the fork has no
 SG13CMOS5L platform, and no code here reads it.  The submodule is the first
 step; adding the platform and wiring the compiler into `litex_tapeout` is
-separate work.
+separate work.  Its intended (small scratchpad / FIFO / repair table) and
+explicitly non-mainline uses are recorded in `docs/dffram.md`.
 
 ## ASIC backend
 
