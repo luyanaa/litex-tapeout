@@ -88,7 +88,33 @@ class VexRiscvDftSoCTest(unittest.TestCase):
                       self.verilog)
         self.assertIn("assign test_mode_scan_clock_enable = ", self.verilog)
         self.assertIn("test_mode_scan_scan_clock_enable", self.verilog)
+        self.assertIn("assign test_mode_scan_clk_in = scan_clk;", self.verilog)
+        self.assertIn("assign dft_scan_clk = test_mode_scan_clk;", self.verilog)
         self.assertIn("wire          test_mode_conflict;", self.verilog)
+
+    def test_the_loader_is_a_bus_master_and_has_a_transport(self):
+        self.assertIn("input  wire          serial_loader_rx", self.verilog)
+        self.assertIn("output reg           serial_loader_tx", self.verilog)
+        self.assertIn("test_mode_loader_bus_cyc", self.verilog)
+        self.assertIn("request = {test_mode_loader_bus_cyc,", self.verilog)
+        self.assertIn("test_mode_loader_state", self.verilog)
+        self.assertIn("test_mode_loader_loader_active", self.verilog)
+
+    def test_the_loader_window_is_the_sram_word_aperture(self):
+        self.assertIn("assign test_mode_loader_adr_base = 27'h4000000;",
+                      self.verilog)
+        self.assertIn("assign test_mode_loader_adr_limit = 27'h40003ff;",
+                      self.verilog)
+        self.assertIn("test_mode_loader_adr < test_mode_loader_adr_base",
+                      self.verilog)
+        self.assertIn("test_mode_loader_adr > test_mode_loader_adr_limit",
+                      self.verilog)
+
+    def test_the_test_status_is_a_csr(self):
+        self.assertIn("test_status_status_status", self.verilog)
+        self.assertIn("test_status_clear", self.verilog)
+        self.assertIn("test_status_test_status_done_sticky", self.verilog)
+        self.assertIn("test_status_status_status = {", self.verilog)
 
     def test_the_endpoint_is_wired_into_the_soc(self):
         # scan_enable is synchronised and kept, and the reset is a separate
@@ -105,6 +131,8 @@ class VexRiscvDftSoCTest(unittest.TestCase):
         self.assertIn("Wishbone ACK", self.summary["bist_ownership"])
         self.assertIn("TestModeController", self.summary["test_session"])
         self.assertIn("TestModeController", self.summary["test_mode_controller"])
+        self.assertIn("Wishbone master", self.summary["loader"])
+        self.assertIn("test_status_status", self.summary["test_status_csr"])
 
     def test_synthesis_has_no_conflicting_drivers(self):
         result = subprocess.run(

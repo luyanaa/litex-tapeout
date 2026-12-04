@@ -2234,8 +2234,169 @@ manufacturing test controller：
 * 没有 TCK/TMS/TDI/TDO/TRST 的软 TAP；`JtagDRRouter` 只有 DR 侧协议。
 * `TestRequest` 假定已经在 `sys` 域；从 TCK 到 `sys` 的多比特 CDC 还没有实现。 多比特
   request 不能简单打两拍，需要握手或稳定寄存器 + 使能。
-* loader Wishbone master 未接 SoC 总线；analog select 未接 pad/开关。
-* `scan_clk` 的控制器输出没有替代 endpoint 的 `scan_clk` pad；DFT 插入仍直接使用 pad。
-  §22.2 的 owner gate 只在控制器内部可见/可测，尚未成为 scan chain 的真实时钟。
-* `TestStatus` 未接 CSR 或 JTAG status DR，软件目前读不到 owner/conflict/timeout。
-* `ScanClockControl` 是组合门，不是库级 ICG；clock mux 的 glitch-free 切换仍未证明。
+* analog select 仍未接 pad/开关；§23 没有把模拟开关纳入默认 SoC。
+* §23.3 已把 endpoint 的 `scan_clk` 换成控制器门控输出，但 scan chain 仍用功能时钟；
+  §22.2 的 owner gate 尚未成为插入后 scan flop 的真实 shift clock。
+* §23.2 已把 `TestStatus` 接成 CSR；JTAG status DR 仍未实现。
+* `ScanClockControl` 默认仍是组合门；`IhpClockGate`（`sg13cmos5l_slgcp_1`）只是可选，
+  未启用、未做 Liberty 映射和 `dont_touch` 保留证明；clock mux 的 glitch-free 切换仍未证明。
+
+## 23. Test access expansion: loader, status CSR, scan clock and the next transport
+
+§22 left loader, analog, status and JTAG transport at the boundary.  This round moves the
+items that do not depend on a new SoC debug subsystem into the RTL and records why the
+remaining two need a transport design rather than another pin-level mux.
+
+### 23.1 Loader is now a real bus master with a transport
+
+`examples/gen_vexriscv_soc.py` now instantiates `TestModeController(with_loader=True)`.
+The loader is added as a second Wishbone master (`self.bus.add_master("loader", ...)`) and
+gets a dedicated `serial_loader` UART through `RS232PHY`, not the console UART.  The
+`serial_loader` pins are only requested in DFT builds, so a non-DFT SoC keeps its old pin
+list.
+
+The loader window is the SRAM word aperture, not the full bus:
+
+* `loader_base = self.cpu.mem_map["sram"] >> 2` (word address; the host frame carries a
+  word address, not the byte address used by the CPU memory map);
+* `loader_limit = loader_base + (4096 // 4) - 1`;
+* a frame outside `[base, limit]` gets `STATUS_ERR` and **no** `CYC/STB`; this is checked
+  in `WishboneStreamLoader` before the bus, not left to the SoC decoder.
+
+This matters because `adr_limit` alone was only an upper bound.  A loader frame below the
+SRAM base could otherwise select ROM or the CSR bridge even though it was “inside” the
+limit.  Both bounds are now driven constants in the netlist; an ASIC netlist has no
+register initialisers, so `Signal(reset=...)` without a driver is not a bound.
+
+`test_mode` with neither scan nor MBIST selected selects `MODE_LOADER` and asserts
+`loader_enable`; the CPU is already held by `cpu_hold = test_mode`.  Asserting test mode
+for scan does not leave loader ownership on: `scan_enable` wins the mode mux and loader is
+disabled.  If both scan and MBIST request at once, the existing conflict rule still wins.
+
+### 23.2 TestStatus is a CSR
+
+`TestStatusCSR` maps the 16-bit status to `test_status_status` and adds
+`test_status_clear`:
+
+| bit | meaning |
+| --- | --- |
+| 0 | test_mode |
+| 1 | ownership conflict |
+| 2 | scan clock gate enabled |
+| 3 | loader active |
+| 4 | MBIST busy |
+| 5/6/7 | MBIST done/failed/timeout (live) |
+| 8 | analog enabled |
+| 9-11 | mode |
+| 12/13/14 | done/failed/timeout sticky |
+
+The live bits are current values; the sticky bits latch the controller's one-cycle
+`done/failed/timeout` strobes so a CSR read after the event still sees it.  Writing 1 to
+`test_status_clear` clears the sticky bits.  This is deliberately separate from the
+`mbist_*_status` CSRs: the test controller reports *policy* state (owner/conflict/loader),
+while the MBIST controller reports its engine state.
+
+### 23.3 Scan clock: endpoint net vs scan-chain clock
+
+The controller now drives `dft_scan_clk` from the gated output; the raw `scan_clk` pad
+feeds `scan_clk_in`.  Generated netlist:
+
+```
+assign test_mode_scan_clk_in = scan_clk;
+assign dft_scan_clk = test_mode_scan_clk;
+assign test_mode_scan_scan_clk = (test_mode_scan_scan_clk_in & test_mode_scan_gate);
+```
+
+This makes the endpoint's scan clock owner-qualified and gives a net that a scan insertion
+flow can consume.  It does **not** yet make the inserted scan flip-flops shift on
+`scan_clk`: `scan_chain.py` only connects SCD/SCE/Q and leaves the DFF clock on its
+functional clock, and the Difetto `shift_clock` field is metadata.  A real scan clock
+swap needs either a clock mux/ICG in the scan insertion path or a chain built on
+`dft_scan_clk`; claiming the controller alone changed the chain clock would be false.
+
+### 23.4 ICG research
+
+The IHP SG13CMOS5L standard-cell library has two relevant cells:
+
+* `sg13cmos5l_lgcp_1`: `CLK`, `GATE`, `GCLK`; the Liberty marks it `dont_use`.
+* `sg13cmos5l_slgcp_1`: the same plus `SCE`; Liberty marks it `dont_touch`.  Its
+  `int_GATE` is captured on the falling clock edge; `SCE=1` forces the gate open, so
+  `SCE=0` is the normal functional/scan gate control.
+
+`IhpClockGate` instantiates `sg13cmos5l_slgcp_1` when `scan_clock_icg=True`; the default
+is the documented combinational AND.  The ICG is not enabled by default because the flow
+must read the IHP Liberty and preserve the `dont_touch` cell; a Verilog-only elaboration
+does not prove the cell is mapped.  Even with the ICG, the tester must change
+`scan_clock_enable` while `CLK` is low — the cell removes the combinational glitch, not
+the enable's setup requirement.
+
+### 23.5 Soft TAP: reuse `JTAGTAPFSM`, do not write a second TAP
+
+The right shape is:
+
+```
+tck/tms/tdi/trst pads
+        |
+  cd_jtag + AsyncResetSynchronizer
+        |
+  LiteX JTAGTAPFSM  (CAPTURE/SHIFT/UPDATE_IR/DR)
+        |
+  JtagInstructionRegister (4-bit, reset=IDCODE)
+        |
+  JtagDRRouter -> control DR / status DR / bypass
+        |
+  request/status CDC (async FIFO or toggle+ack)
+        |
+  TestModeController (sys domain)
+```
+
+`JTAGTAPFSM` already provides the 16-state TAP and the capture/shift/update strokes; what
+is missing is a thin `SoftTAP` wrapper that supplies the TCK domain, TRST reset, the TDO
+mux (`SHIFT_IR` selects IR TDO, `SHIFT_DR` selects the router) and the pads.  Do not
+instantiate `JTAGPHY`: it expects a vendor BSCAN primitive, while this ASIC has only
+plain pins.
+
+The TAP must reset asynchronous to TCK (`AsyncResetSynchronizer` on `~trst`), and all
+IR/DR registers must be renamed into `cd_jtag`.  The controller remains in `sys`; JTAG
+must not drive its request record directly.
+
+### 23.6 Multi-bit request CDC: hold, handshake, then apply
+
+A raw 2FF on `mode`/`analog_select` is not a CDC.  The request is a multi-bit command;
+the receiver can see a mixture of old and new fields for one or more cycles.  The
+transport should use one of these, in order of preference:
+
+1. **Async FIFO / `stream.ClockDomainCrossing`**: pack `TestRequest` into one 16-bit word,
+   push it from `cd_jtag` when `UPDATE_DR` fires, and pop it in `sys`.  The FIFO's
+   Gray-coded pointers make the word stable before the receiver sees `valid`.  Backpressure
+   gives the host a defined “controller busy” answer.
+2. **Toggle + acknowledged payload**: the JTAG side holds a payload register; `UPDATE_DR`
+   toggles `req_toggle` only when the previous transaction is acknowledged.  The sys side
+   2FFs the toggle, waits two sys clocks, samples the held payload, applies it, then
+   toggles `ack_toggle` back.  The JTAG side must not update the payload until `ack` is
+   seen.  A second `UPDATE_DR` while busy is rejected, not allowed to overwrite the first.
+
+In both cases the sys side must apply the request atomically: one `mode`, one owner, and
+one `mbist_start` edge.  `TestModeController` already rejects conflicting fields; the CDC
+must not create a transient that looks like a new `mbist_start` pulse or a mode change
+while `run_active` is true.
+
+Status is the reverse direction: a `sys -> jtag` snapshot (or async FIFO) of
+`TestStatus`, captured into a status DR.  Do not comb `TestStatus` directly into the
+TCK-clocked shift register: MBIST status bits are sys-domain and can change while the
+host shifts.
+
+### 23.7 What is deliberately still open
+
+* No `serial_loader` pin budget check yet; the pad count is in `ASICDftEndpoint.budget()`
+  only for the DFT endpoint, not for the loader UART.
+* The loader window is hard-coded to the 4096-byte SRAM in this SoC.  A platform with a
+  different SRAM aperture must compute `loader_base/limit` from its `mem_map`, not reuse
+  these constants.
+* The scan chain still shifts on its functional clock; §23.3 is an endpoint/net step, not
+  a scan-insertion clock swap.
+* `IhpClockGate` is optional and not enabled in the default build; the IHP Liberty
+  mapping and `dont_touch` preservation must be checked in the actual synthesis run.
+* The soft TAP and request CDC are specified here, not instantiated in the SoC.  They
+  need their own pad list, TCK-domain reset test and a host-side protocol test before they
+  can be called manufacturing test access.

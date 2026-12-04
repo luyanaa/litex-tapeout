@@ -24,9 +24,11 @@ That keeps the TAP protocol reusable for CPU debug, JTAGBone and future
 instrumentation without copying the scan/MBIST ownership rules into each one.
 """
 
-from migen import Case, Cat, Constant, If, Module, Mux, Record, Signal
+from migen import (Case, Cat, Constant, If, Instance, Module, Mux, Record,
+                   Signal)
 
 from litex.soc.interconnect import stream, wishbone
+from litex.soc.interconnect.csr import AutoCSR, CSRStatus, CSRStorage
 
 from litex_tapeout.ip.loader import WishboneStreamLoader
 
@@ -89,16 +91,40 @@ class TestStatus(Record):
         ])
 
 
+class IhpClockGate(Module):
+    """IHP SG13CMOS5L clock-gate cell, used only when the flow maps it.
+
+    The library has two relevant cells: ``sg13cmos5l_lgcp_1`` is marked
+    ``dont_use`` and has no test enable; ``sg13cmos5l_slgcp_1`` is
+    ``dont_touch`` and has a latch-based gate plus ``SCE``.  Tying ``SCE`` low
+    keeps the gate controlled by ``GATE``; the tester still has to change
+    ``GATE`` while ``CLK`` is low.  The cell removes the combinational-AND
+    glitch, not the enable's setup requirement.
+    """
+
+    __test__ = False
+
+    def __init__(self, clk, gate, gclk_):
+        self.specials += Instance(
+            "sg13cmos5l_slgcp_1",
+            i_CLK=clk, i_GATE=gate, i_SCE=Constant(0),
+            o_GCLK=gclk_,
+        )
+
+
 class ScanClockControl(Module):
     """Gate the tester's scan clock and keep reset separate from CPU hold.
 
-    The gate is combinational on purpose: the tester owns the scan clock and
-    must change ``scan_clock_enable`` while it is low.  The controller cannot
-    promise a glitch-free gate without a library ICG cell, and pretending a
-    combinational AND is one would be worse than documenting the protocol.
+    With ``use_icg=False`` the gate is a combinational AND: the tester owns
+    the scan clock and must change ``scan_clock_enable`` while it is low; RTL
+    does not claim glitch-free behavior.  With ``use_icg=True`` the gate is
+    ``sg13cmos5l_slgcp_1`` and the library cell provides the latch; the
+    enable setup protocol is still required.  The default is false because
+    the flow must read the IHP Liberty and preserve the ``dont_touch`` cell
+    before this can be closed.
     """
 
-    def __init__(self):
+    def __init__(self, use_icg=False):
         self.scan_clk_in = Signal()
         self.test_mode = Signal()
         self.scan_enable = Signal()
@@ -108,9 +134,14 @@ class ScanClockControl(Module):
         self.scan_enable_out = Signal()
         self.scan_reset_out = Signal()
 
+        gate = Signal()
+        self.comb += gate.eq(self.scan_clock_enable & self.test_mode)
+        if use_icg:
+            self.submodules.icg = IhpClockGate(
+                self.scan_clk_in, gate, self.scan_clk)
+        else:
+            self.comb += self.scan_clk.eq(self.scan_clk_in & gate)
         self.comb += [
-            self.scan_clk.eq(self.scan_clk_in & self.scan_clock_enable
-                             & self.test_mode),
             self.scan_enable_out.eq(self.scan_enable & self.test_mode),
             self.scan_reset_out.eq(self.scan_reset & self.test_mode),
         ]
@@ -185,16 +216,21 @@ class LoaderAccess(Module):
     ownership.  That does more than stop new frames: it drops CYC/STB of an
     in-flight transaction, which is the same abort convention ``WishboneSRAM``
     already uses.  The loader cannot touch the bus while it is disabled, even
-    if a stale byte or a truncated host frame arrives.
+    if a stale byte or a truncated host frame arrives.  ``adr_base``/``adr_limit``
+    are the inclusive word-address window; a frame outside it gets an error
+    reply and never reaches the SoC bus.
     """
 
-    def __init__(self, rst=None):
+    def __init__(self, rst=None, adr_base=None, adr_limit=None):
         self.bus = wishbone.Interface(data_width=32, address_width=32,
                                       addressing="word")
         self.enable = Signal()
         self.flush_ext = Signal()
         self.flush = Signal()
-        self.loader = WishboneStreamLoader(self.bus, rst=rst, flush=self.flush)
+        self.loader = WishboneStreamLoader(
+            self.bus, rst=rst, flush=self.flush,
+            adr_base=adr_base, adr_limit=adr_limit)
+        self.submodules.loader = self.loader
         self.source = self.loader.source
         self.sink = self.loader.sink
         self.loader_active = self.loader.loader_active
@@ -240,7 +276,8 @@ class TestModeController(Module):
 
     __test__ = False
 
-    def __init__(self, request=None, with_loader=True, rst=None):
+    def __init__(self, request=None, with_loader=True, rst=None,
+                 loader_base=None, loader_limit=None, scan_clock_icg=False):
         self.request = request if request is not None else TestRequest()
         self.status = TestStatus()
         self.test_mode = Signal()
@@ -262,7 +299,7 @@ class TestModeController(Module):
         self.analog_select = Signal(4)
 
         self.submodules.ownership = MbistOwnership(self.request)
-        self.submodules.scan = ScanClockControl()
+        self.submodules.scan = ScanClockControl(use_icg=scan_clock_icg)
         self.submodules.analog = AnalogTestAccess()
 
         ownership = self.ownership
@@ -309,7 +346,8 @@ class TestModeController(Module):
 
         self.loader = None
         if with_loader:
-            self.loader = LoaderAccess(rst=rst)
+            self.loader = LoaderAccess(
+                rst=rst, adr_base=loader_base, adr_limit=loader_limit)
             self.submodules.loader = self.loader
             self.loader_source = self.loader.source
             self.loader_sink = self.loader.sink
@@ -333,6 +371,61 @@ class TestModeController(Module):
             self.status.mbist_timeout.eq(self.mbist_timeout),
             self.status.analog_enabled.eq(self.analog_enable),
         ]
+
+
+class TestStatusCSR(Module, AutoCSR):
+    """A CSR view of :class:`TestStatus`, with sticky outcome bits.
+
+    The live bits are useful while a test is running; ``done``/``failed``/
+    ``timeout`` are one-cycle strobes in the controller, so a CSR read a few
+    cycles later would miss them.  Those three are latched here and cleared by
+    writing the ``clear`` CSR; the live bits remain live.
+    """
+
+    __test__ = False
+
+    def __init__(self, status):
+        self.status = status
+        self._status = CSRStatus(16, description=(
+            "bit 0: test_mode, bit 1: ownership conflict, bit 2: scan clock "
+            "gate enabled, bit 3: loader active, bit 4: MBIST busy, bit 5: "
+            "MBIST done (live), bit 6: MBIST failed (live), bit 7: MBIST "
+            "timeout (live), bit 8: analog enabled, bits 9-11: mode, bit 12: "
+            "done sticky, bit 13: failed sticky, bit 14: timeout sticky"))
+        self._clear = CSRStorage(1, description=(
+            "Write 1 to clear the sticky done/failed/timeout bits."))
+
+        done_sticky = Signal(name="test_status_done_sticky")
+        failed_sticky = Signal(name="test_status_failed_sticky")
+        timeout_sticky = Signal(name="test_status_timeout_sticky")
+        self.sync += [
+            If(self._clear.re,
+               done_sticky.eq(0),
+               failed_sticky.eq(0),
+               timeout_sticky.eq(0),
+               ),
+            If(status.mbist_done, done_sticky.eq(1)),
+            If(status.mbist_failed, failed_sticky.eq(1)),
+            If(status.mbist_timeout, timeout_sticky.eq(1)),
+        ]
+        self.comb += self._status.status.eq(Cat(
+            status.test_mode,
+            status.conflict,
+            status.scan_clock_enabled,
+            status.loader_active,
+            status.mbist_busy,
+            status.mbist_done,
+            status.mbist_failed,
+            status.mbist_timeout,
+            status.analog_enabled,
+            status.mode[0],
+            status.mode[1],
+            status.mode[2],
+            done_sticky,
+            failed_sticky,
+            timeout_sticky,
+            Constant(0),
+        ))
 
 
 class JtagDataRegister(Module):

@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 
 from migen import Module, Signal  # noqa: E402
 from migen.sim import run_simulation  # noqa: E402
+from litex.gen.fhdl import verilog  # noqa: E402
 
 from litex_tapeout.ip.loader import FRAME_SYNC, CMD_WRITE  # noqa: E402
 from litex_tapeout.ip.test_access import (  # noqa: E402
@@ -27,8 +28,11 @@ from litex_tapeout.ip.test_access import (  # noqa: E402
     MODE_LOADER,
     MODE_MBIST,
     MODE_SCAN,
+    ScanClockControl,
     TestModeController,
     TestRequest,
+    TestStatus,
+    TestStatusCSR,
 )
 
 
@@ -164,6 +168,53 @@ def test_scan_clock_reset_and_enable_are_off_when_mbist_owns_the_design():
         assert (yield dut.scan_reset) == 0
 
     run_simulation(dut, bench())
+
+
+def test_the_status_csr_latches_the_one_cycle_outcome_strobes():
+    status = TestStatus()
+    dut = TestStatusCSR(status)
+
+    def bench():
+        yield status.test_mode.eq(1)
+        yield status.mode.eq(MODE_MBIST)
+        yield status.mbist_busy.eq(1)
+        yield status.mbist_done.eq(1)
+        yield
+        yield
+        value = (yield dut._status.status)
+        assert value & (1 << 12), f"done sticky bit missing: {value:#06x}"
+        assert value & (1 << 4), f"live busy bit missing: {value:#06x}"
+        assert ((value >> 9) & 0x7) == MODE_MBIST
+
+        yield status.mbist_done.eq(0)
+        yield status.mbist_busy.eq(0)
+        yield
+        yield
+        value = (yield dut._status.status)
+        assert value & (1 << 12), "done sticky bit must survive the strobe"
+        assert not (value & (1 << 4)), "busy must remain live"
+
+        yield status.mbist_failed.eq(1)
+        yield
+        yield
+        value = (yield dut._status.status)
+        assert value & (1 << 13), f"failed sticky bit missing: {value:#06x}"
+
+    run_simulation(dut, bench())
+
+
+def test_the_optional_ihp_icg_elaborates_to_the_library_cell():
+    dut = ScanClockControl(use_icg=True)
+    output = verilog.convert(
+        dut,
+        ios={dut.scan_clk_in, dut.test_mode, dut.scan_enable,
+             dut.scan_reset, dut.scan_clock_enable, dut.scan_clk,
+             dut.scan_enable_out, dut.scan_reset_out},
+        name="scan_clock_icg_probe",
+    )
+    source = output.main_source
+    assert "sg13cmos5l_slgcp_1" in source, source
+    assert "i_SCE" not in source or "1'd0" in source
 
 
 def test_the_loader_is_flushed_when_it_is_not_granted():

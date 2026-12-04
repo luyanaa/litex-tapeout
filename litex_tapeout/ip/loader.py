@@ -83,7 +83,8 @@ class WishboneStreamLoader(Module):
         is what ``WishboneSRAM`` also expects (the SRAM is not written).
     """
 
-    def __init__(self, bus, rst=None, flush=None, adr_limit=None):
+    def __init__(self, bus, rst=None, flush=None, adr_limit=None,
+                 adr_base=None):
         self.bus = bus
         # Frame abort input: created here so callers can always drive it, even
         # if the transport needs no abort (tie it to 0).
@@ -92,9 +93,24 @@ class WishboneStreamLoader(Module):
         #: (e.g. the SRAM aperture, or 0 while the CPU owns the bus) is the
         #: access-control point; a lower value than the bus width rejects a frame
         #: with STATUS_ERR instead of performing it.
-        self.adr_limit = adr_limit = Signal(len(bus.adr),
-                                            reset=(2 ** len(bus.adr) - 1)
-                                            if adr_limit is None else adr_limit)
+        # The window is inclusive.  The lower bound is what keeps a loader
+        # on the SRAM aperture when the SoC bus decoder would otherwise route
+        # a frame to ROM/CSR; the upper bound alone is not access control.
+        self.adr_base = adr_base_value = Signal(len(bus.adr))
+        self.adr_limit = adr_limit_value = Signal(len(bus.adr))
+        # A reset value alone is not a driver on an ASIC netlist: the
+        # platform emits no register initialisers.  Drive the integer bounds
+        # as constants, and leave a Signal bound to the owner that wants to
+        # move it at run time.
+        if not isinstance(adr_base, Signal):
+            self.comb += self.adr_base.eq(0 if adr_base is None else adr_base)
+        else:
+            self.comb += self.adr_base.eq(adr_base)
+        if not isinstance(adr_limit, Signal):
+            self.comb += self.adr_limit.eq(
+                (2 ** len(bus.adr) - 1) if adr_limit is None else adr_limit)
+        else:
+            self.comb += self.adr_limit.eq(adr_limit)
         #: High while a frame is being executed, so the SoC can hold the CPU and
         #: keep other masters off the bus.
         self.loader_active = Signal()
@@ -211,7 +227,8 @@ class WishboneStreamLoader(Module):
                     }),
                     If(cnt == 3,
                         cnt.eq(0),
-                        If(err_frame | (adr > adr_limit),
+                        If(err_frame | (adr < adr_base_value)
+                           | (adr > adr_limit_value),
                             # Refuse before touching the bus: an out-of-window or
                             # truncated address must not become a transaction.
                             err_frame.eq(1),

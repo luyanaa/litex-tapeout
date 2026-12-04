@@ -26,6 +26,7 @@ from litex_tapeout.ip.test_access import (
     JtagDRRouter,
     JtagDataRegister,
     JtagInstructionRegister,
+    IhpClockGate,
     MODE_ANALOG,
     MODE_COUNT,
     MODE_IDLE,
@@ -35,6 +36,7 @@ from litex_tapeout.ip.test_access import (
     TestModeController,
     TestRequest,
     TestStatus,
+    TestStatusCSR,
 )
 
 __all__ = [
@@ -43,6 +45,7 @@ __all__ = [
     "JtagDRRouter",
     "JtagDataRegister",
     "JtagInstructionRegister",
+    "IhpClockGate",
     "MODE_ANALOG",
     "MODE_COUNT",
     "MODE_IDLE",
@@ -52,6 +55,7 @@ __all__ = [
     "TestModeController",
     "TestRequest",
     "TestStatus",
+    "TestStatusCSR",
     "add_asic_dft",
     "budget_from",
     "check_budget",

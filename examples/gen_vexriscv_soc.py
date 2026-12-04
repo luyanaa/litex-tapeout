@@ -20,15 +20,18 @@ from litex import get_data_mod
 from litex.build.generic_platform import Pins, Subsignal
 from litex.soc.integration.soc import SoCCore, SoCRegion
 from litex.soc.cores.cpu.vexriscv.core import CPU_VARIANTS
+from litex.soc.cores.uart import RS232PHY
 
 from litex_tapeout.build import ASICPlatform
 from litex_tapeout.ip.asic_dft import (
     ASICDftEndpoint,
     MODE_IDLE,
+    MODE_LOADER,
     MODE_MBIST,
     MODE_SCAN,
     TestModeController,
     TestRequest,
+    TestStatusCSR,
 )
 from litex_tapeout.ip.ihp_sram import WishboneSRAM, blackbox_verilog
 from litex_tapeout.ip.mbist import MbistCSR
@@ -50,7 +53,8 @@ class VexRiscvSoC(SoCCore):
     def __init__(self, platform, clk, rst, with_mbist=False, test_mode=None,
                  mbist_start=None, bist_clk=None, with_dft=False,
                  test_reset=None, scan_clk=None, scan_enable=None,
-                 scan_in=None, scan_out=None):
+                 scan_in=None, scan_out=None, loader_pads=None,
+                 scan_clock_icg=False):
         self.clock_domains.cd_sys = ClockDomain()
         self.comb += [
             self.cd_sys.clk.eq(clk),
@@ -111,7 +115,6 @@ class VexRiscvSoC(SoCCore):
                 self.dft.test_mode.eq(test_mode),
                 self.dft.test_reset.eq(test_reset),
                 self.dft.scan_enable.eq(scan_enable),
-                self.dft.scan_clk.eq(scan_clk),
                 self.dft.scan_in[0].eq(scan_in),
                 scan_out.eq(self.dft.scan_out[0]),
             ]
@@ -122,14 +125,19 @@ class VexRiscvSoC(SoCCore):
             # be testable before any JTAG firmware exists; a JTAG DR transport
             # can take over this record later without changing the policy.
             self.test_request = TestRequest()
+            sram_origin = self.cpu.mem_map["sram"]
+            loader_base = sram_origin >> 2
+            loader_limit = loader_base + (4096 // 4) - 1
             self.submodules.test_mode = TestModeController(
-                request=self.test_request, with_loader=False)
+                request=self.test_request, with_loader=True,
+                loader_base=loader_base, loader_limit=loader_limit,
+                scan_clock_icg=scan_clock_icg)
             self.comb += [
                 self.test_request.test_mode.eq(self.dft.test_mode_sync),
                 self.test_request.mode.eq(Mux(
-                    mbist_start_sync,
-                    MODE_MBIST,
-                    Mux(self.dft.scan_enable_sync, MODE_SCAN, MODE_IDLE),
+                    mbist_start_sync, MODE_MBIST,
+                    Mux(self.dft.scan_enable_sync, MODE_SCAN,
+                        Mux(self.dft.test_mode_sync, MODE_LOADER, MODE_IDLE)),
                 )),
                 self.test_request.scan_enable.eq(self.dft.scan_enable_sync),
                 self.test_request.scan_reset.eq(self.dft.scan_reset),
@@ -137,11 +145,30 @@ class VexRiscvSoC(SoCCore):
                     self.dft.scan_enable_sync),
                 self.test_request.mbist_start.eq(mbist_start_sync),
                 self.test_request.mbist_abort.eq(0),
-                self.test_request.loader_enable.eq(0),
+                # With test mode asserted and neither scan nor MBIST selected,
+                # the loader is the default test access.  A second host byte
+                # stream can feed it without adding a second policy layer.
+                self.test_request.loader_enable.eq(
+                    self.dft.test_mode_sync
+                    & ~mbist_start_sync & ~self.dft.scan_enable_sync),
                 self.test_request.analog_enable.eq(0),
                 self.test_request.analog_select.eq(0),
-                self.test_mode.scan_clk_in.eq(self.dft.scan_clk),
+                self.test_mode.scan_clk_in.eq(scan_clk),
+                # The endpoint's scan clock is the gated net, not the raw pad.
+                # The scan chain still uses its functional clock until DFT
+                # insertion consumes this net; that is a flow change, not a
+                # controller claim.
+                self.dft.scan_clk.eq(self.test_mode.scan_clk),
             ]
+            # A dedicated byte-stream UART gives the loader a host-side
+            # transport without borrowing the console UART or its pins.
+            if loader_pads is not None:
+                self.submodules.loader_uart = RS232PHY(
+                    loader_pads, int(50e6), 115200)
+                self.comb += [
+                    self.loader_uart.source.connect(self.test_mode.loader_source),
+                    self.test_mode.loader_sink.connect(self.loader_uart.sink),
+                ]
             test_session = self.test_mode.mbist_session
         elif with_mbist and test_mode is not None:
             self.test_mode_meta = Signal(name="test_mode_meta")
@@ -174,6 +201,12 @@ class VexRiscvSoC(SoCCore):
             region=SoCRegion(origin=self.cpu.mem_map["sram"], size=4096, mode="rwx"))
 
         if with_dft:
+            # The loader is a second Wishbone master.  Its window is the SRAM
+            # word aperture: a frame outside [base, limit] is answered with
+            # STATUS_ERR before it reaches the bus, so the loader cannot use
+            # an accidental address to touch ROM or the CSR bridge.
+            self.bus.add_master("loader", self.test_mode.loader_bus)
+            self.submodules.test_status = TestStatusCSR(self.test_mode.status)
             self.comb += [
                 self.test_mode.mbist_busy.eq(
                     (self.mbist_ram.busy | self.mbist_rom.busy)
@@ -309,6 +342,14 @@ def _write_mbist_summary(soc, build_dir):
         "pins -> TestRequest -> TestModeController; scan/mbist/loader/analog "
         "ownership, CPU hold and scan clock gate" if getattr(soc, "test_mode", None)
         else None)
+    summary["loader"] = (
+        "Wishbone master on the SoC bus, SRAM-word window inclusive; "
+        "unauthorised frames get STATUS_ERR and no bus transaction"
+        if getattr(soc, "test_mode", None) and soc.test_mode.loader is not None
+        else None)
+    summary["test_status_csr"] = (
+        "test_status_status (live + sticky done/failed/timeout) and "
+        "test_status_clear" if getattr(soc, "test_status", None) else None)
     path = build_dir / "mbist.json"
     path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return path
@@ -328,6 +369,8 @@ def main():
         "1", "true", "yes")
     with_dft = os.environ.get("LITEX_TAPEOUT_WITH_DFT", "0").lower() in (
         "1", "true", "yes")
+    scan_clock_icg = os.environ.get("LITEX_TAPEOUT_SCAN_CLK_ICG", "0").lower() in (
+        "1", "true", "yes")
     if with_mbist or with_dft:
         io += [("test_mode", 0, Pins(1))]
     if with_mbist:
@@ -344,6 +387,9 @@ def main():
             ("scan_enable", 0, Pins(1)),
             ("scan_in", 0, Pins(1)),
             ("scan_out", 0, Pins(1)),
+            # Dedicated loader UART: test mode must not steal the console pins.
+            ("serial_loader", 0, Subsignal("tx", Pins(1)),
+             Subsignal("rx", Pins(1))),
         ]
 
     platform = ASICPlatform(io=io, name="vexriscv")
@@ -375,7 +421,9 @@ def main():
         scan_clk=scan_clk,
         scan_enable=platform.request("scan_enable") if with_dft else None,
         scan_in=platform.request("scan_in") if with_dft else None,
-        scan_out=platform.request("scan_out") if with_dft else None)
+        scan_out=platform.request("scan_out") if with_dft else None,
+        loader_pads=platform.request("serial_loader") if with_dft else None,
+        scan_clock_icg=scan_clock_icg)
 
     platform.build(soc, build_dir=str(build_dir), build_name="vexriscv", run=False)
     cpu_file = _prepare_cpu(build_dir)
