@@ -12,6 +12,9 @@ Two harnesses are provided:
   ``litex_tapeout.ip.mbist`` drives the macro's BIST port while the Wishbone
   master stays attached, so the run, the error counters and the hand-back to
   functional access are all observable.
+- ``mbist_csr_harness`` (kind="mbist_csr"): ``MbistCSR`` -- the CSR bank plus
+  the controller -- with the March engine on a second, slower clock and the start
+  register written through the CSR write path, which is what firmware does.
 - ``soc_harness`` (kind="soc"): the master drives a real LiteX
   ``wishbone.Decoder`` with a read-only ROM SRAM at 0x00000000, a
   read-write RAM SRAM at 0x10000000, a CSR-like register slave at
@@ -32,7 +35,8 @@ from litex.gen.fhdl import verilog  # noqa: E402
 from litex.soc.interconnect import wishbone  # noqa: E402
 
 from litex_tapeout.ip.ihp_sram import BistPorts, WishboneSRAM  # noqa: E402
-from litex_tapeout.ip.mbist import MarchCController  # noqa: E402
+from litex_tapeout.ip.ihp_sram import ADDR_WIDTH, WIDTH  # noqa: E402
+from litex_tapeout.ip.mbist import MarchCController, MbistCSR  # noqa: E402
 
 ROM_BASE = 0x00000000
 RAM_BASE = 0x10000000
@@ -294,6 +298,70 @@ class MbistHarness(Module):
         ]
 
 
+class MbistCSRHarness(Module):
+    """`MbistCSR` in front of the macro, started the way software starts it.
+
+    Two clock domains on purpose: the CSR bank and the Wishbone fixture stay on
+    ``sys_clk``, the March engine and the macro's ``A_BIST_CLK`` run on
+    ``bist_clk``, and the two periods are unrelated.  An integer ratio would hide
+    a handshake that only works when one clock is a multiple of the other.
+
+    The start register is written through the storage's own write path (``wr_stb``
+    is what the CSR bank asserts after address decode, and the flop below it is
+    the real one), not by forcing the register's output from the testbench: a
+    test that drives a flop's output proves nothing about software reaching it.
+    """
+
+    def __init__(self):
+        self.clock_domains.cd_sys = ClockDomain()
+        self.clock_domains.cd_bist = ClockDomain()
+        self.submodules.master = WishboneMasterFixture()
+        self.submodules.mbist = MbistCSR(bist_clock_domain="bist",
+                                         with_fault_inject=True)
+        self.submodules.sram = WishboneSRAM(instance="u_sram", rst=self.cd_sys.rst,
+                                            bist=self.mbist.bist)
+        # There is no CSR bank in a harness, so the two calls the bank makes are
+        # made here instead: finalising the storage is what creates its write
+        # path, and adding it as a submodule is what puts that path in the
+        # netlist -- a CSR assigned to an ordinary attribute is not collected.
+        self.mbist._start.finalize(32, "big")
+        self.submodules += self.mbist._start
+        (start_csr,) = self.mbist._start.simple_csrs
+        # named ports, because migen would otherwise call them after the CSR
+        # object it happens to have created
+        self.csr_start_wr = Signal(name="csr_start_wr")
+        self.csr_start_data = Signal(name="csr_start_data")
+        self.comb += [
+            start_csr.wr_stb.eq(self.csr_start_wr),
+            start_csr.wr_data.eq(self.csr_start_data),
+        ]
+
+        self.obs_status = Signal(3)
+        self.obs_errors = Signal(16)
+        self.obs_fail = Signal(ADDR_WIDTH + 3)
+        self.obs_fail_bits = Signal(WIDTH)
+        self.obs_cpu_hold = Signal()
+        self.obs_bist_en = Signal()
+        self.obs_ack = Signal()
+        self.obs_err = Signal()
+        self.obs_dout = Signal(32)
+        self.comb += [
+            self.cd_bist.rst.eq(self.cd_sys.rst),
+            self.mbist.bist.clk.eq(self.cd_bist.clk),
+            self.mbist.dout.eq(self.sram.dout),
+            _wire(self.master.bus, self.sram.bus),
+            self.obs_status.eq(self.mbist._status.status),
+            self.obs_errors.eq(self.mbist._errors.status),
+            self.obs_fail.eq(self.mbist._fail.status),
+            self.obs_fail_bits.eq(self.mbist._fail_bits.status),
+            self.obs_cpu_hold.eq(self.mbist.cpu_hold),
+            self.obs_bist_en.eq(self.mbist.bist.en),
+            self.obs_ack.eq(self.sram.bus.ack),
+            self.obs_err.eq(self.sram.bus.err),
+            self.obs_dout.eq(self.sram.bus.dat_r),
+        ]
+
+
 def _ios(harness):
     m = harness.master
     signals = {
@@ -318,6 +386,15 @@ def _ios(harness):
             harness.bist_clk, b.en, b.men, b.wen, b.ren, b.adr, b.din, b.bm,
             harness.obs_ack, harness.obs_err, harness.obs_dout,
         }
+    if hasattr(harness, "mbist"):
+        m = harness.mbist
+        signals |= {
+            harness.cd_bist.clk,
+            harness.csr_start_wr, harness.csr_start_data,
+            harness.obs_status, harness.obs_errors, harness.obs_fail,
+            harness.obs_fail_bits, harness.obs_cpu_hold, harness.obs_bist_en,
+            m.ctrl.fault_enable, m.ctrl.fault_addr,
+        }
     if hasattr(harness, "obs_cyc"):
         signals |= {
             harness.obs_cyc, harness.obs_stb, harness.obs_ack, harness.obs_err,
@@ -341,6 +418,9 @@ def harness_verilog(kind, read_only=False, build_dir=None):
     elif kind == "mbist":
         harness = MbistHarness()
         name = "mbist_harness"
+    elif kind == "mbist_csr":
+        harness = MbistCSRHarness()
+        name = "mbist_csr_harness"
     else:
         raise ValueError(kind)
     output = verilog.convert(harness, ios=_ios(harness), name=name)

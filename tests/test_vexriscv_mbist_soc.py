@@ -6,6 +6,14 @@ generated with MBIST enabled and the *generated artefact* is inspected -- the
 BIST ports must be driven by real wires, the CSRs must exist, the core must be
 held while a run is in progress, and synthesis must not report undriven or
 multiply driven nets.
+
+The second half is the test clock: ``A_BIST_CLK`` has to come from the
+``bist_clk`` pad, the March engine has to be registered in that clock's domain
+(with the CSR side and the handshake left in ``sys``), and the only signals the
+two domains share have to be the toggle handshake.  A design that keeps the
+engine on ``sys`` while the macro is clocked by the pad would still synthesize
+and would still pass the port test above, which is why the clock of each
+register is checked here rather than assumed.
 """
 
 import json
@@ -117,6 +125,122 @@ class VexRiscvMbistSoCTest(unittest.TestCase):
         self.assertIsNotNone(gate, "no external_start assignment found")
         self.assertIn("mbist_start", gate.group(1))
         self.assertIn("test_mode", gate.group(1))
+
+    # ---- the test clock ---------------------------------------------------
+
+    def _clocked_blocks(self):
+        """``{clock net: {register names}}`` for every ``always @(posedge ...)``."""
+
+        blocks = {}
+        for chunk in self.verilog.split("always @(posedge ")[1:]:
+            clock, _, body = chunk.partition(")")
+            blocks.setdefault(clock.strip(), set()).update(
+                re.findall(r"^\s+(\w+)\s*<=", body, re.MULTILINE))
+        return blocks
+
+    def _alias_of(self, name, hops=4):
+        """Follow ``assign name = other;`` chains used for pad aliases."""
+
+        for _ in range(hops):
+            match = re.search(rf"^assign {name} = (\w+);$", self.verilog,
+                              re.MULTILINE)
+            if match is None:
+                return name
+            name = match.group(1)
+        return name
+
+    ENGINE = ("mbist_errors", "mbist_done", "mbist_failed",
+              "mbist_first_fail_addr", "mbist_first_fail_phase",
+              "mbist_fail_bits_latched")
+    # named `mbist_*` inside `MbistCSR`, so the instance adds a second prefix.
+    # The sending side of each direction sits with the domain that owns the event.
+    SYSTEM_HANDSHAKE = ("mbist_run_active", "mbist_done_sticky",
+                        "mbist_start_toggle", "mbist_done_sync",
+                        "mbist_done_sync_prev", "mbist_errors_csr",
+                        "mbist_fail_csr", "mbist_fail_bits_csr",
+                        "mbist_failed_csr")
+    BIST_HANDSHAKE = ("mbist_start_sync", "mbist_start_sync_prev",
+                      "mbist_done_toggle")
+
+    def test_the_test_clock_is_a_pad_and_reaches_a_bist_clk_port(self):
+        self.assertIn("input  wire          bist_clk", self.verilog)
+        for instance in MACROS:
+            clock = self._macro_ports(instance)["A_BIST_CLK"]
+            self.assertEqual(self._alias_of(clock), "bist_clk",
+                             f"{instance}.A_BIST_CLK does not reach the pad")
+
+    def test_the_march_engine_is_registered_on_the_test_clock(self):
+        for clock, names in self._clocked_blocks().items():
+            if self._alias_of(clock) != "bist_clk":
+                continue
+            for controller in ("mbist_ram", "mbist_rom"):
+                for register in self.ENGINE:
+                    self.assertIn(f"{controller}_{register}", names,
+                                  f"{controller}_{register} is not on {clock}")
+
+    def test_the_engine_is_not_left_behind_on_the_system_clock(self):
+        for clock, names in self._clocked_blocks().items():
+            if self._alias_of(clock) == "bist_clk":
+                continue
+            for controller in ("mbist_ram", "mbist_rom"):
+                for register in self.ENGINE:
+                    self.assertNotIn(
+                        f"{controller}_{register}", names,
+                        f"{controller}_{register} is still registered on {clock}")
+
+    def _split_clocks(self):
+        """``(system-domain registers, test-clock registers)``."""
+
+        system, test_clock = set(), set()
+        for clock, names in self._clocked_blocks().items():
+            target = test_clock if self._alias_of(clock) == "bist_clk" else system
+            target |= names
+        return system, test_clock
+
+    def test_only_the_handshake_crosses(self):
+        system, test_clock = self._split_clocks()
+        controllers = ("mbist_ram", "mbist_rom")
+        for controller in controllers:
+            for register in self.SYSTEM_HANDSHAKE:
+                self.assertIn(f"{controller}_{register}", system,
+                              f"{controller}_{register} missing from the system side")
+            for register in self.BIST_HANDSHAKE:
+                self.assertIn(f"{controller}_{register}", test_clock,
+                              f"{controller}_{register} missing from the BIST side")
+
+        # And nothing else of a controller is on the test clock: the engine's own
+        # registers, the addressing, the receiving end of the handshake, and one
+        # state register per FSM.  A register that appears here without being
+        # listed is a register that was left on the wrong clock.
+        allowed = {f"{controller}_{suffix}" for controller in controllers
+                   for suffix in ("addr", "phase") + self.ENGINE + self.BIST_HANDSHAKE}
+        states = {name for name in test_clock if name.endswith("_state")}
+        self.assertEqual(len(states), len(controllers),
+                         f"one state register per engine expected: {states}")
+        remaining = test_clock - allowed - states
+        self.assertEqual(remaining, set(), remaining)
+
+    def test_the_cpu_hold_uses_the_handshake_not_a_bist_domain_level(self):
+        holds = re.findall(r"^assign mbist_(?:ram|rom)_cpu_hold = (.*?);$",
+                           self.verilog, re.MULTILINE)
+        self.assertEqual(len(holds), 2, holds)
+        for expression in holds:
+            # `busy` lives in the BIST domain; synchronising a level would be the
+            # bug this checks for
+            self.assertIn("run_active", expression, expression)
+            self.assertNotIn("_busy", expression, expression)
+
+    def test_the_summary_and_the_sdc_describe_the_test_clock(self):
+        self.assertEqual(self.summary["bist_clock_domain"], "bist")
+        self.assertIn("bist_clk", self.summary["bist_clock"])
+        self.assertIn("toggle", self.summary["bist_handshake"])
+        sdc = (self.build_dir / "vexriscv.sdc").read_text(encoding="utf-8")
+        self.assertIn("create_clock -name bist -period 40.000", sdc)
+        # both directions: set_false_path is not symmetric
+        self.assertIn("set_false_path -from [get_clocks {sys}] "
+                      "-to [get_clocks {bist}]", sdc)
+        self.assertIn("set_false_path -from [get_clocks {bist}] "
+                      "-to [get_clocks {sys}]", sdc)
 
     def test_synthesis_maps_the_soc_without_undriven_bist_nets(self):
         result = subprocess.run(

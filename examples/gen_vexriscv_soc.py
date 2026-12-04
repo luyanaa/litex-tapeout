@@ -28,14 +28,40 @@ from litex_tapeout.ip.mbist import MbistCSR
 VARIANT = "minimal"
 
 
+#: Test-clock period, in ns, used as a first-pass constraint only.
+#:
+#: A March run is paced by the tester, not by the system PLL: the real number
+#: comes from the ATE/JTAG interface contract, and a slower clock costs test time
+#: while a faster one costs shift-power and IR drop.  25 MHz is a placeholder that
+#: makes the domain real enough to constrain and to time.
+BIST_CLOCK_PERIOD_NS = 40
+
+
 class VexRiscvSoC(SoCCore):
     def __init__(self, platform, clk, rst, with_mbist=False, test_mode=None,
-                 mbist_start=None):
+                 mbist_start=None, bist_clk=None):
         self.clock_domains.cd_sys = ClockDomain()
         self.comb += [
             self.cd_sys.clk.eq(clk),
             self.cd_sys.rst.eq(rst),
         ]
+        # A March run does not have to happen at the system frequency.  The IHP
+        # macro muxes *its own* clock (`CLK_MUX = A_BIST_CLK` while `A_BIST_EN`),
+        # so the engine, the array and A_DOUT all move to the test clock together
+        # and the read latency is counted in BIST cycles.  Without a test clock
+        # pad the engine stays on `sys`, which is the single-clock design this SoC
+        # used to be.
+        self.mbist_bist_clock_domain = None
+        if with_mbist and bist_clk is not None:
+            self.mbist_bist_clock_domain = "bist"
+            self.clock_domains.cd_bist = ClockDomain()
+            self.comb += [
+                self.cd_bist.clk.eq(bist_clk),
+                # One reset for both domains.  A March run cannot be started
+                # before reset is released, and a reset synchroniser in the BIST
+                # domain is still an open item -- see docs/dft_integration.md.
+                self.cd_bist.rst.eq(rst),
+            ]
         SoCCore.__init__(self, platform, int(50e6),
             cpu_type="vexriscv", cpu_variant=VARIANT,
             integrated_rom_size=0, integrated_sram_size=0,
@@ -49,8 +75,10 @@ class VexRiscvSoC(SoCCore):
         # March C- controllers first: the adapters take their BIST port at
         # construction time, so an adapter built without one would be tied off.
         if with_mbist:
-            self.submodules.mbist_rom = MbistCSR()
-            self.submodules.mbist_ram = MbistCSR()
+            self.submodules.mbist_rom = MbistCSR(
+                bist_clock_domain=self.mbist_bist_clock_domain)
+            self.submodules.mbist_ram = MbistCSR(
+                bist_clock_domain=self.mbist_bist_clock_domain)
 
         self.submodules.rom = WishboneSRAM(
             instance="u_rom", read_only=True, rst=rst,
@@ -68,12 +96,14 @@ class VexRiscvSoC(SoCCore):
                 "mbist_rom": ("rom", self.mbist_rom, self.rom),
                 "mbist_ram": ("ram", self.mbist_ram, self.ram),
             }
+            bist_clock = (self.cd_bist.clk
+                          if self.mbist_bist_clock_domain else self.cd_sys.clk)
             self.comb += [
-                # The controller, the array and the CPU share one clock here: a
-                # separate A_BIST_CLK needs its own clock domain for the
-                # controller, which this SoC does not add (documented gap).
-                self.mbist_rom.bist.clk.eq(self.cd_sys.clk),
-                self.mbist_ram.bist.clk.eq(self.cd_sys.clk),
+                # A_BIST_CLK is the test clock when there is one: the macro muxes
+                # it in while A_BIST_EN is asserted, so the array itself is paced
+                # by this clock during the run.
+                self.mbist_rom.bist.clk.eq(bist_clock),
+                self.mbist_ram.bist.clk.eq(bist_clock),
                 self.mbist_rom.dout.eq(self.rom.dout),
                 self.mbist_ram.dout.eq(self.ram.dout),
             ]
@@ -147,7 +177,14 @@ def _write_mbist_summary(soc, build_dir):
             summary["csrs"].append(f"{name}_{csr}")
     summary["external_start"] = "test_mode & mbist_start" if summary["macros"] else None
     summary["cpu_hold"] = "cpu.reset held while any controller is busy" if summary["macros"] else None
-    summary["bist_clock"] = "sys (no separate test clock in this SoC)"
+    domain = getattr(soc, "mbist_bist_clock_domain", None)
+    summary["bist_clock_domain"] = domain or "sys"
+    summary["bist_clock"] = (
+        "bist_clk pad, March engine and A_BIST_CLK in the bist domain"
+        if domain else "sys (generated without a bist_clk pad)")
+    summary["bist_handshake"] = (
+        "start: sys toggle -> 2FF -> edge in bist; result: done toggle -> 2FF -> "
+        "snapshot of errors/fail/mask in sys" if domain else "none (one clock)")
     path = build_dir / "mbist.json"
     path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return path
@@ -166,20 +203,32 @@ def main():
     with_mbist = os.environ.get("LITEX_TAPEOUT_WITH_MBIST", "0").lower() in (
         "1", "true", "yes")
     if with_mbist:
-        # pads, not firmware: a March run has to be startable before boot
+        # pads, not firmware: a March run has to be startable before boot, and the
+        # test clock has to come from the tester rather than from the PLL
         io += [
             ("test_mode", 0, Pins(1)),
             ("mbist_start", 0, Pins(1)),
+            ("bist_clk", 0, Pins(1)),
         ]
 
     platform = ASICPlatform(io=io, name="vexriscv")
     clk = platform.request("sys_clk")
     rst = platform.request("sys_rst")
     platform.add_period_constraint(clk, 20, name="sys")
+    bist_clk = None
+    if with_mbist:
+        bist_clk = platform.request("bist_clk")
+        platform.add_period_constraint(bist_clk, BIST_CLOCK_PERIOD_NS, name="bist")
+        # The two clocks are unrelated, and the only paths between them are the
+        # MBIST handshake: toggles through two flops.  This is a timing exception,
+        # not CDC evidence -- the evidence is tests/test_mbist_clock_domain.py.
+        platform.add_false_path_constraint(clk, bist_clk)
+        platform.add_false_path_constraint(bist_clk, clk)
     soc = VexRiscvSoC(
         platform, clk, rst, with_mbist=with_mbist,
         test_mode=platform.request("test_mode") if with_mbist else None,
-        mbist_start=platform.request("mbist_start") if with_mbist else None)
+        mbist_start=platform.request("mbist_start") if with_mbist else None,
+        bist_clk=bist_clk)
 
     platform.build(soc, build_dir=str(build_dir), build_name="vexriscv", run=False)
     cpu_file = _prepare_cpu(build_dir)

@@ -1875,3 +1875,128 @@ Error: 2 test vector name(s) ... have no place in the scan chain: 'scan_enable[0
 **两条 flow 共用的那套脚本生成器**上，而不是只落在这个小设计上。SoC 侧的手跑链（
 `build/ihp130/vexriscv/dft` 那套）如果重跑，同样会经过这六个阶段；`-max_chains 4` 的真实分链仍要
 等磁盘（§18.6 ②）。
+
+## 20. MbistCSR 接入：CSR 能启动、第二个时钟域、以及哪一步真的被证明了
+
+§19 之前，MBIST 在 SoC 里的接线（`a9efac3`）就已经在了：两个 `MbistCSR`、两个
+`WishboneSRAM(bist=...)`、CSR 组、CPU hold、`mbist.json`。但那时它有一处自己写在注释里的
+缺口，和一处没有证据的地方：
+
+| 缺口 | 这一轮的处理 |
+|---|---|
+| `A_BIST_CLK` 等于 `sys_clk`，注释写的是 "documented gap" | `bist_clk` pad + `cd_bist`；March 引擎、阵列、`A_DOUT` 一起搬到测试时钟 |
+| 没有"CSR 启动一次真实 March 运行并读回结果"的仿真 | `sim/sram/test_sram_mbist_csr.py`：**真的 IHP 模型 + 真的 CSR 写通路 + 两个不整除的时钟** |
+
+为什么这件事值得单独做，而不是改一句注释：IHP 宏自己会切时钟
+
+```
+assign CLK_MUX = (A_BIST_EN==1'b1) ? A_BIST_CLK : A_CLK;
+```
+
+也就是说 `A_BIST_EN` 一拉高，**整个宏（包括 `A_DOUT` 的寄存器）就换到 `A_BIST_CLK` 上**。
+所以"控制器的读延迟按 BIST 周期算"不是风格选择，而是宏的语义；反过来，控制器留在 `sys` 上、
+把 `A_BIST_CLK` 接成另一个频率，只是把一个错误藏起来。
+
+### 20.1 两个域之间只过事件，不过电平
+
+`MbistCSR(bist_clock_domain="bist")` 时：
+
+* sys 侧留 `start_toggle`（每次启动翻转一次）、`done_sync`/`done_sync_prev`（收另一边的事件）、
+  `run_active`（进行中标志）、`done_sticky`，以及四个快照寄存器；
+* bist 侧留引擎本身，加 `start_sync`/`start_sync_prev`（收启动事件）、`done_toggle`（发完成事件）、
+  以及**首次失败掩码的锁存**。
+
+电平不能用的理由是具体的：一次启动在 sys 侧只有一个周期宽，被慢 3.7 倍的时钟采样时，
+要么一次看不到（周期太长），要么在 FSM 已经离开 DONE 之后又被看一次（如果接收侧直接用电平）；
+而完成信号本来就只有**一个 BIST 周期**宽。翻转一次的事件无论哪一边更慢都恰好被看到一次，
+接收侧再从边沿重新生成**自己域宽度**的脉冲——这就是 LiteX 在两个无关时钟之间传脉冲的做法。
+
+`cpu_hold` 因此不再引用 `ctrl.busy`（那在 bist 域），而是引用 sys 侧的 `run_active`：
+一个 11N+2 周期宽的电平跨域同步，是这个设计最容易埋进去的 bug，而它只在综合后
+两条时序路径"碰巧"对上时才失败。
+
+### 20.2 migen 的一个陷阱：`ClockDomainsRenamer` 只改一层 fragment
+
+第一版想的是 `ClockDomainsRenamer({"sys": "bist"})(MarchCController(...))`。它不成立：
+`rename_clock_domain()` 只重写**一个** fragment 的 `sync` 字典，而 `migen.genlib.fsm.FSM`
+把 `state <= next_state` 注册在**它自己的** fragment 里。结果是引擎的寄存器去了 bist 域，
+**状态机留在了 sys 域**——综合能过、端口能对、仿真在单时钟下也能过。
+
+现在的写法是把两种东西分别处理：控制器自己的语句用 `getattr(self.sync, clock_domain)`，
+FSM 则换**类**（`ClockDomainsRenamer({"sys": cd})(FSM)`），因为类的一层就是它自己的全部。
+`tests/test_mbist_clock_domain.py` 把这件事变成断言：展开网表，按 `always @(posedge ...)`
+切块，直接检查每个寄存器落在哪个时钟上，并且 sys 域里**只许**有握手寄存器——
+不是"应该有"，是"有别的就失败"。
+
+### 20.3 结果总线为什么要在完成时快照一次
+
+`errors`(16 bit)、`fail`(13 bit)、`fail_bits`(32 bit) 都是多比特。逐位打两拍是错的
+（同一次变化的不同位会在不同周期到），正确做法是**在事件上整块复制一次**。所以：
+
+* bist 域里锁存"首次失败的位掩码"（那个 strobe 只有一周期，必须在那里锁）；
+* `run_done` 到达 sys 域时，把 `failed`/`errors`/`fail`/掩码一次性拷进 sys 侧寄存器；
+* CSR 读的永远是 sys 域的快照。
+
+代价是"跑到一半读 CSR 读到的是上一轮的值"——这是**故意**的：跑到一半时 CPU 被 held，
+本来就读不到；而一个能在中途读到半新半旧数值的接口，是更糟的选择。
+
+### 20.4 SoC 侧：pad、域、约束
+
+`examples/gen_vexriscv_soc.py`（`LITEX_TAPEOUT_WITH_MBIST=1`）现在加 `bist_clk` pad、
+`self.clock_domains.cd_bist`、`A_BIST_CLK = cd_bist.clk`，并在 SDC 里写：
+
+```
+create_clock -name sys  -period 20.000 [get_ports {sys_clk}]
+create_clock -name bist -period 40.000 [get_ports {bist_clk}]
+set_false_path -from [get_clocks {bist}] -to [get_clocks {sys}]
+set_false_path -from [get_clocks {sys}]  -to [get_clocks {bist}]
+```
+
+三个说明：
+
+* 40 ns 是**占位**（25 MHz）。真实值来自 ATE/JTAG 接口契约：慢时钟费测试时间，快时钟费
+  shift power 和 IR drop。
+* `set_false_path` **两个方向都要写**（它不对称），而它本身**不是 CDC 证据**——SDC 生成器
+  在文件末尾照旧写着这句话。证据是 §20.5 的仿真。
+* `mbist.json` 里 `bist_clock_domain=bist`、`bist_clock`、`bist_handshake` 三个字段记录实际
+  接线，判断依据是**生成时**有没有 pad，不是配置文件里写了什么。
+
+### 20.5 三层证据，各证明一件事
+
+| 文件 | 规模 | 证明了什么 |
+|---|---|---|
+| `tests/test_mbist_clock_domain.py` | 10 条，0.9 s | 跨域握手在 migen 仿真里成立（stub 存储，同宏时序）；网表里每个寄存器落在哪个时钟上；单时钟路径不回归 |
+| `sim/sram/test_sram_mbist_csr.py` | 3 条，16 s | **官方 IHP 模型**上：CSR 写通路启动 March C-、两时钟不整除、阵列交还、模式残留（全 0）、第二次运行能重新触发、故障钩子的位掩码跨域 |
+| `tests/test_vexriscv_mbist_soc.py` | 11 条，14 s | VexRiscv SoC 上：`A_BIST_CLK` 追到 `bist_clk` pad、引擎寄存器在测试时钟域、CPU hold 用握手标志、SDC 两条 false_path、yosys 无 undriven |
+
+实测数字（`--only mbist_csr`，sys 10 ns / bist 37 ns）：
+
+| 项 | 值 |
+|---|---|
+| 一次完整 March C- | 11266 个 BIST 周期 = **41689 个 sys 周期** |
+| 若跑在 sys 上应该是 | 11266 个 sys 周期（断言的下界是 11266×37/10 = 41684） |
+| 干净运行 | `done=1 failed=0 errors=0 fail_bits=0 busy=0`；`A_BIST_EN` 高 41677 个周期后拉低 |
+| 故障注入（地址 2，翻转 bit0） | `failed=1 errors=5 fail=0x402=1026 fail_bits=1` |
+| 交还后功能读 | 之前写进 0x10 的 `0xDEADBEEF` 被 March 的最后一个写相位清零 |
+
+第二条断言是这一节里最有价值的一条：**如果引擎还在 sys 域，它会用 11266 个周期跑完，
+测试立刻失败**。这不是"看起来跑通了"，是把"跑在哪个时钟上"变成了可测的量。
+
+### 20.6 仍未证明的事
+
+- **时钟切换不是 glitch-free 的。** 宏内部是 `assign CLK_MUX = EN ? BIST_CLK : CLK`，一个纯
+  mux。`A_BIST_EN` 只在 FSM 处于 IDLE 时变化（而且 CPU 已 hold、功能口上没有在途事务），
+  但"没有在途事务"不等于"mux 切换不会产生窄脉冲"。真芯片需要一个带同步的时钟 mux。
+- **bist 域没有独立的 reset synchroniser。** `cd_bist.rst` 直接来自 `sys_rst` pad，释放沿相对
+  测试时钟是异步的。MBIST 从静止状态进入，实际风险低，但这必须在 at-speed 测试模式之前解决。
+- **bist 域没有做过 STA，也没有 at-speed。** 只有一条占位周期约束和两条 false_path；
+  March 的 capture 时序、`A_DOUT` 到比较器的路径都还没有报告。
+  2FF 同步器的 MTBF 也没有算。
+- **CSR 读写只到 `wr_stb` 一级。** harness 里没有 CSR bank，用的是 `finalize()` + 直接驱动
+  `wr_stb`/`wr_data`（地址译码以外的全部路径）。SoC 上"真的 CPU 写这个寄存器"仍只有结构测试
+  （寄存器被 `CSRStorage` 的写分支驱动、CSR 出现在 `mbist.json`），没有 firmware 级证据。
+- **阵列交还后不检查内容以外的东西。** 只验了一个字被清零，没有做全阵列比对；March C- 的
+  最后一个写相位写 0，所以"全 0"是可用但不强的判据。
+- **`storage` 留在 1 时 CPU 一直被 held。** 这是原来的语义（start 是请求，不是脉冲），
+  仿真里也是这么用的（第二次运行先写 0）；但它意味着固件忘了清这个位就会挂住 CPU，
+  应该在下一次修订里改成"启动后自动清零"或在 CSR 描述里写清楚。

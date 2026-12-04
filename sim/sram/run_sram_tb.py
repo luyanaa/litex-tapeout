@@ -7,9 +7,13 @@ Usage (from the repo root, inside the project venv):
     .venv/bin/python sim/sram/run_sram_tb.py --only soc --random 500
 
 Builds and runs, with Icarus Verilog:
-  rw   single SRAM harness, read-write  -> test_wishbone_sram.py
-  ro   single SRAM harness, read-only   -> test_wishbone_sram.py
-  soc  LiteX wishbone.Decoder harness   -> test_wishbone_decoder.py
+  rw        single SRAM harness, read-write   -> test_wishbone_sram.py
+  ro        single SRAM harness, read-only    -> test_wishbone_sram.py
+  soc       LiteX wishbone.Decoder harness    -> test_wishbone_decoder.py
+  bist      the macro's own BIST port         -> test_sram_bist.py
+  mbist     the March C- controller           -> test_sram_mbist.py
+  mbist_csr the same, started from the CSRs   -> test_sram_mbist_csr.py
+              and clocked by a second clock
 
 The SRAM macros come from the official IHP behavioral model
 (``RM_IHPSG13_1P_1024x32_c2_bm_bist`` compiled with ``FUNCTIONAL``), taken
@@ -73,6 +77,9 @@ SIMS = {
              "test_module": "test_sram_bist", "env": {}},
     "mbist": {"kind": "mbist", "read_only": False, "toplevel": "mbist_harness",
               "test_module": "test_sram_mbist", "env": {}},
+    "mbist_csr": {"kind": "mbist_csr", "read_only": False,
+                  "toplevel": "mbist_csr_harness",
+                  "test_module": "test_sram_mbist_csr", "env": {}},
     "soc": {"kind": "soc", "read_only": False, "toplevel": "soc_harness",
             "test_module": "test_wishbone_decoder", "env": {}},
 }

@@ -52,6 +52,7 @@ fabricated.
 """
 
 from migen import Cat, Case, Constant, FSM, If, Module, Mux, NextState, Signal
+from migen.fhdl.decorators import ClockDomainsRenamer
 
 from litex.soc.interconnect.csr import AutoCSR, CSRStatus, CSRStorage
 
@@ -107,13 +108,40 @@ def run_cycles(words):
     return words * per_word + 2
 
 
-class MarchCController(Module):
-    """March C- engine for one SRAM macro behind :class:`BistPorts`."""
+def _fsm_class(clock_domain):
+    """``FSM``, moved to ``clock_domain`` unless that is the default one.
 
-    def __init__(self, words=1024, fault_inject=True):
+    A ``ClockDomainsRenamer`` around a *module* only rewrites that module's own
+    fragment, and migen's ``FSM`` registers its state in a fragment of its own,
+    so the class is what has to be renamed.  Verified by elaborating the
+    controller into a netlist and looking for the state register; see
+    ``tests/test_mbist_clock_domain.py``.
+    """
+
+    if clock_domain == "sys":
+        return FSM
+    return ClockDomainsRenamer({"sys": clock_domain})(FSM)
+
+
+class MarchCController(Module):
+    """March C- engine for one SRAM macro behind :class:`BistPorts`.
+
+    ``clock_domain`` says which clock the engine runs on.  The IHP macro muxes
+    *its own* clock (``CLK_MUX = A_BIST_CLK`` while ``A_BIST_EN``), so a March run
+    may be clocked by a test clock that has nothing to do with the system clock;
+    the comparator's one-cycle read latency is then counted in BIST cycles, which
+    is what makes the cycle budget below independent of the system frequency.
+    """
+
+    def __init__(self, words=1024, fault_inject=True, clock_domain="sys"):
         if not 1 < words <= (1 << ADDR_WIDTH):
             raise ValueError(f"words must be in 2..{1 << ADDR_WIDTH}, got {words}")
         self.words = words
+        self.clock_domain = clock_domain
+        # everything below registers in this domain; `self.sync` is only the
+        # spelling for the default one
+        sync = getattr(self.sync, clock_domain)
+
         self.bist = BistPorts()
         self.dout = Signal(WIDTH, name="mbist_dout")  # A_DOUT, one cycle after a read
         self.start = Signal(name="mbist_start")
@@ -175,7 +203,7 @@ class MarchCController(Module):
         else:
             self.comb += expected.eq(expect)
 
-        self.submodules.fsm = fsm = FSM(reset_state="IDLE")
+        self.submodules.fsm = fsm = _fsm_class(clock_domain)(reset_state="IDLE")
         write_now = Signal()
         advance = Signal()
         finish = Signal()
@@ -206,7 +234,7 @@ class MarchCController(Module):
         # Registers live in one place: the FSM only sequences.  Everything here
         # is registered, so neither the address nor the phase can feed back
         # combinationally into the comparison that decides the next one.
-        self.sync += [
+        sync += [
             If(fsm.ongoing("IDLE") & self.start,
                phase.eq(0),
                addr.eq(0),
@@ -292,13 +320,27 @@ class MbistCSR(Module, AutoCSR):
     ``done`` is latched here.  The controller's own done is one cycle wide by
     design (the FSM leaves DONE as soon as it can), and software polling a CSR
     would never see it.
+
+    ``bist_clock_domain`` splits the two clocks a manufactured test mode has: the
+    CSR bank stays on ``sys``, the March engine moves to the named domain, and
+    the two talk over toggles instead of levels (a level held for 11N cycles is
+    sampled a whole number of times only if the periods happen to line up).  The
+    start path is one toggle per start event, edge-detected after two flops in the
+    BIST domain, exactly like LiteX crosses a pulse between two unrelated clocks.
+    The result path is the same in reverse: the aggregate counters are copied into
+    ``sys`` once, when the run's completion toggle arrives, because a multi-bit
+    bus cannot be synchronised bit by bit.  ``None`` (the default) keeps the whole
+    thing in one domain and is what a design without a test clock gets.
     """
 
-    def __init__(self, words=1024, with_fault_inject=False):
+    def __init__(self, words=1024, with_fault_inject=False,
+                 bist_clock_domain=None):
+        self.bist_clock_domain = bist_clock_domain
+        domain = "sys" if bist_clock_domain is None else bist_clock_domain
         # submodule, not a plain attribute: the controller's combinational
         # drives of the BIST port only reach the netlist when migen collects it
         self.submodules.ctrl = MarchCController(
-            words=words, fault_inject=with_fault_inject)
+            words=words, fault_inject=with_fault_inject, clock_domain=domain)
         self.bist = self.ctrl.bist
         self.dout = self.ctrl.dout
         # a BIRA analyzer sits beside the CSR bank, not inside it: the stream is
@@ -326,38 +368,117 @@ class MbistCSR(Module, AutoCSR):
             "failure of the run and cleared by the next start, so software sees it "
             "after the run instead of having to catch the cycle it happened"))
 
-        prev_csr = Signal()
-        prev_pin = Signal()
-        done_sticky = Signal()
-        fail_bits = Signal(WIDTH)
+        # named, because the clock each of these lives on is part of the
+        # contract and a test reads it back out of the netlist
+        prev_csr = Signal(name="mbist_start_csr_prev")
+        prev_pin = Signal(name="mbist_start_pin_prev")
+        done_sticky = Signal(name="mbist_done_sticky")
+        fail_bits = Signal(WIDTH, name="mbist_fail_bits_latched")
+        start_req = Signal(name="mbist_start_req")
         self.sync += [
             prev_csr.eq(self._start.storage),
             prev_pin.eq(self.external_start),
-            If(self.ctrl.busy,
-               done_sticky.eq(0),
-               ).Elif(self.ctrl.done,
-                     done_sticky.eq(1),
-                     ),
-            # the first failure of a run, taken from the same strobe the analyzer
-            # sees; `ctrl.failed` is one run behind by a cycle, which is what makes
-            # this the *first* one
+        ]
+        # an edge, not a level: the controller needs a pulse so it can leave DONE
+        # on its own, and a start pin held high must not start a second run
+        self.comb += start_req.eq((self._start.storage & ~prev_csr)
+                                  | (self.external_start & ~prev_pin))
+
+        if bist_clock_domain is None:
+            self.sync += [
+                If(self.ctrl.busy,
+                   done_sticky.eq(0),
+                   ).Elif(self.ctrl.done,
+                         done_sticky.eq(1),
+                         ),
+                # the first failure of a run, taken from the same strobe the
+                # analyzer sees; `ctrl.failed` is one run behind by a cycle, which
+                # is what makes this the *first* one
+                If(self.ctrl.start,
+                   fail_bits.eq(0),
+                   ).Elif(self.ctrl.fail_valid & ~self.ctrl.failed,
+                         fail_bits.eq(self.ctrl.fail_bitmask),
+                         ),
+            ]
+            self.comb += [
+                self.ctrl.start.eq(start_req),
+                self.cpu_hold.eq(self.ctrl.busy | self.external_start
+                                 | self._start.storage),
+                self._status.status.eq(Cat(done_sticky, self.ctrl.failed,
+                                           self.ctrl.busy)),
+                self._errors.status.eq(self.ctrl.errors),
+                self._fail.status.eq(Cat(self.ctrl.first_fail_addr,
+                                         self.ctrl.first_fail_phase)),
+                self._fail_bits.status.eq(fail_bits),
+            ]
+            return
+
+        # ---- two clock domains ------------------------------------------------
+        sync_bist = getattr(self.sync, bist_clock_domain)
+
+        start_toggle = Signal(name="mbist_start_toggle")
+        start_sync = Signal(name="mbist_start_sync")
+        start_sync_prev = Signal(name="mbist_start_sync_prev")
+        self.sync += If(start_req, start_toggle.eq(~start_toggle))
+        sync_bist += [
+            start_sync.eq(start_toggle),
+            start_sync_prev.eq(start_sync),
+        ]
+
+        done_toggle = Signal(name="mbist_done_toggle")
+        done_sync = Signal(name="mbist_done_sync")
+        done_sync_prev = Signal(name="mbist_done_sync_prev")
+        sync_bist += If(self.ctrl.done, done_toggle.eq(~done_toggle))
+        self.sync += [
+            done_sync.eq(done_toggle),
+            done_sync_prev.eq(done_sync),
+        ]
+        run_done = Signal(name="mbist_run_done")
+        self.comb += run_done.eq(done_sync ^ done_sync_prev)
+
+        # The CSR side keeps its own run-in-progress flag instead of
+        # synchronising the controller's `busy` level: it is set by the event that
+        # starts the run and cleared by the event that ends it, so it is never
+        # sampled halfway through a handshake.
+        run_active = Signal(name="mbist_run_active")
+        self.sync += If(start_req,
+                        run_active.eq(1),
+                        done_sticky.eq(0),
+                        ).Elif(run_done,
+                              run_active.eq(0),
+                              done_sticky.eq(1),
+                              )
+
+        # The first failing mask is latched where the comparison happens -- it has
+        # to be, the strobe lasts one cycle -- and everything the CSR bank reports
+        # is copied over once, when the run is known to be over.
+        failed_snapshot = Signal(name="mbist_failed_csr")
+        errors_snapshot = Signal(16, name="mbist_errors_csr")
+        fail_snapshot = Signal(ADDR_WIDTH + 3, name="mbist_fail_csr")
+        fail_bits_snapshot = Signal(WIDTH, name="mbist_fail_bits_csr")
+        sync_bist += [
             If(self.ctrl.start,
                fail_bits.eq(0),
                ).Elif(self.ctrl.fail_valid & ~self.ctrl.failed,
                      fail_bits.eq(self.ctrl.fail_bitmask),
                      ),
         ]
+        self.sync += If(run_done,
+                        failed_snapshot.eq(self.ctrl.failed),
+                        errors_snapshot.eq(self.ctrl.errors),
+                        fail_snapshot.eq(Cat(self.ctrl.first_fail_addr,
+                                             self.ctrl.first_fail_phase)),
+                        fail_bits_snapshot.eq(fail_bits),
+                        )
+
         self.comb += [
-            # edge-triggered from either source; the controller needs the
-            # assertion to be a pulse so it can leave DONE on its own
-            self.ctrl.start.eq((self._start.storage & ~prev_csr)
-                               | (self.external_start & ~prev_pin)),
-            self.cpu_hold.eq(self.ctrl.busy | self.external_start
+            # recomputing the pulse in the BIST domain keeps its width that
+            # domain's, whatever the system period is
+            self.ctrl.start.eq(start_sync ^ start_sync_prev),
+            self.cpu_hold.eq(run_active | self.external_start
                              | self._start.storage),
-            self._status.status.eq(Cat(done_sticky, self.ctrl.failed,
-                                       self.ctrl.busy)),
-            self._errors.status.eq(self.ctrl.errors),
-            self._fail.status.eq(Cat(self.ctrl.first_fail_addr,
-                                     self.ctrl.first_fail_phase)),
-            self._fail_bits.status.eq(fail_bits),
+            self._status.status.eq(Cat(done_sticky, failed_snapshot, run_active)),
+            self._errors.status.eq(errors_snapshot),
+            self._fail.status.eq(fail_snapshot),
+            self._fail_bits.status.eq(fail_bits_snapshot),
         ]
