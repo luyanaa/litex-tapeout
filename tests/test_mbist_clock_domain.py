@@ -177,6 +177,7 @@ def test_the_state_machine_is_not_left_behind_in_the_system_domain():
         "mbist_done_sync", "mbist_done_sync_prev", "mbist_start_ack_sync",
         "mbist_start_ack_prev", "mbist_start_reject_sync",
         "mbist_start_reject_prev", "mbist_start_rejected",
+        "mbist_stale_run",
         "mbist_start_timeout", "mbist_timeout_count", "mbist_abort_sync",
         "mbist_timeout_release", "mbist_timeout_release_count",
         "mbist_abort_sync_prev", "mbist_abort_ack_sync", "mbist_abort_ack_prev",
@@ -452,6 +453,18 @@ def test_a_stopped_test_clock_still_releases_the_cpu():
         seen["done"] = bool(status & 1)
         seen["hold"] = yield dut.csr.cpu_hold
         seen["req"] = yield dut.csr.bist.req
+        # A new start while the old BIST side has not acknowledged the abort
+        # must be refused, not queued behind an unknown FSM state.
+        yield dut.csr._start.storage.eq(0)
+        yield
+        yield dut.csr._start.storage.eq(1)
+        yield
+        yield dut.csr._start.storage.eq(0)
+        yield
+        status = yield dut.csr._status.status
+        seen["retry_rejected"] = bool(status & 8)
+        seen["retry_hold"] = yield dut.csr.cpu_hold
+        seen["retry_req"] = yield dut.csr.bist.req
         raise _Done(seen)
 
     def wrapped():
@@ -466,6 +479,8 @@ def test_a_stopped_test_clock_still_releases_the_cpu():
     assert not seen["done"], "a timed-out run must not report done"
     assert seen["hold"] == 0, "the CPU is still held by a clock that never ticked"
     assert seen["req"] == 0, "the BIST request was not withdrawn"
+    assert seen["retry_rejected"], "a new start was accepted while the old run was stale"
+    assert seen["retry_hold"] == 0 and seen["retry_req"] == 0
 
 
 def test_test_session_holds_the_cpu_without_a_run():

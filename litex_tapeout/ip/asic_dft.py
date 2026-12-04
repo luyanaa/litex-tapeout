@@ -157,6 +157,7 @@ class ASICDftEndpoint(Module):
             stages += [Signal(name=f"dft_{name}_sync")]
             for signal in stages:
                 signal.attr.add("async_reg")
+                signal.attr.add("keep")
             self.sync += [stages[0].eq(source), stages[1].eq(stages[0])]
             meta[name] = stages[-1]
         self.comb += [

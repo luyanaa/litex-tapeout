@@ -70,7 +70,7 @@ class VexRiscvDftSoCTest(unittest.TestCase):
             self.assertIn("test_mode_sync", assignment.group(1),
                           "the MBIST session must use the endpoint's 2FF output")
 
-    def test_the_endpoint_is_a_real_test_controller_not_just_a_budget(self):
+    def test_the_endpoint_is_wired_into_the_soc(self):
         # scan_enable is synchronised and kept, and the reset is a separate
         # output; that is the part that keeps a shift from clearing the chain
         self.assertIn("dft_scan_enable_sync", self.verilog)

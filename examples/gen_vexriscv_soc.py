@@ -103,6 +103,7 @@ class VexRiscvSoC(SoCCore):
             self.test_mode_sync = Signal(name="test_mode_sync")
             for signal in (self.test_mode_meta, self.test_mode_sync):
                 signal.attr.add("async_reg")
+                signal.attr.add("keep")
             self.sync += [
                 self.test_mode_meta.eq(test_mode),
                 self.test_mode_sync.eq(self.test_mode_meta),
@@ -113,6 +114,7 @@ class VexRiscvSoC(SoCCore):
             mbist_start_sync = Signal(name="mbist_start_sync")
             for signal in (self.mbist_start_meta, mbist_start_sync):
                 signal.attr.add("async_reg")
+                signal.attr.add("keep")
             self.sync += [
                 self.mbist_start_meta.eq(mbist_start),
                 mbist_start_sync.eq(self.mbist_start_meta),

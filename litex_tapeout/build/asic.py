@@ -27,8 +27,8 @@ module litex_tapeout_reset_sync (
     input  wire arst,
     output wire rst
 );
-    (* async_reg = "true" *) reg meta;
-    (* async_reg = "true" *) reg sync;
+    (* async_reg = "true", keep = "true" *) reg meta;
+    (* async_reg = "true", keep = "true" *) reg sync;
     always @(posedge clk or posedge arst) begin
         if (arst) begin
             meta <= 1'b1;

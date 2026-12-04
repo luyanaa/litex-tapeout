@@ -335,12 +335,12 @@ class MbistCSR(Module, AutoCSR):
     would never see it.
 
     ``bist_clock_domain`` splits the two clocks a manufactured test mode has: the
-    CSR bank stays on ``sys``, the March engine moves to the named domain, and
-    the two talk over toggles instead of levels (a level held for 11N cycles is
-    sampled a whole number of times only if the periods happen to line up).  The
-    start path is one toggle per start event, edge-detected after two flops in the
-    BIST domain, exactly like LiteX crosses a pulse between two unrelated clocks.
-    The result path is the same in reverse: the aggregate counters are copied into
+    CSR bank stays on ``sys``, the March engine moves to the named domain.  The
+    start path is a request level held until the BIST side answers with
+    accept/reject; both answers are edge-detected after two flops in ``sys``.
+    (An earlier design used one toggle per start; a second request during a run
+    could cancel the first before the receiver sampled it, so that is gone.)
+    The result path stays a toggle: the aggregate counters are copied into
     ``sys`` once, when the run's completion toggle arrives, because a multi-bit
     bus cannot be synchronised bit by bit.  ``None`` (the default) keeps the whole
     thing in one domain and is what a design without a test clock gets.
@@ -480,6 +480,7 @@ class MbistCSR(Module, AutoCSR):
                        start_ack_prev, start_reject_sync, start_reject_prev,
                        grant_sync, grant_sync_prev):
             signal.attr.add("async_reg")
+            signal.attr.add("keep")
         sync_bist += [
             start_sync.eq(start_level),
             start_sync_prev.eq(start_sync),
@@ -511,6 +512,7 @@ class MbistCSR(Module, AutoCSR):
         done_sync_prev = Signal(name="mbist_done_sync_prev")
         for signal in (done_sync, done_sync_prev):
             signal.attr.add("async_reg")
+            signal.attr.add("keep")
         sync_bist += If(self.ctrl.done, done_toggle.eq(~done_toggle))
         self.sync += [
             done_sync.eq(done_toggle),
@@ -538,6 +540,7 @@ class MbistCSR(Module, AutoCSR):
         for signal in (abort_sync, abort_sync_prev, abort_ack_sync,
                        abort_ack_prev):
             signal.attr.add("async_reg")
+            signal.attr.add("keep")
         sync_bist += [
             abort_sync.eq(start_timeout),
             abort_sync_prev.eq(abort_sync),
@@ -557,6 +560,10 @@ class MbistCSR(Module, AutoCSR):
         # sampled halfway through a handshake.
         run_active = Signal(name="mbist_run_active")
         start_rejected = Signal(name="mbist_start_rejected")
+        #: set when sys had to release without an abort acknowledge.  A new run
+        #: is refused until the old BIST side actually answers, so a late done
+        #: from the abandoned run cannot be mistaken for the new run's result.
+        stale_run = Signal(name="mbist_stale_run")
         self.comb += [
             self.bist.req.eq(run_active),
             self.ctrl.start.eq(start_fire),
@@ -572,7 +579,7 @@ class MbistCSR(Module, AutoCSR):
         ]
         self.sync += [
             If(start_req,
-               If(run_active | start_level,
+               If(run_active | start_level | stale_run,
                   start_rejected.eq(1),
                   ).Else(
                   start_level.eq(1),
@@ -583,6 +590,7 @@ class MbistCSR(Module, AutoCSR):
                   timeout_count.eq(0),
                   timeout_release.eq(0),
                   release_count.eq(0),
+                  stale_run.eq(0),
                   ),
                ).Elif(ack_event,
                      start_level.eq(0),
@@ -593,9 +601,11 @@ class MbistCSR(Module, AutoCSR):
                            ).Elif(abort_event,
                                  start_level.eq(0),
                                  run_active.eq(0),
+                                 stale_run.eq(0),
                                  ).Elif(timeout_release,
                                        start_level.eq(0),
                                        run_active.eq(0),
+                                       stale_run.eq(1),
                                        ).Elif(run_done & run_active,
                                              run_active.eq(0),
                                              done_sticky.eq(1),

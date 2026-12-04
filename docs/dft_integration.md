@@ -2066,8 +2066,8 @@ sys 侧只在 `run_active == 0` 且没有未完成的 `start_level` 时发新请
 ### 21.3 reset / pad / timeout
 
 * `cd_bist.rst` 由 `AsyncResetSynchronizer` 驱动，`ASICPlatform` 把它 lower 成
-  `litex_tapeout_reset_sync`（异步置位、两级同步释放，`async_reg` 属性）。测试时钟停住时，
-  reset 仍然可以异步拉高。
+  `litex_tapeout_reset_sync`（异步置位、两级同步释放，`async_reg` + `keep` 属性）。测试时钟
+  停住时，reset 仍然可以异步拉高。
 * `test_mode`/`mbist_start` 在 SoC 侧各有一组 2FF（`async_reg`），之后才参与
   `external_start` 和 `TEST_SESSION`；DFT endpoint 自带 `test_mode`/`test_reset`/
   `scan_enable` 的 2FF。
@@ -2075,8 +2075,9 @@ sys 侧只在 `run_active == 0` 且没有未完成的 `start_level` 时发新请
   BIST 时钟恢复后 FSM 回 IDLE、`A_BIST_EN` 拉低、`abort_ack` 回 sys，CPU 才释放。如果测试
   时钟**永远不回来**，sys 在超时后再等 256 个周期就主动撤掉 `bist.req`：`grant` 随之下拉，
   `A_BIST_EN/MEN/WEN/REN` 全部被门控为 0，CPU 也释放；BIST FSM 仍停在原状态，等时钟恢复后
-  再由 abort 送回 IDLE。测试里用 200 ns 的 BIST 周期验证 `timeout=1, done=0, hold=0`，并用
-  完全不驱动 BIST 时钟的用例验证最后这条强制释放路径。
+  再由 abort 送回 IDLE。强制释放会置 `stale_run`，在旧 BIST 侧给出 abort ack 之前拒绝新的
+  start，避免把旧运行的迟到 `done` 当成新运行的结果。测试里用 200 ns 的 BIST 周期验证
+  `timeout=1, done=0, hold=0`，并用完全不驱动 BIST 时钟的用例验证最后这条强制释放路径。
 
 ### 21.4 SRAM ownership
 
@@ -2084,8 +2085,8 @@ sys 侧只在 `run_active == 0` 且没有未完成的 `start_level` 时发新请
 只在功能桥没有 pending、也没有 CYC/STB 时拉 `grant`。`A_BIST_EN` 及整组 `A_BIST_MEN/WEN/REN`
 都被 `grant` 门控，功能口：
 
-* `accepted` 被 `req`/`grant` 挡住；
-* `response_valid` 被 `grant` 挡住，BIST 期间不回 ACK，也不回 ERR；
+* `accepted` 被 `req`/`grant`（以及控制器的 `en`）挡住；
+* `response_valid` 被同一个 lockout 挡住，BIST 期间不回 ACK，也不回 ERR；
 * 已经接受的 functional 事务允许完成，grant 等它完成后再拉高。
 
 `sim/sram/test_sram_bist.py` 的 `bist_excludes_functional_access` 现在要求 master 在 BIST

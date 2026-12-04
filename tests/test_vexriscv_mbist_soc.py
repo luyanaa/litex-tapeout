@@ -248,7 +248,8 @@ class VexRiscvMbistSoCTest(unittest.TestCase):
     def test_the_summary_and_the_sdc_describe_the_test_clock(self):
         self.assertEqual(self.summary["bist_clock_domain"], "bist")
         self.assertIn("bist_clk", self.summary["bist_clock"])
-        self.assertIn("toggle", self.summary["bist_handshake"])
+        self.assertIn("request level", self.summary["bist_handshake"])
+        self.assertIn("accept/reject", self.summary["bist_handshake"])
         sdc = (self.build_dir / "vexriscv.sdc").read_text(encoding="utf-8")
         self.assertIn("create_clock -name bist -period 40.000", sdc)
         # A blanket bidirectional false path is not CDC evidence.  The SoC

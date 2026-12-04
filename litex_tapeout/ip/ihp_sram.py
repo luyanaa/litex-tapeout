@@ -135,7 +135,11 @@ class WishboneSRAM(Module):
         elif bist_handshake:
             bist_req = bist.req
             bist_grant = bist.grant
-            bist_lockout = bist.grant
+            # `en` is the controller's own ownership level; `grant` is the
+            # wrapper's permission.  Lock the functional port on either one, so
+            # a controller that raises `en` before the request/grant sequence
+            # completes still cannot get a functional ACK.
+            bist_lockout = bist.en | bist.grant
         else:
             bist_req = Constant(0)
             bist_grant = Constant(1)
