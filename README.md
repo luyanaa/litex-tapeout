@@ -15,6 +15,17 @@ python examples/sim_min_soc.py
 
 `examples/sim_min_soc.py` elaborates a CPU-less SoC, builds it with Verilator, and exits through `$finish`.
 
+## Dependencies
+
+External sources are pinned git submodules under `deps/` (LiteX, LibreLane,
+difetto, LiteSPI, autoMBIST, the bandgap IP).  `deps/DFFRAM` is the standard-cell
+RAM/register-file compiler (fork `luyanaa/DFFRAM`, tag `2025.11.10`, commit
+`ba52684`): it builds RAM macros from DFF/latch cells and is vendored for the
+memory work, but it is **not on any flow path yet** -- the fork has no
+SG13CMOS5L platform, and no code here reads it.  The submodule is the first
+step; adding the platform and wiring the compiler into `litex_tapeout` is
+separate work.
+
 ## ASIC backend
 
 `ASICPlatform` sets `regs_init=False`, preserves explicit reset assignments, writes clock and false-path SDC, and replaces generated `$readmemh` blocks with a memory-init manifest. The `.init` files remain simulation artifacts; loading them into an ASIC ROM or SRAM macro is a separate flow step.
