@@ -82,7 +82,7 @@ class VexRiscvMbistSoCTest(unittest.TestCase):
                 self.assertNotIn(ports[port], ("1'd0", "0", "1'b0"),
                                  f"{instance}.{port} is tied off: "
                                  f"{ports[port]}")
-                self.assertTrue(ports[port].startswith(controller),
+                self.assertTrue(controller in ports[port],
                                 f"{instance}.{port} is {ports[port]}, "
                                 f"expected a {controller}* signal")
 
@@ -155,12 +155,19 @@ class VexRiscvMbistSoCTest(unittest.TestCase):
     # named `mbist_*` inside `MbistCSR`, so the instance adds a second prefix.
     # The sending side of each direction sits with the domain that owns the event.
     SYSTEM_HANDSHAKE = ("mbist_run_active", "mbist_done_sticky",
-                        "mbist_start_toggle", "mbist_done_sync",
-                        "mbist_done_sync_prev", "mbist_errors_csr",
-                        "mbist_fail_csr", "mbist_fail_bits_csr",
-                        "mbist_failed_csr")
+                        "mbist_start_level", "mbist_start_ack_sync",
+                        "mbist_start_ack_prev", "mbist_start_reject_sync",
+                        "mbist_start_reject_prev", "mbist_start_rejected",
+                        "mbist_start_timeout", "mbist_timeout_count",
+                        "mbist_abort_ack_sync", "mbist_abort_ack_prev",
+                        "mbist_done_sync", "mbist_done_sync_prev",
+                        "mbist_errors_csr", "mbist_fail_csr",
+                        "mbist_fail_bits_csr", "mbist_failed_csr")
     BIST_HANDSHAKE = ("mbist_start_sync", "mbist_start_sync_prev",
-                      "mbist_done_toggle")
+                      "mbist_start_seen", "mbist_start_ack",
+                      "mbist_start_reject", "mbist_grant_sync",
+                      "mbist_grant_sync_prev", "mbist_abort_sync",
+                      "mbist_abort_sync_prev", "mbist_done_toggle")
 
     def test_the_test_clock_is_a_pad_and_reaches_a_bist_clk_port(self):
         self.assertIn("input  wire          bist_clk", self.verilog)
@@ -220,6 +227,14 @@ class VexRiscvMbistSoCTest(unittest.TestCase):
         remaining = test_clock - allowed - states
         self.assertEqual(remaining, set(), remaining)
 
+    def test_the_bist_domain_reset_is_synchronised(self):
+        # The test clock may be stopped when sys_rst is released; a direct
+        # cd_bist.rst would never sample the deassert edge.
+        self.assertIn("litex_tapeout_reset_sync", self.verilog)
+        self.assertIn("module litex_tapeout_reset_sync", self.verilog)
+        self.assertIn(".arst (sys_rst)", self.verilog)
+        self.assertIn("assign bist_rst = rst;", self.verilog)
+
     def test_the_cpu_hold_uses_the_handshake_not_a_bist_domain_level(self):
         holds = re.findall(r"^assign mbist_(?:ram|rom)_cpu_hold = (.*?);$",
                            self.verilog, re.MULTILINE)
@@ -236,11 +251,15 @@ class VexRiscvMbistSoCTest(unittest.TestCase):
         self.assertIn("toggle", self.summary["bist_handshake"])
         sdc = (self.build_dir / "vexriscv.sdc").read_text(encoding="utf-8")
         self.assertIn("create_clock -name bist -period 40.000", sdc)
-        # both directions: set_false_path is not symmetric
-        self.assertIn("set_false_path -from [get_clocks {sys}] "
-                      "-to [get_clocks {bist}]", sdc)
-        self.assertIn("set_false_path -from [get_clocks {bist}] "
-                      "-to [get_clocks {sys}]", sdc)
+        # A blanket bidirectional false path is not CDC evidence.  The SoC
+        # constrains the crossing as a data path with a skew budget for the
+        # bundled result bus.
+        self.assertIn("set_max_delay -datapath_only 2.000 "
+                      "-from [get_clocks {sys}] -to [get_clocks {bist}]", sdc)
+        self.assertIn("set_max_delay -datapath_only 2.000 "
+                      "-from [get_clocks {bist}] -to [get_clocks {sys}]", sdc)
+        self.assertIn("set_bus_skew 2.000 "
+                      "-from [get_clocks {bist}] -to [get_clocks {sys}]", sdc)
 
     def test_synthesis_maps_the_soc_without_undriven_bist_nets(self):
         result = subprocess.run(

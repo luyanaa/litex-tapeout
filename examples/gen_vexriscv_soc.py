@@ -14,13 +14,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from migen import ClockDomain, Constant
+from migen import ClockDomain, Constant, Signal
+from migen.genlib.resetsync import AsyncResetSynchronizer
 from litex import get_data_mod
 from litex.build.generic_platform import Pins, Subsignal
 from litex.soc.integration.soc import SoCCore, SoCRegion
 from litex.soc.cores.cpu.vexriscv.core import CPU_VARIANTS
 
 from litex_tapeout.build import ASICPlatform
+from litex_tapeout.ip.asic_dft import ASICDftEndpoint
 from litex_tapeout.ip.ihp_sram import WishboneSRAM, blackbox_verilog
 from litex_tapeout.ip.mbist import MbistCSR
 
@@ -39,7 +41,9 @@ BIST_CLOCK_PERIOD_NS = 40
 
 class VexRiscvSoC(SoCCore):
     def __init__(self, platform, clk, rst, with_mbist=False, test_mode=None,
-                 mbist_start=None, bist_clk=None):
+                 mbist_start=None, bist_clk=None, with_dft=False,
+                 test_reset=None, scan_clk=None, scan_enable=None,
+                 scan_in=None, scan_out=None):
         self.clock_domains.cd_sys = ClockDomain()
         self.comb += [
             self.cd_sys.clk.eq(clk),
@@ -57,11 +61,12 @@ class VexRiscvSoC(SoCCore):
             self.clock_domains.cd_bist = ClockDomain()
             self.comb += [
                 self.cd_bist.clk.eq(bist_clk),
-                # One reset for both domains.  A March run cannot be started
-                # before reset is released, and a reset synchroniser in the BIST
-                # domain is still an open item -- see docs/dft_integration.md.
-                self.cd_bist.rst.eq(rst),
             ]
+            # The test clock may be stopped while the system clock keeps running.
+            # A direct rst connection would deassert asynchronously in a domain
+            # that has no edge to sample it; the synchroniser asserts rst
+            # asynchronously and releases it on two edges of the test clock.
+            self.specials += AsyncResetSynchronizer(self.cd_bist, rst)
         SoCCore.__init__(self, platform, int(50e6),
             cpu_type="vexriscv", cpu_variant=VARIANT,
             integrated_rom_size=0, integrated_sram_size=0,
@@ -71,6 +76,47 @@ class VexRiscvSoC(SoCCore):
         # LiteX drives the reset vector through a Signal with a reset value.
         # ASICPlatform emits no initializers, so use a constant instead.
         self.cpu.cpu_params["i_externalResetVector"] = Constant(0, 32)
+
+        # ---- test access -----------------------------------------------------
+        # The pads are asynchronous to the SoC.  test_mode and mbist_start are
+        # two-flop synchronised before they gate anything: a start pin that is
+        # sampled on its own edge could otherwise start a March run on a
+        # metastable value.  with_dft reuses the endpoint's synchronisers.
+        self.dft = None
+        test_session = Constant(0)
+        mbist_start_sync = Constant(0)
+        if with_dft:
+            if test_mode is None or test_reset is None or scan_clk is None:
+                raise ValueError("with_dft needs test_mode, test_reset and scan_clk pads")
+            self.submodules.dft = ASICDftEndpoint(chains=1, scan_clk="scan_clk")
+            self.comb += [
+                self.dft.test_mode.eq(test_mode),
+                self.dft.test_reset.eq(test_reset),
+                self.dft.scan_enable.eq(scan_enable),
+                self.dft.scan_clk.eq(scan_clk),
+                self.dft.scan_in[0].eq(scan_in),
+                scan_out.eq(self.dft.scan_out[0]),
+            ]
+            test_session = self.dft.test_mode_sync
+        elif with_mbist and test_mode is not None:
+            self.test_mode_meta = Signal(name="test_mode_meta")
+            self.test_mode_sync = Signal(name="test_mode_sync")
+            for signal in (self.test_mode_meta, self.test_mode_sync):
+                signal.attr.add("async_reg")
+            self.sync += [
+                self.test_mode_meta.eq(test_mode),
+                self.test_mode_sync.eq(self.test_mode_meta),
+            ]
+            test_session = self.test_mode_sync
+        if with_mbist and mbist_start is not None:
+            self.mbist_start_meta = Signal(name="mbist_start_meta")
+            mbist_start_sync = Signal(name="mbist_start_sync")
+            for signal in (self.mbist_start_meta, mbist_start_sync):
+                signal.attr.add("async_reg")
+            self.sync += [
+                self.mbist_start_meta.eq(mbist_start),
+                mbist_start_sync.eq(self.mbist_start_meta),
+            ]
 
         # March C- controllers first: the adapters take their BIST port at
         # construction time, so an adapter built without one would be tied off.
@@ -107,26 +153,35 @@ class VexRiscvSoC(SoCCore):
                 self.mbist_rom.dout.eq(self.rom.dout),
                 self.mbist_ram.dout.eq(self.ram.dout),
             ]
-            if test_mode is not None and mbist_start is not None:
-                # a pad-driven run needs no firmware at all (DFT-009); it is
-                # gated by test mode so a functional boot cannot trigger it
-                self.comb += [ctrl.external_start.eq(mbist_start & test_mode)
-                              for _name, ctrl, _sram in
-                              self.mbist_controllers.values()]
-            else:
-                self.comb += [ctrl.external_start.eq(0)
-                              for _name, ctrl, _sram in
-                              self.mbist_controllers.values()]
-            # While an array is owned by BIST the CPU must not fetch from it:
-            # hold the core in reset for the whole run.  SoCCore already drives
-            # cpu.reset from the SoCController's soc_rst/cpu_rst, and a second
-            # assignment would replace it (the last combinational assignment
-            # wins), so the same terms are repeated here and the hold is added
-            # to them rather than substituted for them.
-            soc_reset = (getattr(getattr(self, "ctrl", None), "soc_rst", 0)
-                         | getattr(getattr(self, "ctrl", None), "cpu_rst", 0))
-            self.comb += self.cpu.reset.eq(
-                soc_reset | self.mbist_rom.cpu_hold | self.mbist_ram.cpu_hold)
+            for _name, ctrl, _sram in self.mbist_controllers.values():
+                # test mode is a session, not just a start pulse: the core stays
+                # held for the whole session, while a start command alone holds
+                # it only for the run
+                self.comb += ctrl.test_session.eq(test_session)
+                self.comb += ctrl.test_reset.eq(0)
+                if mbist_start is not None:
+                    # a pad-driven run needs no firmware at all (DFT-009); it is
+                    # gated by test mode so a functional boot cannot trigger it
+                    self.comb += ctrl.external_start.eq(mbist_start_sync
+                                                        & test_session)
+                else:
+                    self.comb += ctrl.external_start.eq(0)
+
+        # While an array is owned by BIST the CPU must not fetch from it: hold
+        # the core for the whole run.  SoCCore already drives cpu.reset from the
+        # SoCController's soc_rst/cpu_rst, and a second assignment would replace
+        # it, so the same terms are repeated here and the hold is added to them.
+        soc_reset = (getattr(getattr(self, "ctrl", None), "soc_rst", 0)
+                     | getattr(getattr(self, "ctrl", None), "cpu_rst", 0))
+        hold_terms = None
+        if with_mbist:
+            hold_terms = (self.mbist_rom.cpu_hold
+                          | self.mbist_ram.cpu_hold)
+        if with_dft:
+            hold_terms = (self.dft.cpu_hold if hold_terms is None
+                          else hold_terms | self.dft.cpu_hold)
+        if hold_terms is not None:
+            self.comb += self.cpu.reset.eq(soc_reset | hold_terms)
 
         # Stream first/last/replace are optional LiteX signals and are left
         # undriven by the UART/PHY.  Tie them off so synthesis does not report
@@ -176,15 +231,25 @@ def _write_mbist_summary(soc, build_dir):
         for csr in ("start", "status", "errors", "fail"):
             summary["csrs"].append(f"{name}_{csr}")
     summary["external_start"] = "test_mode & mbist_start" if summary["macros"] else None
-    summary["cpu_hold"] = "cpu.reset held while any controller is busy" if summary["macros"] else None
+    summary["cpu_hold"] = (
+        "cpu.reset held by run_active or test_session; the CSR start bit is a "
+        "command, not a hold" if summary["macros"] else None)
+    summary["test_session"] = "synchronised test_mode" if summary["macros"] else None
+    summary["bist_ownership"] = (
+        "bist.req -> functional bridge idle -> bist.grant; Wishbone ACK/ERR "
+        "blocked while granted" if summary["macros"] else None)
     domain = getattr(soc, "mbist_bist_clock_domain", None)
     summary["bist_clock_domain"] = domain or "sys"
     summary["bist_clock"] = (
         "bist_clk pad, March engine and A_BIST_CLK in the bist domain"
         if domain else "sys (generated without a bist_clk pad)")
     summary["bist_handshake"] = (
-        "start: sys toggle -> 2FF -> edge in bist; result: done toggle -> 2FF -> "
-        "snapshot of errors/fail/mask in sys" if domain else "none (one clock)")
+        "start: sys request level -> 2FF -> BIST accept/reject -> 2FF -> sys; "
+        "result: done toggle -> 2FF -> snapshot of errors/fail/mask in sys"
+        if domain else "none (one clock)")
+    summary["scan_reset"] = (
+        "dft_scan_reset is separate from dft_cpu_hold" if getattr(soc, "dft", None)
+        else None)
     path = build_dir / "mbist.json"
     path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return path
@@ -202,13 +267,24 @@ def main():
 
     with_mbist = os.environ.get("LITEX_TAPEOUT_WITH_MBIST", "0").lower() in (
         "1", "true", "yes")
+    with_dft = os.environ.get("LITEX_TAPEOUT_WITH_DFT", "0").lower() in (
+        "1", "true", "yes")
+    if with_mbist or with_dft:
+        io += [("test_mode", 0, Pins(1))]
     if with_mbist:
         # pads, not firmware: a March run has to be startable before boot, and the
         # test clock has to come from the tester rather than from the PLL
         io += [
-            ("test_mode", 0, Pins(1)),
             ("mbist_start", 0, Pins(1)),
             ("bist_clk", 0, Pins(1)),
+        ]
+    if with_dft:
+        io += [
+            ("test_reset", 0, Pins(1)),
+            ("scan_clk", 0, Pins(1)),
+            ("scan_enable", 0, Pins(1)),
+            ("scan_in", 0, Pins(1)),
+            ("scan_out", 0, Pins(1)),
         ]
 
     platform = ASICPlatform(io=io, name="vexriscv")
@@ -219,16 +295,28 @@ def main():
     if with_mbist:
         bist_clk = platform.request("bist_clk")
         platform.add_period_constraint(bist_clk, BIST_CLOCK_PERIOD_NS, name="bist")
-        # The two clocks are unrelated, and the only paths between them are the
-        # MBIST handshake: toggles through two flops.  This is a timing exception,
-        # not CDC evidence -- the evidence is tests/test_mbist_clock_domain.py.
-        platform.add_false_path_constraint(clk, bist_clk)
-        platform.add_false_path_constraint(bist_clk, clk)
+        # The MBIST crossing is a request/acknowledge handshake plus a
+        # bundled-data result snapshot.  A blanket set_false_path would say
+        # nothing about either; use a data-path delay and a bus-skew budget so
+        # STA checks that the synchroniser inputs and the result bus arrive
+        # inside their capture window.
+        platform.add_max_delay_constraint(clk, bist_clk, 2.0)
+        platform.add_max_delay_constraint(bist_clk, clk, 2.0)
+        platform.add_bus_skew_constraint(bist_clk, clk, 2.0)
+    scan_clk = None
+    if with_dft:
+        scan_clk = platform.request("scan_clk")
+        platform.add_period_constraint(scan_clk, BIST_CLOCK_PERIOD_NS, name="scan")
     soc = VexRiscvSoC(
         platform, clk, rst, with_mbist=with_mbist,
-        test_mode=platform.request("test_mode") if with_mbist else None,
+        test_mode=platform.request("test_mode") if (with_mbist or with_dft) else None,
         mbist_start=platform.request("mbist_start") if with_mbist else None,
-        bist_clk=bist_clk)
+        bist_clk=bist_clk, with_dft=with_dft,
+        test_reset=platform.request("test_reset") if with_dft else None,
+        scan_clk=scan_clk,
+        scan_enable=platform.request("scan_enable") if with_dft else None,
+        scan_in=platform.request("scan_in") if with_dft else None,
+        scan_out=platform.request("scan_out") if with_dft else None)
 
     platform.build(soc, build_dir=str(build_dir), build_name="vexriscv", run=False)
     cpu_file = _prepare_cpu(build_dir)

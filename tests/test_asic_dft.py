@@ -42,11 +42,28 @@ def test_the_cpu_is_held_while_the_design_is_in_test_mode():
         for test_mode, test_reset in ((0, 0), (1, 0), (1, 1), (0, 1), (0, 0)):
             yield endpoint.test_mode.eq(test_mode)
             yield endpoint.test_reset.eq(test_reset)
-            yield
-            seen.append((test_mode, test_reset, (yield endpoint.cpu_hold)))
+            # two synchroniser stages, plus the cycle the sampling flop needs
+            for _ in range(3):
+                yield
+            seen.append((test_mode, test_reset, (yield endpoint.cpu_hold),
+                         (yield endpoint.scan_reset)))
 
     run_simulation(endpoint, generator())
-    assert seen == [(0, 0, 0), (1, 0, 1), (1, 1, 1), (0, 1, 1), (0, 0, 0)]
+    # test_mode holds the core; test_reset alone does not, because it is a
+    # scan-chain reset and may be connected to the scanned flops' async reset
+    assert seen == [(0, 0, 0, 0), (1, 0, 1, 0), (1, 1, 1, 1),
+                    (0, 1, 0, 1), (0, 0, 0, 0)]
+
+
+def test_a_shift_clock_the_soc_did_not_route_is_refused():
+    budget = budget_from(2, clock_domains=("sys",), shift_clock="scan_clk")
+    assert check_budget(budget, dict(budget, shift_clocks=["scan_clk"])) is True
+    try:
+        check_budget(budget, dict(budget, shift_clocks=["scan_clk", "jtag_clk"]))
+    except BudgetError as error:
+        assert "did not route: jtag_clk" in str(error)
+    else:
+        raise AssertionError("an unrouted shift clock was accepted")
 
 
 def test_the_endpoint_needs_at_least_one_chain():

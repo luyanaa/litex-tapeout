@@ -5,6 +5,9 @@
 import os
 import subprocess
 
+from migen import Instance, Module, Signal
+from migen.genlib.resetsync import AsyncResetSynchronizer
+
 from litex.build.generic_platform import GenericPlatform
 from litex.build.generic_toolchain import GenericToolchain
 from litex.build.tools import write_to_file
@@ -13,6 +16,56 @@ from litex_tapeout.build.rom_lowering import (
     externalize_memory_init,
     lower_memory_init,
 )
+
+
+_RESET_SYNC_MODULE = """
+// Asynchronous assert, synchronous deassert reset synchroniser for the ASIC
+// flow.  Both flops are marked async_reg so synthesis and PnR keep them as a
+// pair rather than retiming one of them into ordinary logic.
+module litex_tapeout_reset_sync (
+    input  wire clk,
+    input  wire arst,
+    output wire rst
+);
+    (* async_reg = "true" *) reg meta;
+    (* async_reg = "true" *) reg sync;
+    always @(posedge clk or posedge arst) begin
+        if (arst) begin
+            meta <= 1'b1;
+            sync <= 1'b1;
+        end else begin
+            meta <= 1'b0;
+            sync <= meta;
+        end
+    end
+    assign rst = sync;
+endmodule
+"""
+
+
+class ASICAsyncResetSynchronizerImpl(Module):
+    """Lower migen's ``AsyncResetSynchronizer`` to the ASIC blackbox above."""
+
+    def __init__(self, cd, async_reset):
+        rst = Signal()
+        self.specials += Instance(
+            "litex_tapeout_reset_sync",
+            i_clk=cd.clk,
+            i_arst=async_reset,
+            o_rst=rst,
+        )
+        self.comb += cd.rst.eq(rst)
+
+
+class ASICAsyncResetSynchronizer:
+    @staticmethod
+    def lower(dr):
+        return ASICAsyncResetSynchronizerImpl(dr.cd, dr.async_reset)
+
+
+asic_special_overrides = {
+    AsyncResetSynchronizer: ASICAsyncResetSynchronizer,
+}
 
 
 class ASICToolchain(GenericToolchain):
@@ -38,6 +91,8 @@ class ASICToolchain(GenericToolchain):
         self.generated_clocks = []
         self.memory_manifest = []
         self.lowered_memories = []
+        self.max_delays = []
+        self.bus_skews = []
         self.generated_source = None
 
     def build_io_constraints(self):
@@ -78,6 +133,23 @@ class ASICToolchain(GenericToolchain):
                 f"-from [get_clocks {{{constraint_name(source)}}}] "
                 f"-to [get_clocks {{{constraint_name(destination)}}}]"
             )
+        for source, destination, delay, datapath_only in sorted(
+                self.max_delays,
+                key=lambda item: tuple(map(constraint_name, item[:2]))):
+            option = "-datapath_only " if datapath_only else ""
+            lines.append(
+                f"set_max_delay {option}{delay:.3f} "
+                f"-from [get_clocks {{{constraint_name(source)}}}] "
+                f"-to [get_clocks {{{constraint_name(destination)}}}]"
+            )
+        for source, destination, skew in sorted(
+                self.bus_skews,
+                key=lambda item: tuple(map(constraint_name, item[:2]))):
+            lines.append(
+                f"set_bus_skew {skew:.3f} "
+                f"-from [get_clocks {{{constraint_name(source)}}}] "
+                f"-to [get_clocks {{{constraint_name(destination)}}}]"
+            )
         for name, source, target, divide_by in self.generated_clocks:
             lines.append(
                 f"create_generated_clock -name {name} -source [get_clocks {{{source}}}] "
@@ -91,6 +163,19 @@ class ASICToolchain(GenericToolchain):
                          f"width={rom.width} sha256={rom.sha256}")
         write_to_file(f"{self._build_name}.sdc", "\n".join(lines) + "\n")
         return (f"{self._build_name}.sdc", "SDC")
+
+    def add_max_delay_constraint(self, from_, to, delay, datapath_only=True):
+        """A CDC data-path constraint, stronger than a blanket false path.
+
+        ``-datapath_only`` keeps the launch/destination flop clocks out of the
+        check, so the value is the permitted propagation delay through the
+        synchroniser or bundled-data bus.
+        """
+        self.max_delays.append((from_, to, float(delay), bool(datapath_only)))
+
+    def add_bus_skew_constraint(self, from_, to, skew):
+        """Keep the bits of a bundled-data bus inside one skew window."""
+        self.bus_skews.append((from_, to, float(skew)))
 
     def build_script(self):
         script = "\n".join([
@@ -123,6 +208,13 @@ class ASICPlatform(GenericPlatform):
     def add_generated_clock(self, name, source, target, divide_by):
         self.toolchain.generated_clocks.append((name, source, target, divide_by))
 
+    def add_max_delay_constraint(self, from_, to, delay, datapath_only=True):
+        self.toolchain.add_max_delay_constraint(from_, to, delay,
+                                                datapath_only=datapath_only)
+
+    def add_bus_skew_constraint(self, from_, to, skew):
+        self.toolchain.add_bus_skew_constraint(from_, to, skew)
+
     def legalize_memories(self):
         from litex_tapeout.legal.rtl import check_memory_plan
 
@@ -146,7 +238,12 @@ class ASICPlatform(GenericPlatform):
     def get_verilog(self, fragment, **kwargs):
         litex_verilog = _load_litex_verilog()
         kwargs.setdefault("regs_init", self.regs_init)
-        output = litex_verilog.convert(fragment, platform=self, **kwargs)
+        overrides = dict(asic_special_overrides)
+        overrides.update(kwargs.pop("special_overrides", {}))
+        output = litex_verilog.convert(fragment, platform=self,
+                                       special_overrides=overrides, **kwargs)
+        if "litex_tapeout_reset_sync" in output.main_source:
+            output.set_main_source(output.main_source + _RESET_SYNC_MODULE)
         if self.toolchain.memory_init == "external":
             verilog, manifest = externalize_memory_init(output.main_source, output.data_files)
             output.set_main_source(verilog)

@@ -356,8 +356,8 @@ base config 派生出两个变体：
 | 约束 | 做法 |
 |---|---|
 | BIST 端口真的连上 | `WishboneSRAM(..., bist=...)` 必须在适配器构造时传入，事后无法补 |
-| MBIST 不依赖 CPU 启动 | 除了 CSR，还有 `test_mode & mbist_start` 两个 pad 直接起跑 |
-| BIST 跑的时候 CPU 不许取指 | `cpu.reset = soc_rst \| cpu_rst \| mbist_*_cpu_hold` |
+| MBIST 不依赖 CPU 启动 | 除了 CSR，还有 `test_session & mbist_start_sync` 两个同步后的 pad 直接起跑 |
+| BIST 跑的时候 CPU 不许取指 | `cpu.reset = soc_rst \| cpu_rst \| mbist_*_cpu_hold \| dft_cpu_hold` |
 
 第三行有个坑：SoCCore 自己就驱动 `cpu.reset`（`ctrl.soc_rst \| ctrl.cpu_rst`），
 而 Verilog 里同一组合信号的多次赋值是"后者覆盖"，所以只写 hold 会把系统复位
@@ -1584,7 +1584,7 @@ set_dft_config {*}$dft_args
 
 | 对象 | 作用 |
 |---|---|
-| `ASICDftEndpoint(chains=N)` | `test_mode / scan_enable / test_reset / scan_clk / scan_in[N] / scan_out[N]`，外加 `cpu_hold = test_mode | test_reset` |
+| `ASICDftEndpoint(chains=N)` | `test_mode / scan_enable / test_reset / scan_clk / scan_in[N] / scan_out[N]`；`cpu_hold = test_mode_sync`，`scan_reset = test_reset_sync`，两者独立 |
 | `add_asic_dft(soc, ...)` | 挂到 `soc.submodules`，并记下 `endpoint.reserved` 预算 |
 | `budget_from(...)` / `check_budget(...)` | 两阶段 contract 的 SoC 侧 |
 
@@ -1927,6 +1927,9 @@ assign CLK_MUX = (A_BIST_EN==1'b1) ? A_BIST_CLK : A_CLK;
 
 ### 20.1 两个域之间只过事件，不过电平
 
+> 本节记录的是上一版 toggle 方案；§21.2 已把它换成 request/acknowledge 电平握手。下面关于
+> “电平不能直接用”的理由仍然成立，但结论不再是“用 toggle”，而是“用保持到应答的请求”。
+
 `MbistCSR(bist_clock_domain="bist")` 时：
 
 * sys 侧留 `start_toggle`（每次启动翻转一次）、`done_sync`/`done_sync_prev`（收另一边的事件）、
@@ -1976,16 +1979,19 @@ FSM 则换**类**（`ClockDomainsRenamer({"sys": cd})(FSM)`），因为类的一
 ```
 create_clock -name sys  -period 20.000 [get_ports {sys_clk}]
 create_clock -name bist -period 40.000 [get_ports {bist_clk}]
-set_false_path -from [get_clocks {bist}] -to [get_clocks {sys}]
-set_false_path -from [get_clocks {sys}]  -to [get_clocks {bist}]
+set_max_delay -datapath_only 2.000 -from [get_clocks {sys}]  -to [get_clocks {bist}]
+set_max_delay -datapath_only 2.000 -from [get_clocks {bist}] -to [get_clocks {sys}]
+set_bus_skew 2.000 -from [get_clocks {bist}] -to [get_clocks {sys}]
 ```
 
 三个说明：
 
 * 40 ns 是**占位**（25 MHz）。真实值来自 ATE/JTAG 接口契约：慢时钟费测试时间，快时钟费
   shift power 和 IR drop。
-* `set_false_path` **两个方向都要写**（它不对称），而它本身**不是 CDC 证据**——SDC 生成器
-  在文件末尾照旧写着这句话。证据是 §20.5 的仿真。
+* 这里不再用双向 `set_false_path` 当 CDC 证明。启动是 request/acknowledge 电平握手，
+  结果是 bundled-data 总线；`set_max_delay -datapath_only` 给同步器输入一个到达上限，
+  `set_bus_skew` 给结果总线的各位一个偏斜预算。它们仍然只是约束，不是 CDC 证据——证据是
+  §20.5 的仿真和 §21 的重复启动/超时测试。
 * `mbist.json` 里 `bist_clock_domain=bist`、`bist_clock`、`bist_handshake` 三个字段记录实际
   接线，判断依据是**生成时**有没有 pad，不是配置文件里写了什么。
 
@@ -1993,9 +1999,9 @@ set_false_path -from [get_clocks {sys}]  -to [get_clocks {bist}]
 
 | 文件 | 规模 | 证明了什么 |
 |---|---|---|
-| `tests/test_mbist_clock_domain.py` | 10 条，0.9 s | 跨域握手在 migen 仿真里成立（stub 存储，同宏时序）；网表里每个寄存器落在哪个时钟上；单时钟路径不回归 |
+| `tests/test_mbist_clock_domain.py` | 13 条，1.7 s | 跨域握手在 migen 仿真里成立（stub 存储，同宏时序）；网表里每个寄存器落在哪个时钟上；单时钟路径不回归；重复启动拒绝；超时 abort |
 | `sim/sram/test_sram_mbist_csr.py` | 3 条，16 s | **官方 IHP 模型**上：CSR 写通路启动 March C-、两时钟不整除、阵列交还、模式残留（全 0）、第二次运行能重新触发、故障钩子的位掩码跨域 |
-| `tests/test_vexriscv_mbist_soc.py` | 11 条，14 s | VexRiscv SoC 上：`A_BIST_CLK` 追到 `bist_clk` pad、引擎寄存器在测试时钟域、CPU hold 用握手标志、SDC 两条 false_path、yosys 无 undriven |
+| `tests/test_vexriscv_mbist_soc.py` | 11 条，14 s | VexRiscv SoC 上：`A_BIST_CLK` 追到 `bist_clk` pad、引擎寄存器在测试时钟域、CPU hold 用 `run_active`、SDC 的 max_delay/bus_skew、yosys 无 undriven |
 
 实测数字（`--only mbist_csr`，sys 10 ns / bist 37 ns）：
 
@@ -2012,19 +2018,102 @@ set_false_path -from [get_clocks {sys}]  -to [get_clocks {bist}]
 
 ### 20.6 仍未证明的事
 
-- **时钟切换不是 glitch-free 的。** 宏内部是 `assign CLK_MUX = EN ? BIST_CLK : CLK`，一个纯
-  mux。`A_BIST_EN` 只在 FSM 处于 IDLE 时变化（而且 CPU 已 hold、功能口上没有在途事务），
-  但"没有在途事务"不等于"mux 切换不会产生窄脉冲"。真芯片需要一个带同步的时钟 mux。
-- **bist 域没有独立的 reset synchroniser。** `cd_bist.rst` 直接来自 `sys_rst` pad，释放沿相对
-  测试时钟是异步的。MBIST 从静止状态进入，实际风险低，但这必须在 at-speed 测试模式之前解决。
-- **bist 域没有做过 STA，也没有 at-speed。** 只有一条占位周期约束和两条 false_path；
-  March 的 capture 时序、`A_DOUT` 到比较器的路径都还没有报告。
-  2FF 同步器的 MTBF 也没有算。
+- **时钟切换仍不是库级 glitch-free。** 宏内部是 `assign CLK_MUX = EN ? BIST_CLK : CLK`，一个纯
+  mux；SoC 侧的所有权协议保证 `A_BIST_EN` 只在功能桥空闲、`A_BIST_MEN/WEN/REN` 全低时变化，
+  但纯 mux 仍可能吐出一个窄脉冲。协议能保证这个脉冲不伴随存储操作，不能替代一个带同步的
+  时钟 mux 单元。真芯片要么用库里的 clock-mux/ICG，要么由 tester 在切换时同时停住两路时钟。
+- **at-speed / March capture STA 仍未跑。** 现在有 `set_max_delay -datapath_only` 和
+  `set_bus_skew`，但没有在真实 PnR 后报告过 `A_DOUT` 到比较器、以及 2FF 同步器的 MTBF。
 - **CSR 读写只到 `wr_stb` 一级。** harness 里没有 CSR bank，用的是 `finalize()` + 直接驱动
   `wr_stb`/`wr_data`（地址译码以外的全部路径）。SoC 上"真的 CPU 写这个寄存器"仍只有结构测试
   （寄存器被 `CSRStorage` 的写分支驱动、CSR 出现在 `mbist.json`），没有 firmware 级证据。
 - **阵列交还后不检查内容以外的东西。** 只验了一个字被清零，没有做全阵列比对；March C- 的
   最后一个写相位写 0，所以"全 0"是可用但不强的判据。
-- **`storage` 留在 1 时 CPU 一直被 held。** 这是原来的语义（start 是请求，不是脉冲），
-  仿真里也是这么用的（第二次运行先写 0）；但它意味着固件忘了清这个位就会挂住 CPU，
-  应该在下一次修订里改成"启动后自动清零"或在 CSR 描述里写清楚。
+
+上面几条里，reset synchroniser、重复启动拒绝、超时 abort、功能口 ACK 隔离已经在本轮补上，
+见 §21；剩下的时钟 mux 与 at-speed STA 是下一轮的前置条件。
+
+## 21. 本轮修正：hold / handshake / ownership / test access
+
+### 21.1 CPU hold 不再是 CSR storage 的电平
+
+原来的 `cpu_hold` 是 `busy | external_start | _start.storage`。当 CPU 写 1 到 start CSR 后，
+`run_active` 把 CPU 拉进 reset，而 `storage` 只有 CPU 自己能清——死锁。现在四个概念分开：
+
+| 名字 | 是什么 | 谁驱动 |
+| --- | --- | --- |
+| `START_COMMAND` | CSR 写入或 `mbist_start` 的边沿，一次性 | `start_req` |
+| `RUN_ACTIVE` | 一次 March 运行正在进行 | sys 侧寄存器，start 事件置位，完成/abort 清除 |
+| `TEST_SESSION` | 外部 test mode 整个会话 | 同步后的 `test_mode` pad |
+| `CPU_RELEASE` | `~(RUN_ACTIVE \| TEST_SESSION \| TEST_RESET)` | 组合输出 |
+
+`cpu_hold = RUN_ACTIVE | TEST_SESSION | TEST_RESET`，`_start.storage` 不再参与。运行结束就
+释放 CPU，即使 start 位还是 1；`tests/test_mbist_clock_domain.py` 和
+`sim/sram/test_sram_mbist_csr.py` 都把这个条件写成了断言。
+
+### 21.2 start：request / acknowledge，而不是 toggle
+
+`start_level` 是 sys 侧的请求电平，保持到 BIST 侧回答；BIST 侧 2FF 后：
+
+* 引擎空闲且已拿到 array grant → 接受，拉 `start_ack`；
+* 引擎忙 → 拉 `start_reject`，不启动；
+* 请求撤销后，ack/reject 一起撤销。
+
+sys 侧只在 `run_active == 0` 且没有未完成的 `start_level` 时发新请求；运行中再次写 start
+只置 `start_rejected`（status bit 3），不会排队、不会产生第二次 toggle。`start_ack` 和
+`start_reject` 都是电平，跨域后再边沿检测，两个事件不可能在接收域互相抵消。
+
+### 21.3 reset / pad / timeout
+
+* `cd_bist.rst` 由 `AsyncResetSynchronizer` 驱动，`ASICPlatform` 把它 lower 成
+  `litex_tapeout_reset_sync`（异步置位、两级同步释放，`async_reg` 属性）。测试时钟停住时，
+  reset 仍然可以异步拉高。
+* `test_mode`/`mbist_start` 在 SoC 侧各有一组 2FF（`async_reg`），之后才参与
+  `external_start` 和 `TEST_SESSION`；DFT endpoint 自带 `test_mode`/`test_reset`/
+  `scan_enable` 的 2FF。
+* sys 侧 watchdog 以 `run_cycles*8 + 256` 为上限；超时后置 status bit 4 并发 abort 请求。
+  BIST 时钟恢复后 FSM 回 IDLE、`A_BIST_EN` 拉低、`abort_ack` 回 sys，CPU 才释放。如果测试
+  时钟**永远不回来**，sys 在超时后再等 256 个周期就主动撤掉 `bist.req`：`grant` 随之下拉，
+  `A_BIST_EN/MEN/WEN/REN` 全部被门控为 0，CPU 也释放；BIST FSM 仍停在原状态，等时钟恢复后
+  再由 abort 送回 IDLE。测试里用 200 ns 的 BIST 周期验证 `timeout=1, done=0, hold=0`，并用
+  完全不驱动 BIST 时钟的用例验证最后这条强制释放路径。
+
+### 21.4 SRAM ownership
+
+`BistPorts` 增加 `req`/`grant`。`MbistCSR` 在 `run_active` 期间拉 `req`；`WishboneSRAM`
+只在功能桥没有 pending、也没有 CYC/STB 时拉 `grant`。`A_BIST_EN` 及整组 `A_BIST_MEN/WEN/REN`
+都被 `grant` 门控，功能口：
+
+* `accepted` 被 `req`/`grant` 挡住；
+* `response_valid` 被 `grant` 挡住，BIST 期间不回 ACK，也不回 ERR；
+* 已经接受的 functional 事务允许完成，grant 等它完成后再拉高。
+
+`sim/sram/test_sram_bist.py` 的 `bist_excludes_functional_access` 现在要求 master 在 BIST
+期间**拿不到 ACK**（`hold_cyc` 事务返回 `aborted`），而不是像以前那样要求一个假 ACK。
+`sim/sram/test_sram_mbist_csr.py` 新增了端到端版本：从 CSR 启动一次运行，在
+`A_BIST_EN` 为高时发起 Wishbone 写，断言没有 ACK/ERR，然后等运行完成。
+
+时钟 mux 仍是宏内部的纯 mux；协议保证切换时 MEN/WEN/REN 全低、功能桥空闲，但不声称
+glitch-free。库级 clock mux/ICG 或 tester 同时停两路时钟仍是下一轮的事。
+
+### 21.5 DFT endpoint 真正接进 SoC
+
+`examples/gen_vexriscv_soc.py` 新增 `LITEX_TAPEOUT_WITH_DFT=1`：
+
+* 例化 `ASICDftEndpoint(chains=1)`，接 `test_mode/test_reset/scan_clk/scan_enable/
+  scan_in/scan_out` pad；
+* `cpu.reset` 加 `dft_cpu_hold`，但 `dft_scan_reset` 是独立输出，不参与 CPU hold；
+* `ASICDftEndpoint.cpu_hold = test_mode_sync`，`scan_reset = test_reset_sync`；
+* `mbist_*_test_session` 使用 endpoint 的 `test_mode` 2FF 输出；
+* `check_budget()` 现在比较 `shift_clocks` 集合，未路由的 shift clock 直接报错；
+* `tests/test_vexriscv_dft_soc.py` 检查生成网表里的 hold/scan_reset 分离、2FF、pad 接线和
+  yosys 无多驱动。
+
+真正的 `TestModeController`（JTAG DR router、loader access、analog test access）还没有实现；
+现在接到 SoC 的是 endpoint + scan reset policy，JTAG 部分继续复用 LiteX 现有组件，不在
+Difetto 里重写一套 SoC debug。
+
+### 21.6 DFFRAM
+
+保持 deps 子模块，不在任何 flow 路径上；适用/不适用场景见 `docs/dffram.md`。大容量主 SRAM
+替代需要 PPA 比较，非易失 Boot ROM 不适用。

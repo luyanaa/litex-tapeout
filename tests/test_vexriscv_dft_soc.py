@@ -1,0 +1,104 @@
+"""The DFT endpoint actually wired into a VexRiscv SoC.
+
+``ASICDftEndpoint`` used to be a set of reserved ports that the generator never
+instantiated.  This test builds the SoC with both MBIST and DFT enabled and
+checks the generated netlist: the endpoint is present, the CPU reset uses its
+hold, the scan reset is *not* the same signal as the CPU hold, and the MBIST
+test session uses the synchronised test-mode output rather than the raw pad.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class VexRiscvDftSoCTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._temporary = tempfile.TemporaryDirectory()
+        cls.build_dir = Path(cls._temporary.name) / "vexriscv_dft"
+        env = os.environ.copy()
+        env["LITEX_TAPEOUT_VEXRISCV_DIR"] = str(cls.build_dir)
+        env["LITEX_TAPEOUT_WITH_MBIST"] = "1"
+        env["LITEX_TAPEOUT_WITH_DFT"] = "1"
+        result = subprocess.run(
+            [sys.executable, "examples/gen_vexriscv_soc.py"],
+            cwd=ROOT, text=True, capture_output=True, check=False, env=env,
+        )
+        if result.returncode != 0:
+            cls._temporary.cleanup()
+            raise AssertionError(result.stdout + result.stderr)
+        cls.verilog = (cls.build_dir / "vexriscv.v").read_text(encoding="utf-8")
+        cls.summary = json.loads(
+            (cls.build_dir / "mbist.json").read_text(encoding="utf-8"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._temporary.cleanup()
+
+    def test_the_tester_pads_reach_the_endpoint(self):
+        for pad in ("test_mode", "test_reset", "scan_clk", "scan_enable"):
+            self.assertIn(f"input  wire          {pad}", self.verilog, pad)
+        self.assertIn("input  wire          scan_in", self.verilog)
+        self.assertIn("output wire          scan_out", self.verilog)
+        self.assertIn("wire          dft_dft_cpu_hold;", self.verilog)
+        self.assertIn("wire          dft_dft_scan_reset;", self.verilog)
+        self.assertIn("assign dft_scan_in_0 = scan_in;", self.verilog)
+        self.assertIn("assign scan_out = dft_scan_out_0;", self.verilog)
+
+    def test_the_cpu_reset_uses_the_endpoint_hold_not_its_scan_reset(self):
+        assignments = re.findall(r"^\s*reset = (.*?);", self.verilog, re.MULTILINE)
+        self.assertTrue(assignments)
+        final = assignments[-1]
+        self.assertIn("dft_dft_cpu_hold", final, final)
+        self.assertIn("mbist_ram_cpu_hold", final, final)
+        self.assertIn("mbist_rom_cpu_hold", final, final)
+        self.assertNotIn("dft_dft_scan_reset", final, final)
+
+    def test_the_mbist_session_uses_the_synchronised_test_mode(self):
+        for controller in ("mbist_ram", "mbist_rom"):
+            assignment = re.search(
+                rf"assign {controller}_test_session = (\w+);", self.verilog)
+            self.assertIsNotNone(assignment, controller)
+            self.assertIn("test_mode_sync", assignment.group(1),
+                          "the MBIST session must use the endpoint's 2FF output")
+
+    def test_the_endpoint_is_a_real_test_controller_not_just_a_budget(self):
+        # scan_enable is synchronised and kept, and the reset is a separate
+        # output; that is the part that keeps a shift from clearing the chain
+        self.assertIn("dft_scan_enable_sync", self.verilog)
+        self.assertIn("assign dft_dft_cpu_hold = dft_dft_test_mode_sync1;",
+                      self.verilog)
+        self.assertIn("assign dft_dft_scan_reset = dft_dft_test_reset_sync;",
+                      self.verilog)
+
+    def test_the_summary_records_the_separate_reset_policy(self):
+        self.assertEqual(self.summary["scan_reset"],
+                         "dft_scan_reset is separate from dft_cpu_hold")
+        self.assertIn("Wishbone ACK", self.summary["bist_ownership"])
+
+    def test_synthesis_has_no_conflicting_drivers(self):
+        result = subprocess.run(
+            [
+                "yosys", "-p",
+                "read_verilog -sv sram_bb.v; "
+                "read_verilog VexRiscv_Min.v; "
+                "read_verilog -sv vexriscv.v; "
+                "synth -top vexriscv; stat",
+            ],
+            cwd=self.build_dir, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-3000:])
+        log = result.stdout + result.stderr
+        self.assertNotIn("multiple conflicting drivers", log)
+
+
+if __name__ == "__main__":
+    unittest.main()

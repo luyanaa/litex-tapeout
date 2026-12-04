@@ -66,6 +66,10 @@ def check_budget(budget, manifest):
     the reserved pins is the failure this exists for: it means the SoC that was
     synthesised cannot reach every chain, so some of the design is untestable and
     re-running the flow with the same numbers would not fix it.
+
+    ``shift_clocks`` is compared too, not just the pin count.  A manifest whose
+    chains are shifted by a clock the SoC never routed is exactly as unreachable
+    as a chain without a pin, and checking only pins would let it through.
     """
 
     problems = []
@@ -80,6 +84,12 @@ def check_budget(budget, manifest):
         extra = ", ".join(sorted(needed_domains - reserved_domains))
         problems.append(
             f"the stitched chains use clock domains the SoC did not reserve: {extra}")
+    reserved_shift = set(budget.get("shift_clocks") or ())
+    needed_shift = set(manifest.get("shift_clocks") or ())
+    if not needed_shift <= reserved_shift:
+        extra = ", ".join(sorted(needed_shift - reserved_shift))
+        problems.append(
+            f"the stitched chains are shifted by clocks the SoC did not route: {extra}")
     if budget.get("bank_selected") is False and manifest.get("bank_selected"):
         problems.append("the stitched architecture is bank-selected but the SoC "
                         "reserved parallel scan")
@@ -96,10 +106,18 @@ class ASICDftEndpoint(Module):
     """The ports one test access endpoint exposes, plus a CPU hold.
 
     No CSR and no dependence on the CPU: manufacturing test has to work on a die
-    whose firmware never booted, so the control comes from pins only. ``cpu_hold``
-    is derived combinational and asserted in test mode, which is what lets a
-    tester shift a chain without the CPU writing to the registers it is shifting
-    through.
+    whose firmware never booted, so the control comes from pins only.
+
+    The reset policy is deliberately split.  ``test_mode`` holds the CPU still
+    (``cpu_hold``); ``test_reset`` is a *scan-chain* reset and is exported as
+    ``scan_reset``.  Tying ``test_reset`` into the CPU hold would be harmless only
+    if the CPU hold never reached a scanned flop's asynchronous reset -- and it
+    usually does.  In that case, holding the reset through a shift would clear
+    every flop being shifted, so ``scan_reset`` is kept separate and is the only
+    signal DFT insertion may connect to the scan reset tree.
+
+    All pin inputs are asynchronous to the SoC, so they are synchronised here
+    before they drive anything combinational.
     """
 
     def __init__(self, chains=1, scan_clk="scan_clk"):
@@ -114,9 +132,12 @@ class ASICDftEndpoint(Module):
         self.scan_in = [Signal(name=f"scan_in_{index}") for index in range(chains)]
         self.scan_out = [Signal(name=f"scan_out_{index}") for index in range(chains)]
 
-        #: high while the design is not allowed to execute: asserted in test mode,
-        #: and in reset
+        #: high while the design is not allowed to execute: asserted in test mode
         self.cpu_hold = Signal(name="dft_cpu_hold")
+        #: the only reset DFT insertion may connect to the scan chain reset tree
+        self.scan_reset = Signal(name="dft_scan_reset")
+        #: test mode after synchronisation, for the MBIST/test-session logic
+        self.test_mode_sync = Signal(name="dft_test_mode_sync")
 
         # these ports are connected by DFT insertion, not by RTL, so synthesis
         # must be told to keep them; without this an unused scan_in disappears
@@ -124,8 +145,28 @@ class ASICDftEndpoint(Module):
         for signal in ([self.test_mode, self.scan_enable, self.test_reset,
                         self.scan_clk] + self.scan_in + self.scan_out):
             signal.attr.add("keep")
+        self.scan_reset.attr.add("keep")
 
-        self.comb += self.cpu_hold.eq(self.test_mode | self.test_reset)
+        # two flops on each asynchronous pin, marked so synthesis and PnR keep
+        # them together and STA does not treat them as ordinary logic
+        meta = {}
+        for name, source in (("test_mode", self.test_mode),
+                             ("test_reset", self.test_reset),
+                             ("scan_enable", self.scan_enable)):
+            stages = [Signal(name=f"dft_{name}_meta")]
+            stages += [Signal(name=f"dft_{name}_sync")]
+            for signal in stages:
+                signal.attr.add("async_reg")
+            self.sync += [stages[0].eq(source), stages[1].eq(stages[0])]
+            meta[name] = stages[-1]
+        self.comb += [
+            self.test_mode_sync.eq(meta["test_mode"]),
+            self.scan_reset.eq(meta["test_reset"]),
+            # The CPU is held by test mode, not by test_reset.  A scan reset
+            # must be assertable and releasable without changing cpu_hold.
+            self.cpu_hold.eq(meta["test_mode"]),
+        ]
+        self.scan_enable_sync = meta["scan_enable"]
 
     def ports(self):
         """The signals the SoC top level has to expose."""
