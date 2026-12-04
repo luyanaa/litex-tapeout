@@ -65,7 +65,7 @@
       pkgs' = difetto.legacyPackages.${system};
     in {
       inherit (pkgs') quaigh;
-      python = pkgs'.python3.withPackages (ps: [ps.nl2bench ps.pyosys]);
+      python = pkgs'.python3.withPackages (ps: [ps.nl2bench ps.pyosys ps.pyyaml]);
     };
 
     mkShell = system: let
@@ -75,6 +75,14 @@
       # interpreter and LibreLane itself; the overlay above replaces openroad and
       # adds yosys-difetto, and `librelane-plugins` is what makes LibreLane load
       # the DFT steps.
+      #
+      # `librelane-shell` is `devshell.mkShell`, an old-style derivation with
+      # `overrideDerivation` and no `overrideAttrs`, so a shellHook cannot be
+      # appended here.  The plugin path travels as an environment entry instead:
+      # create-shell.nix forwards `extra-env` to `devshell.mkShell`, which
+      # exports each name/value pair.  It points at the plugin derivation rather
+      # than `command -v yosys` because env values are expanded when the shell is
+      # built, not when it starts.
       pkgs.librelane-shell.override {
         extra-packages = with pkgs; [
           yosys-difetto
@@ -82,16 +90,18 @@
           python3
         ];
         librelane-plugins = ps: with ps; [librelane-plugin-difetto];
+        extra-env = [
+          {
+            name = "DIFETTO_PLUGIN";
+            value = "${pkgs.yosys-difetto}/share/yosys/plugins/difetto.so";
+          }
+        ];
       };
   in {
     devShells = nix-eda.forAllSystems (system: let
       pkgs = mkPkgs system;
     in {
-      default = (mkShell system).overrideAttrs (attrs: {
-        shellHook = (attrs.shellHook or "") + ''
-          export DIFETTO_PLUGIN="$(dirname "$(command -v yosys)")/../share/yosys/plugins/difetto.so"
-        '';
-      });
+      default = mkShell system;
       # Everything the DFT chain needs and nothing else: the matching yosys with
       # the difetto passes (`boundary_scan`/`scan_replace`/`sdff_cut`), quaigh,
       # and the python that carries nl2bench + pyosys for the BENCH export.

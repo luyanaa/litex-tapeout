@@ -1712,9 +1712,13 @@ nix build --impure --print-out-paths --expr '
   in pkgs.python3.withPackages (ps: with ps; [pyosys bitarray click pyyaml])'
 ```
 
-（注：顶层 `flake.nix` 的 `devShells.default` 目前是坏的——`mkShell system` 返回的不是带
-`overrideAttrs` 的 derivation，`nix develop` 直接报 `attribute 'overrideAttrs' missing`；
-`.#cut` 这个 shell 是好的，`nix develop .#cut` 可以正常进。这条不影响本节的执行路径，但需要修。）
+（注：顶层 `flake.nix` 的 `devShells.default` 原先进不去：`mkShell system` 返回的是
+`devshell.mkShell` 的老式 derivation，没有 `overrideAttrs`，`nix develop` 直接报
+`attribute 'overrideAttrs' missing`。现在把 `DIFETTO_PLUGIN` 作为 `extra-env` 传给
+`librelane-shell.override`（`create-shell.nix` 会把它转发给 `devshell.mkShell` 并 export），
+`default` 就是 `mkShell system` 本身；`nix eval .#devShells.x86_64-linux.default.name` 通过，
+生成的环境脚本里 `DIFETTO_PLUGIN` 指向 `<yosys-difetto>/share/yosys/plugins/difetto.so`。
+`.#cut` 的 python 同时补了 `pyyaml`，所以下面的 `run_chain.py` 命令可以直接跑。）
 
 **真实产物上跑出什么。** 用 `build/ihp130/vexriscv/dft/{5-cutaway.v,4-chains.yaml,7-test-vectors.txt,
 7-golden.txt}` 直接跑 `assemble.py`：pyosys 读入网表、`hierarchy` 通过、端口枚举完成，然后在名字解析处
