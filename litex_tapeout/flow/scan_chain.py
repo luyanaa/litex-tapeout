@@ -647,6 +647,12 @@ def _suffix(cell):
     return dft._split_prefix(cell, "sg13cmos5l")
 
 
+def _plain(name):
+    """A cell name without Yosys's leading backslash for escaped identifiers."""
+
+    return name[1:] if name.startswith("\\") else name
+
+
 def _scan_types():
     return set(dft.SCAN_CELL_SUFFIXES.values())
 
@@ -875,10 +881,23 @@ def chain_report(scanned_text, chain_text, chained_text=None):
     (``missing``), one that names a flop twice shifts the same cell twice
     (``duplicates``), and one that names something that is not there is a stale
     file (``unknown``).  All three are silent in the tools that consume the file.
+
+    Which netlist is the authority is not a detail: ``boundary_scan`` leaves
+    ``_difetto_ibsr``/``_difetto_obsr`` module definitions in ``3-scanned.v``,
+    so a boundary-scan register's flop is named ``\\rising.bits[0]._store_``
+    inside its definition, while the chain holds the *flattened* path
+    ``din.ibsr.rising.bits[0]._store_``.  Comparing those two name spaces
+    reports a complete chain as missing cells.  The chained netlist is the one
+    the stitcher flattened and named, so it is the authority whenever it
+    exists; the scanned netlist remains the fallback for a run that has not
+    stitched yet.  Yosys's leading backslash on escaped identifiers is removed
+    from both sides before comparing.
     """
 
-    in_netlist = scan_cell_names(scanned_text)
-    found = chains(chain_text)
+    authority = chained_text if chained_text is not None else scanned_text
+    in_netlist = [_plain(name) for name in scan_cell_names(authority)]
+    found = [[_plain(instance) for instance in chain]
+             for chain in chains(chain_text)]
     seen = {}
     for chain in found:
         for instance in chain:
@@ -994,7 +1013,11 @@ def measure(out_dir):
             {name: count for name, count in sequential_cells(mapped_text).items()
              if name not in flops})
 
-    replaced = scan_cells(scanned_text) if scanned_text is not None else None
+    # Same authority as `chain_report`: the chained netlist is the flattened
+    # one, so module definitions cannot be counted instead of their instances.
+    # Before the stitch step, the scanned netlist is everything there is.
+    authority_text = chained_text if chained_text is not None else scanned_text
+    replaced = scan_cells(authority_text) if authority_text is not None else None
     ports = scan_ports(scanned_text) if scanned_text is not None else None
     inputs, outputs = port_counts(cutaway_text)
     cutaway = None

@@ -1880,6 +1880,30 @@ Error: 2 test vector name(s) ... have no place in the scan chain: 'scan_enable[0
 `build/ihp130/vexriscv/dft` 那套）如果重跑，同样会经过这六个阶段；`-max_chains 4` 的真实分链仍要
 等磁盘（§18.6 ②）。
 
+### 19.6 接手修正：分层网表的链完整性不再误报
+
+§19.1 的产物里 `scan_chain_complete` 是 `false`、`scan_chain_missing` 是 1，但链本身是完整的：
+`4-chained.v` 里 6 个 cell 都在。原因不在链，而在"谁是名字的权威网表"：
+
+- `boundary_scan` 把 `_difetto_ibsr` / `_difetto_obsr` 的模块**定义**留在 `3-scanned.v` 里，
+  定义内部的 store flop 叫 `\rising.bits[0]._store_`；
+- 链文件里的名字是摊平后的实例路径 `din.ibsr.rising.bits[0]._store_`。
+
+拿前者去比后者，一条完整的链会被判成"少一个 cell"；`scan_flops` 也只数到 4（两个模块定义各算
+一次）而不是 6。这是检查器的误报，不是链的缺陷。
+
+修正两处，都是同一件事的两面：
+
+- `chain_report()` 在 `4-chained.v` 存在时用它作名字权威——它才是 stitcher 摊平、命名的那份网表；
+  不存在时才退回 `3-scanned.v`。比较前去掉 Yosys 转义标识符的前导 `\`。
+- `measure()` 的 `scan_flops` 用同一份权威网表，因此分层 BSR 设计上报的是实例数（6），不再把
+  模块定义当成实例数（4）。
+
+`tests/test_scan_chain.py` 新增两条：分层网表按摊平名比较后 `complete=True`；把 YAML 里的
+`din.ibsr.rising.bits[0]._store_` 删掉后仍然 `complete=False`、`missing=1`。后者是这次修正的
+**反向对照**——改的是名字权威，不是把检查放水。用 `build/dft-small` 的真实产物重算：
+`scan_flops=6`、`scan_chain_flops=6`、`missing=0`、`complete=True`、`connected=True`。
+
 ## 20. MbistCSR 接入：CSR 能启动、第二个时钟域、以及哪一步真的被证明了
 
 §19 之前，MBIST 在 SoC 里的接线（`a9efac3`）就已经在了：两个 `MbistCSR`、两个

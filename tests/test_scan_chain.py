@@ -93,6 +93,87 @@ module top(scan_in, scan_out, scan_enable, clk, d, q);
 endmodule
 """
 
+# A boundary-scan netlist before the stitch step: `boundary_scan` leaves the
+# `_difetto_ibsr` module definition in the file, so the store flop is named
+# `\rising.bits[0]._store_` *inside a definition*.  The chain names the
+# flattened instance, `din.ibsr.rising.bits[0]._store_`.  Comparing the two
+# name spaces directly reports a complete chain as incomplete.
+HIERARCHICAL_SCANNED = r"""\
+module ibsr_module (CLK, TEST, D, Q);
+  input CLK;
+  input TEST;
+  input [0:0] D;
+  output [0:0] Q;
+  sg13cmos5l_sdfrbpq_1 \rising.bits[0]._store_ (
+    .CLK(CLK),
+    .D(D),
+    .Q(Q),
+    .RESET_B(1'h1)
+  );
+endmodule
+
+module top (clk, din, dout, scan_in, scan_out, scan_enable);
+  input clk;
+  input din;
+  output dout;
+  input scan_in;
+  output scan_out;
+  input scan_enable;
+  sg13cmos5l_sdfrbpq_1 _0_ (
+    .CLK(clk),
+    .D(din),
+    .Q(dout),
+    .RESET_B(1'h1),
+    .SCD(scan_in),
+    .SCE(scan_enable)
+  );
+  ibsr_module \din.ibsr  (
+    .CLK(clk),
+    .TEST(1'h0),
+    .D(din),
+    .Q(resolved)
+  );
+endmodule
+"""
+
+HIERARCHICAL_CHAIN_YML = """\
+- name: chain_0
+  partitions:
+  - name: default
+    scan_lists:
+    - insts:
+      - _0_
+      - din.ibsr.rising.bits[0]._store_
+"""
+
+HIERARCHICAL_CHAINED = r"""\
+module top (clk, din, dout, scan_in, scan_out, scan_enable);
+  input clk;
+  input din;
+  output dout;
+  input scan_in;
+  output scan_out;
+  input scan_enable;
+  sg13cmos5l_sdfrbpq_1 _0_ (
+    .CLK(clk),
+    .D(din),
+    .Q(dout),
+    .RESET_B(1'h1),
+    .SCD(scan_in),
+    .SCE(scan_enable)
+  );
+  sg13cmos5l_sdfrbpq_1 \din.ibsr.rising.bits[0]._store_ (
+    .CLK(clk),
+    .D(din),
+    .Q(n2),
+    .RESET_B(1'h1),
+    .SCD(dout),
+    .SCE(scan_enable)
+  );
+  assign scan_out = n2;
+endmodule
+"""
+
 CUTAWAY = """\
 module top(d, q, _00001_, _00002_, u_ram_A_DOUT);
   input d;
@@ -342,6 +423,34 @@ def test_an_unwired_scan_cell_on_a_short_chain():
 def test_a_flop_missing_from_the_chain_is_not_a_pass(tmp_path):
     _write(tmp_path, scanned=SCANNED,
            chain_yml=CHAIN_YML.replace("      - _1_\n", ""))
+    measured = scan_chain.measure(tmp_path)
+    assert measured["scan_chain_complete"] is False
+    assert measured["scan_chain_missing"] == 1
+    assert measured["scan_chain_flops"] == 1
+
+
+def test_a_hierarchical_netlist_is_compared_by_its_flattened_names(tmp_path):
+    """A boundary-scan module definition is not the instance the chain names."""
+
+    _write(tmp_path, scanned=HIERARCHICAL_SCANNED,
+           chain_yml=HIERARCHICAL_CHAIN_YML, chained=HIERARCHICAL_CHAINED)
+    measured = scan_chain.measure(tmp_path)
+    # the scanned file names the definition's `\rising.bits[0]._store_`; the
+    # chain names the flattened `din.ibsr.rising.bits[0]._store_`, and both the
+    # membership check and the flop count must use the flattened name
+    assert measured["scan_flops"] == 2
+    assert measured["scan_chain_flops"] == 2
+    assert measured["scan_chain_complete"] is True
+    assert measured["scan_chain_connected"] is True
+
+
+def test_a_flop_missing_from_a_hierarchical_chain_is_still_caught(tmp_path):
+    """The negative control for the flattened-name comparison."""
+
+    missing = HIERARCHICAL_CHAIN_YML.replace(
+        "      - din.ibsr.rising.bits[0]._store_\n", "")
+    _write(tmp_path, scanned=HIERARCHICAL_SCANNED, chain_yml=missing,
+           chained=HIERARCHICAL_CHAINED)
     measured = scan_chain.measure(tmp_path)
     assert measured["scan_chain_complete"] is False
     assert measured["scan_chain_missing"] == 1
