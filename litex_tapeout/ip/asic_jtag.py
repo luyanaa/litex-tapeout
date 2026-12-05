@@ -6,8 +6,10 @@ from RTL while still presenting the interface LiteX's ``JTAGPHY`` expects.
 
 This module deliberately separates three things that have different owners:
 
-* :class:`ASICJTAGTAP` owns the TCK domain, the TAP FSM, the active instruction
-  and the TDO output register.  It is the physical TAP.
+* :class:`ASICJTAGTAP` owns the TAP FSM, the active instruction and the TDO
+  output register.  It owns the falling-edge TCK domain always, and the
+  rising-edge TCK domain when ``own_jtag_domain=True``.  When nested under a
+  PHY, ``own_jtag_domain=False`` makes it share the PHY's rising-edge domain.
 * :class:`ASICJTAGEndpoint` is a primitive-compatible view of one data
   register.  ``JTAGPHY`` sees the same ``tck/tdi/tdo/reset/capture/shift``
   signals it would see from an FPGA BSCAN primitive.
@@ -168,7 +170,7 @@ class ASICJTAGTAP(Module):
 
     def __init__(self, pads, ir_width=IR_WIDTH, idcode=DEFAULT_IDCODE,
                  boundary_register=None, test_control=None, mbist_status=None,
-                 scan_config=None):
+                 scan_config=None, own_jtag_domain=True, status_word=None):
         if idcode & 1 == 0:
             raise ValueError("IDCODE bit 0 must be 1 (IEEE 1149.1)")
         if ir_width < 5:
@@ -188,16 +190,22 @@ class ASICJTAGTAP(Module):
 
         # TCK and its falling-edge companion.  These are two real clock
         # domains; do not collapse this into a combinational inverter.
-        self.clock_domains.cd_jtag = ClockDomain("jtag")
+        #
+        # ``own_jtag_domain=False`` is used when this TAP is nested under
+        # LiteX's JTAGPHY: the PHY already owns the rising-edge TCK domain, and
+        # letting the TAP create a second same-source domain is exactly the
+        # clock-tree/STA defect this split avoids.  The TAP still owns its
+        # negedge domain; its rising-edge logic resolves against the PHY domain.
+        self.own_jtag_domain = own_jtag_domain
         self.clock_domains.cd_jtag_neg = ClockDomain("jtag_neg")
-        self.comb += [
-            ClockSignal("jtag").eq(self.tck),
-            ClockSignal("jtag_neg").eq(~self.tck),
-        ]
-        self.specials += [
-            AsyncResetSynchronizer(self.cd_jtag, ~self.trst_n),
-            AsyncResetSynchronizer(self.cd_jtag_neg, ~self.trst_n),
-        ]
+        self.comb += ClockSignal("jtag_neg").eq(~self.tck)
+        if own_jtag_domain:
+            self.clock_domains.cd_jtag = ClockDomain("jtag")
+            self.comb += ClockSignal("jtag").eq(self.tck)
+            self.specials += AsyncResetSynchronizer(
+                self.cd_jtag, ~self.trst_n)
+        self.specials += AsyncResetSynchronizer(
+            self.cd_jtag_neg, ~self.trst_n)
 
         # TAP state machine.  It is reused, not reimplemented.
         self.submodules.tap = ClockDomainsRenamer("jtag")(JTAGTAPFSM(self.tms))
@@ -233,7 +241,7 @@ class ASICJTAGTAP(Module):
         self.submodules.bypass = dr(1, Constant(0))
         self.submodules.test_control = dr(32)
         self.submodules.mbist_control = dr(32)
-        self.submodules.mbist_status = dr(32, Constant(0))
+        self.submodules.mbist_status = dr(32)
         self.submodules.analog_test = dr(16)
         self.submodules.scan_config = dr(16)
         self.boundary = (boundary_register
@@ -241,6 +249,14 @@ class ASICJTAGTAP(Module):
                          else self.bypass)
         if boundary_register is not None:
             self.submodules.boundary = boundary_register
+
+        # The status word is supplied by the SoC's status CDC in the TCK
+        # domain.  A standalone TAP has no policy layer to ask, so it presents
+        # zero until one is wired.
+        if status_word is None:
+            self.comb += self.mbist_status.capture_value.eq(0)
+        else:
+            self.comb += self.mbist_status.capture_value.eq(status_word)
 
         # Only the selected DR may capture, shift or update.  Driving all
         # registers from the global TAP strokes would make a scan of IDCODE
@@ -375,19 +391,36 @@ def add_asic_jtagbone(soc, tap, opcode=IR_LITEX_STREAM, data_width=8,
     This is the ASIC equivalent of ``SoC.add_jtagbone()``.  It does not select
     an FPGA device or inspect ``platform.jtag_support``; the TAP is supplied by
     the caller.  The endpoint opcode must be unique.
+
+    The TAP must have been created with ``own_jtag_domain=False``.  It is nested
+    under the PHY so both share the PHY's single rising-edge ``jtag`` clock
+    domain; the TAP still owns its falling-edge domain.  Nesting is why the TAP
+    is not added to ``soc.submodules`` separately.
     """
 
     from litex.soc.cores.jtag import JTAGPHY
     from litex.soc.cores.uart import UARTBone
 
+    if getattr(tap, "own_jtag_domain", True):
+        raise ValueError(
+            "add_asic_jtagbone needs ASICJTAGTAP(..., own_jtag_domain=False) "
+            "so the TAP and PHY share one TCK clock domain")
+
     endpoint = tap.add_endpoint(opcode, name=f"{name}_endpoint")
     phy = JTAGPHY(jtag=endpoint, data_width=data_width,
                   clock_domain=clock_domain)
+    # The TAP is a child of the PHY: its rising-edge logic then resolves to
+    # the PHY's local jtag domain instead of creating a sibling domain with
+    # the same TCK source.  The TAP's negedge domain remains local to it.
+    phy.submodules.tap = tap
+    # UARTBone owns the PHY as its ``phy`` submodule; do not also add the PHY
+    # at the SoC level, or the same fragment would be elaborated twice.
     bone = UARTBone(phy=phy, clk_freq=soc.sys_clk_freq,
                     address_width=soc.bus.address_width)
-    # Both PHY and TAP own a local TCK clock domain.  Migen requires such
-    # submodules to be named, so do not append them anonymously.
-    soc.submodules.jtag_phy = phy
     soc.submodules.jtagbone = bone
+    # Keep the handles available without LiteXModule's __setattr__ adding
+    # another submodule with the same object.
+    object.__setattr__(soc, "jtag_tap", tap)
+    object.__setattr__(soc, "jtag_phy", phy)
     soc.bus.add_master(name, bone.wishbone)
     return phy, bone

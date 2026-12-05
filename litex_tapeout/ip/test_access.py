@@ -287,6 +287,7 @@ class TestModeController(Module):
         self.scan_enable = Signal()
         self.scan_clock_enable = Signal()
         self.cpu_hold = Signal()
+        self.cpu_hold_request = Signal()
         self.mbist_session = Signal()
         self.mbist_start = Signal()
         self.mbist_abort = Signal()
@@ -328,7 +329,7 @@ class TestModeController(Module):
             # The CPU is held for the whole test session.  scan_reset is not
             # part of this expression; it may reach a scanned flop's async
             # reset and must be usable without stopping the CPU hold policy.
-            self.cpu_hold.eq(self.test_mode),
+            self.cpu_hold.eq(self.test_mode | self.cpu_hold_request),
             self.mbist_session.eq(ownership.mbist_session),
             self.mbist_start.eq(ownership.mbist_start),
             self.mbist_abort.eq(ownership.mbist_abort),
@@ -394,12 +395,15 @@ class TestStatusCSR(Module, AutoCSR):
             "done sticky, bit 13: failed sticky, bit 14: timeout sticky"))
         self._clear = CSRStorage(1, description=(
             "Write 1 to clear the sticky done/failed/timeout bits."))
+        self.clear = Signal()
+        self.word = Signal(16)
+        self.comb += self.word.eq(self._status.status)
 
         done_sticky = Signal(name="test_status_done_sticky")
         failed_sticky = Signal(name="test_status_failed_sticky")
         timeout_sticky = Signal(name="test_status_timeout_sticky")
         self.sync += [
-            If(self._clear.re,
+            If(self._clear.re | self.clear,
                done_sticky.eq(0),
                failed_sticky.eq(0),
                timeout_sticky.eq(0),
@@ -426,6 +430,198 @@ class TestStatusCSR(Module, AutoCSR):
             timeout_sticky,
             Constant(0),
         ))
+
+
+class TestControlCDC(Module):
+    """Carry a 32-bit JTAG command into the system-domain request record.
+
+    The command register lives in the TCK domain and is stable across the
+    handshake.  A request toggle crosses into ``sys``; the system side captures
+    the *stable* payload only after the toggle has been synchronised, then
+    acknowledges it with a second toggle.  There is never a per-bit 2FF on the
+    command bus, and a second command while the first is outstanding is
+    rejected instead of overwriting the payload.
+
+    The command bit map is the first project map (not an IEEE-mandated one):
+
+    ===== =====================================================
+    bit   meaning
+    ===== =====================================================
+    0     request a test session
+    1     release the test session
+    2     independent CPU-hold request
+    3     select internal scan (scan enable + scan clock gate)
+    4     select MBIST and issue one start pulse
+    5     select analog test
+    6     select loader/debug access
+    7     clear sticky status (one pulse)
+    11:8  analog/instrument select
+    15:12 scan target/bank (reserved for the scan architecture)
+    31:16 reserved
+    ===== =====================================================
+
+    ``busy`` is in the TCK domain and tells the host why a new Update-DR was
+    not accepted.  ``rejected`` is a one-cycle TCK pulse for the same event.
+    """
+
+    __test__ = False
+
+    def __init__(self, command, strobe, request=None):
+        self.command = command
+        self.strobe = strobe
+        self.request = request if request is not None else TestRequest()
+        self.request_valid = Signal()
+        self.busy = Signal()
+        self.rejected = Signal()
+        self.clear = Signal()
+        self.cpu_hold_request = Signal()
+
+        # TCK-side request/acknowledge state.
+        req_toggle = Signal(name="test_control_req")
+        ack_meta = Signal(name="test_control_ack_meta")
+        ack_sync = Signal(name="test_control_ack_sync")
+        ack_toggle = Signal(name="test_control_ack_toggle")
+        command_hold = Signal(32, name="test_control_command_hold")
+        for signal in (ack_meta, ack_sync):
+            signal.attr.add("async_reg")
+            signal.attr.add("keep")
+        command_hold.attr.add("keep")
+        self.sync.jtag += [
+            ack_meta.eq(ack_toggle),
+            ack_sync.eq(ack_meta),
+            self.rejected.eq(0),
+            If(self.strobe,
+               If(~self.busy,
+                  command_hold.eq(self.command),
+                  req_toggle.eq(~req_toggle),
+                  self.busy.eq(1),
+                  ).Else(
+                      self.rejected.eq(1),
+                  ),
+               ).Else(
+                   If(ack_sync == req_toggle,
+                      self.busy.eq(0),
+                      ),
+               ),
+        ]
+
+        # System-side synchronisers and command application.
+        req_meta = Signal(name="test_control_req_meta")
+        req_sync = Signal(name="test_control_req_sync")
+        for signal in (req_meta, req_sync):
+            signal.attr.add("async_reg")
+            signal.attr.add("keep")
+        cmd = command_hold
+        self.sync.sys += [
+            req_meta.eq(req_toggle),
+            req_sync.eq(req_meta),
+            self.request_valid.eq(0),
+            self.clear.eq(0),
+            self.request.mbist_start.eq(0),
+            self.request.mbist_abort.eq(0),
+            If(req_sync != ack_toggle,
+               ack_toggle.eq(req_sync),
+               self.request_valid.eq(1),
+               If(cmd[1],
+                  # Release wins over every request bit in the same word.
+                  self.request.test_mode.eq(0),
+                  self.request.mode.eq(MODE_IDLE),
+                  self.request.scan_enable.eq(0),
+                  self.request.scan_reset.eq(0),
+                  self.request.scan_clock_enable.eq(0),
+                  self.request.mbist_start.eq(0),
+                  self.request.mbist_abort.eq(0),
+                  self.request.loader_enable.eq(0),
+                  self.request.analog_enable.eq(0),
+                  self.request.analog_select.eq(0),
+                  self.cpu_hold_request.eq(0),
+                  ).Elif(cmd[0],
+                        self.request.test_mode.eq(1),
+                        self.request.mode.eq(Mux(cmd[3], MODE_SCAN,
+                                            Mux(cmd[4], MODE_MBIST,
+                                                Mux(cmd[5], MODE_ANALOG,
+                                                    Mux(cmd[6], MODE_LOADER,
+                                                        MODE_IDLE))))),
+                        self.request.scan_enable.eq(cmd[3]),
+                        self.request.scan_reset.eq(0),
+                        self.request.scan_clock_enable.eq(cmd[3]),
+                        self.request.mbist_start.eq(cmd[4]),
+                        self.request.mbist_abort.eq(0),
+                        self.request.loader_enable.eq(cmd[6]),
+                        self.request.analog_enable.eq(cmd[5]),
+                        self.request.analog_select.eq(cmd[8:12]),
+                        self.cpu_hold_request.eq(cmd[2]),
+                        ).Elif(cmd[2],
+                              self.cpu_hold_request.eq(1),
+                              ),
+               If(cmd[7],
+                  self.clear.eq(1),
+                  ),
+               ),
+        ]
+
+
+class TestStatusCDC(Module):
+    """Carry the system-domain status word into the TAP's TCK domain.
+
+    Status is a level, not an event that can be lost: the system side keeps the
+    latest value, sends one stable snapshot at a time, and only starts the next
+    transfer after the TAP acknowledges the previous one.  A value that changes
+    during a transfer is retained and sent afterwards.  The TAP never captures
+    a live multi-bit value directly; it sees the held snapshot in
+    ``status_word``.
+    """
+
+    __test__ = False
+
+    def __init__(self, status):
+        self.status = status
+        self.status_word = Signal(32)
+
+        status_ext = Signal(32)
+        self.comb += status_ext.eq(Cat(status,
+                                       Constant(0, 32 - len(status))))
+
+        # System side: keep the latest value and one transfer at a time.
+        status_latest = Signal(32)
+        status_hold = Signal(32)
+        status_pending = Signal()
+        req_toggle = Signal(name="test_status_req")
+        ack_meta = Signal(name="test_status_ack_meta")
+        ack_sync = Signal(name="test_status_ack_sync")
+        ack_toggle = Signal(name="test_status_ack_toggle")
+        for signal in (ack_meta, ack_sync):
+            signal.attr.add("async_reg")
+            signal.attr.add("keep")
+        status_hold.attr.add("keep")
+        self.sync.sys += [
+            If(status_ext != status_latest,
+               status_latest.eq(status_ext),
+               status_pending.eq(1),
+               ),
+            If(status_pending & (req_toggle == ack_sync),
+               status_hold.eq(status_latest),
+               req_toggle.eq(~req_toggle),
+               status_pending.eq(0),
+               ),
+            ack_meta.eq(ack_toggle),
+            ack_sync.eq(ack_meta),
+        ]
+
+        # TCK side: capture the held snapshot, then acknowledge.
+        req_meta = Signal(name="test_status_req_meta")
+        req_sync = Signal(name="test_status_req_sync")
+        for signal in (req_meta, req_sync):
+            signal.attr.add("async_reg")
+            signal.attr.add("keep")
+        self.sync.jtag += [
+            req_meta.eq(req_toggle),
+            req_sync.eq(req_meta),
+            If(req_sync != ack_toggle,
+               self.status_word.eq(status_hold),
+               ack_toggle.eq(req_sync),
+               ),
+        ]
 
 
 class JtagDataRegister(Module):

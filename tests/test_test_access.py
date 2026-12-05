@@ -75,6 +75,25 @@ def test_the_cpu_hold_does_not_include_scan_reset():
     run_simulation(dut, bench())
 
 
+def test_an_independent_cpu_hold_request_is_not_a_test_session():
+    dut = TestModeController(with_loader=False)
+
+    def bench():
+        yield dut.request.test_mode.eq(0)
+        yield dut.cpu_hold_request.eq(1)
+        yield
+        assert (yield dut.cpu_hold) == 1
+        assert (yield dut.test_mode) == 0
+        assert (yield dut.scan_reset) == 0
+        assert (yield dut.scan_enable) == 0
+
+        yield dut.cpu_hold_request.eq(0)
+        yield
+        assert (yield dut.cpu_hold) == 0
+
+    run_simulation(dut, bench())
+
+
 def test_a_conflicting_request_enables_nobody():
     dut = TestModeController(with_loader=True)
 

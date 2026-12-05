@@ -131,17 +131,25 @@ class VexRiscvDftSoCTest(unittest.TestCase):
             self.assertIn(f"input  wire          {pad}", self.verilog, pad)
         for pad in ("jtag_tdo", "jtag_tdo_oe"):
             self.assertIn(f"output wire          {pad}", self.verilog, pad)
-        self.assertIn("jtag_tap (ASICJTAGTAP)", self.verilog)
-        self.assertIn("jtag_phy (JTAGPHY)", self.verilog)
+        # The TAP is nested under the PHY so there is exactly one
+        # rising-edge TCK domain.  The TAP keeps its own falling-edge domain.
+        self.assertIn("tap (ASICJTAGTAP)", self.verilog)
         self.assertIn("jtagbone (UARTBone)", self.verilog)
-
-        # The TAP's TCK domain is real; TDO is registered on the falling edge.
-        self.assertIn("assign jtag_tap_jtag_clk = jtag_tck;", self.verilog)
+        self.assertIn("phy (JTAGPHY)", self.verilog)
+        self.assertIn("assign jtag_clk = jtag_tck;", self.verilog)
         self.assertIn("assign jtag_neg_clk = (~jtag_tck);", self.verilog)
-        # JTAGPHY currently creates a second same-source TCK domain.  This is
-        # recorded as a known physical-design issue in docs §24.3; the test
-        # deliberately asserts it so a future merge changes the expectation.
-        self.assertIn("assign jtag_phy_jtag_clk = jtag_tck;", self.verilog)
+        self.assertNotIn("jtag_tap_jtag_clk", self.verilog)
+        self.assertNotIn("jtag_phy_jtag_clk", self.verilog)
+        self.assertEqual(self.verilog.count("assign jtag_clk = jtag_tck;"), 1)
+
+        # TEST_CONTROL/STATUS are bridged through request/ack CDC, not
+        # wired directly across TCK/sys.
+        self.assertIn("test_control_cdc (TestControlCDC)", self.verilog)
+        self.assertIn("test_status_cdc (TestStatusCDC)", self.verilog)
+        self.assertIn("control_cdc_test_control_command_hold", self.verilog)
+        self.assertIn("test_status_req_sync", self.verilog)
+        self.assertIn("assign status_ext = {16'd0, jtag_status_source};",
+                      self.verilog)
 
     def test_the_summary_records_the_separate_reset_policy(self):
         self.assertEqual(self.summary["scan_reset"],

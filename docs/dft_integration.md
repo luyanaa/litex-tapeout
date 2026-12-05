@@ -2345,8 +2345,12 @@ state machine does not provide:
   Capture/shift/update are qualified per selected DR, so scanning one register
   cannot alter the contents of another or give an unselected endpoint side
   effects.
-* TDO and TDO output-enable are registered on the falling TCK edge.  TRST is an
-  asynchronous reset synchronised into both the rising and falling TCK domains.
+* TDO and TDO output-enable are registered on the falling TCK edge.  In the
+  standalone TAP, TRST is an asynchronous reset synchronised into both the
+  rising and falling TCK domains.  In the nested `add_asic_jtagbone()` mode,
+  the falling domain still resets from TRST, but the shared rising domain uses
+  the PHY's system reset; asynchronous TRST reset of the shared TAP state is an
+  open item.
 
 `ASICJTAGEndpoint` presents the same `tck/tdi/tdo/reset/capture/shift/update` view
 that `JTAGPHY` receives from an FPGA BSCAN primitive.  `add_asic_jtagbone()` is
@@ -2374,6 +2378,12 @@ one `mbist_start` edge.  `TestModeController` already rejects conflicting fields
 must not create a transient that looks like a new `mbist_start` pulse or a mode change
 while `run_active` is true.
 
+The current `TestControlCDC` in `test_access.py` implements the second scheme for the
+32-bit `TEST_CONTROL` register: `strobe` is accepted only while `busy` is low, the held
+command word and one request toggle cross together, and `sys` applies the word only after
+the synchronised request is stable.  `TestStatusCDC` uses the same stable-payload
+acknowledge pattern in the reverse direction, one status snapshot at a time.
+
 Status is the reverse direction: a `sys -> jtag` snapshot (or async FIFO) of
 `TestStatus`, captured into a status DR.  Do not comb `TestStatus` directly into the
 TCK-clocked shift register: MBIST status bits are sys-domain and can change while the
@@ -2391,9 +2401,10 @@ host shifts.
 * `IhpClockGate` is optional and not enabled in the default build; the IHP Liberty
   mapping and `dont_touch` preservation must be checked in the actual synthesis run.
 * A real `ASICJTAGTAP` is implemented in `asic_jtag.py` and can be instantiated with
-  `LITEX_TAPEOUT_WITH_ASIC_JTAG=1`; the TEST_CONTROL/STATUS DR-to-`TestModeController`
-  CDC and a host-side protocol test are still open.  The TAP alone is not manufacturing
-  test access until those exist.
+  `LITEX_TAPEOUT_WITH_ASIC_JTAG=1`; `TEST_CONTROL` and `MBIST_STATUS` are now bridged
+  through request/ack CDC into `TestModeController`.  A host-side OpenOCD/protocol test
+  is still open; the TAP alone is not manufacturing test access until the full test
+  campaign exists.
 
 ## 24. ASIC JTAG TAP implementation status
 
@@ -2404,10 +2415,10 @@ The module is deliberately separate from `test_access.py`'s policy controller:
 |---|---|---|
 | Pad PHY | IHP/PDK adapter | not implemented; TDO/TDO_OE are explicit pads |
 | TAP | `ASICJTAGTAP` + `JTAGTAPFSM` | implemented in RTL |
-| IR/DR router | active IR + `dr_tdo` mux | implemented; DR placeholders not yet connected to policy |
+| IR/DR router | active IR + `dr_tdo` mux | implemented; TEST_CONTROL/TEST_STATUS wired, other DRs placeholders |
 | Stream PHY | LiteX `JTAGPHY` | endpoint adapter exists; opt-in SoC wiring implemented |
 | Wishbone bridge | LiteX `UARTBone` | `add_asic_jtagbone()` and opt-in SoC wiring implemented |
-| DFT policy | `TestModeController` | already implemented; TAP not yet driving it |
+| DFT policy | `TestModeController` | implemented; driven through TEST_CONTROL CDC |
 
 ### 24.1 Instruction map and register behaviour
 
@@ -2435,28 +2446,61 @@ updated to the corrected values (`0xA5` shifted with TDI=1 becomes `0xD2`).
 
 ### 24.3 Clock domains and physical-design caveats
 
-`ASICJTAGTAP` creates `cd_jtag` (rising TCK) and `cd_jtag_neg` (falling TCK); both
-have independent `AsyncResetSynchronizer` instances.  The negative domain is a real
-clock, not a combinational inverter, and must enter CTS/STA.  A manual Icarus
-testbench read the 32-bit IDCODE correctly and checked TDO_OE during Shift-DR.
+A standalone `ASICJTAGTAP` has two real clock domains: `cd_jtag` (rising TCK)
+and `cd_jtag_neg` (falling TCK).  The negative domain is a real clock, not a
+combinational inverter, and must enter CTS/STA.  A manual Icarus testbench read
+the 32-bit IDCODE correctly and checked TDO_OE during Shift-DR.
 
-`ASICJTAGEndpoint` is the intended `JTAGPHY` interface.  However, LiteX `JTAGPHY`
-currently creates its own `cd_jtag` even when given a custom endpoint.  That means
-`add_asic_jtagbone()` would create two same-source TCK domains; this is functionally
-workable but not acceptable as a final clock-tree/STA structure.  The next change
-must either share the TAP's TCK domain with `JTAGPHY` (small local adapter) or
-explicitly constrain and merge the two nets before PnR.  Do not describe the current
-adapter as fully wired until that is resolved.
+When `add_asic_jtagbone()` is used, the TAP is created with
+`own_jtag_domain=False` and nested under `JTAGPHY`; the PHY owns the only
+rising-edge `jtag` domain.  The generated SoC has one `assign jtag_clk =
+jtag_tck;` and one `jtag_neg_clk`, with no `jtag_tap_jtag_clk` or
+`jtag_phy_jtag_clk`.  The TAP still owns the falling-edge domain.  A standalone
+TAP keeps `own_jtag_domain=True`; `add_asic_jtagbone()` rejects the opposite
+combination rather than silently creating a second same-source domain.
 
-### 24.4 Still open
+`add_asic_jtagbone()` also lets `UARTBone` own the PHY as its `phy` submodule.
+The PHY handle is still returned and exposed as `soc.jtag_phy`, but it is not
+added twice at SoC level.  The generated hierarchy is
+`soc.jtagbone.phy.tap`.
+
+### 24.4 TEST_CONTROL and TEST_STATUS CDC
+
+`TestControlCDC` carries the 32-bit `TEST_CONTROL` DR into the system-domain
+`TestRequest`; `TestStatusCDC` carries the system-domain status word back into
+the TCK domain.  Both use a request/acknowledge handshake with a stable
+payload, not a per-bit 2FF on a changing bus:
+
+* TCK Update-DR writes a held command word and toggles one request bit.
+* `sys` synchronises the request, captures the held word only after the
+  synchroniser has settled, applies it, and toggles the acknowledge.
+* A second command while `busy` is high is rejected; the previous payload is
+  not overwritten.
+* Status is the latest value held in `sys`, sent as one stable snapshot and
+  acknowledged before the next snapshot.  A value changed during a transfer
+  is retained for the next transfer.
+
+The command map in `test_access.py` is the project's first transport map:
+bit 0 test session, bit 1 release, bit 2 independent CPU hold, bit 3 scan,
+bit 4 MBIST plus one start pulse, bit 5 analog, bit 6 loader, bit 7 sticky
+clear, bits 11:8 analog select, bits 15:12 scan target/bank.  This is not an
+IEEE-mandated register layout.
+
+`TestModeController.cpu_hold_request` is separate from `test_mode`; bit 2 can
+hold the CPU without claiming a scan or MBIST owner.  In the SoC, the pad
+request remains the pre-JTAG fallback; JTAG request fields are combined with
+it, with the JTAG mode selected only while its test-session bit is set.
+
+### 24.5 Still open
 
 * `examples/gen_vexriscv_soc.py` accepts `LITEX_TAPEOUT_WITH_ASIC_JTAG=1`, adds
   `jtag` pads and calls `add_asic_jtagbone()`; the DFT SoC test builds and
-  synthesises this variant.  The TCK/sys/BIST clock relationship is still not
-  fully constrained: only `tck` has a period constraint, and the two same-source
-  TCK domains described in §24.3 remain to be merged or constrained explicitly.
-* `TEST_CONTROL`/`MBIST_STATUS`/`SCAN_CONFIG` DR placeholders are not connected to
-  `TestModeController`; the request/acknowledge CDC from §23.6 is not implemented.
+  synthesises this variant.  Only `tck` has a period constraint; the full
+  TCK/sys/BIST four-mode STA is still not implemented, and the PHY's internal
+  TCK-domain CDC must still be covered by the final SDC.
+* `TEST_CONTROL` and `MBIST_STATUS` now have working CDC paths, but
+  `MBIST_CONTROL` and `SCAN_CONFIG` remain placeholders.  The command map is a
+  first internal layout, not an IEEE or RISC-V register definition.
 * No multi-chain JTAG-to-parallel scan gearbox; the 4-chain plan remains a design
   target, not RTL.
 * No TCK-stop test, TAP-state random test, Pause/Resume test or boundary-scan test in

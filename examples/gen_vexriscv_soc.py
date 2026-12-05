@@ -35,6 +35,7 @@ from litex_tapeout.ip.asic_dft import (
     TestRequest,
     TestStatusCSR,
 )
+from litex_tapeout.ip.test_access import TestControlCDC, TestStatusCDC
 from litex_tapeout.ip.ihp_sram import WishboneSRAM, blackbox_verilog
 from litex_tapeout.ip.mbist import MbistCSR
 
@@ -126,7 +127,10 @@ class VexRiscvSoC(SoCCore):
             # still drive the request record because a manufactured die has to
             # be testable before any JTAG firmware exists; a JTAG DR transport
             # can take over this record later without changing the policy.
+            self.pad_test_request = TestRequest()
             self.test_request = TestRequest()
+            self.jtag_request = TestRequest()
+            self.jtag_status_source = Signal(16, name="jtag_status_source")
             sram_origin = self.cpu.mem_map["sram"]
             loader_base = sram_origin >> 2
             loader_limit = loader_base + (4096 // 4) - 1
@@ -135,26 +139,26 @@ class VexRiscvSoC(SoCCore):
                 loader_base=loader_base, loader_limit=loader_limit,
                 scan_clock_icg=scan_clock_icg)
             self.comb += [
-                self.test_request.test_mode.eq(self.dft.test_mode_sync),
-                self.test_request.mode.eq(Mux(
+                self.pad_test_request.test_mode.eq(self.dft.test_mode_sync),
+                self.pad_test_request.mode.eq(Mux(
                     mbist_start_sync, MODE_MBIST,
                     Mux(self.dft.scan_enable_sync, MODE_SCAN,
                         Mux(self.dft.test_mode_sync, MODE_LOADER, MODE_IDLE)),
                 )),
-                self.test_request.scan_enable.eq(self.dft.scan_enable_sync),
-                self.test_request.scan_reset.eq(self.dft.scan_reset),
-                self.test_request.scan_clock_enable.eq(
+                self.pad_test_request.scan_enable.eq(self.dft.scan_enable_sync),
+                self.pad_test_request.scan_reset.eq(self.dft.scan_reset),
+                self.pad_test_request.scan_clock_enable.eq(
                     self.dft.scan_enable_sync),
-                self.test_request.mbist_start.eq(mbist_start_sync),
-                self.test_request.mbist_abort.eq(0),
+                self.pad_test_request.mbist_start.eq(mbist_start_sync),
+                self.pad_test_request.mbist_abort.eq(0),
                 # With test mode asserted and neither scan nor MBIST selected,
                 # the loader is the default test access.  A second host byte
                 # stream can feed it without adding a second policy layer.
-                self.test_request.loader_enable.eq(
+                self.pad_test_request.loader_enable.eq(
                     self.dft.test_mode_sync
                     & ~mbist_start_sync & ~self.dft.scan_enable_sync),
-                self.test_request.analog_enable.eq(0),
-                self.test_request.analog_select.eq(0),
+                self.pad_test_request.analog_enable.eq(0),
+                self.pad_test_request.analog_select.eq(0),
                 self.test_mode.scan_clk_in.eq(scan_clk),
                 # The endpoint's scan clock is the gated net, not the raw pad.
                 # The scan chain still uses its functional clock until DFT
@@ -183,14 +187,79 @@ class VexRiscvSoC(SoCCore):
                 self.test_mode_sync.eq(self.test_mode_meta),
             ]
             test_session = self.test_mode_sync
+        if with_dft:
+            # A JTAG command owns the session while it is active; the pad
+            # request remains the fallback for a die whose firmware never
+            # booted.  The two transports cannot silently overwrite each
+            # other: JTAG mode is selected only when its test_session bit is
+            # set, and the pad request otherwise remains in control.
+            self.comb += [
+                self.test_request.test_mode.eq(
+                    self.pad_test_request.test_mode
+                    | self.jtag_request.test_mode),
+                self.test_request.mode.eq(Mux(
+                    self.jtag_request.test_mode,
+                    self.jtag_request.mode,
+                    self.pad_test_request.mode)),
+                self.test_request.scan_enable.eq(
+                    self.pad_test_request.scan_enable
+                    | self.jtag_request.scan_enable),
+                self.test_request.scan_reset.eq(
+                    self.pad_test_request.scan_reset
+                    | self.jtag_request.scan_reset),
+                self.test_request.scan_clock_enable.eq(
+                    self.pad_test_request.scan_clock_enable
+                    | self.jtag_request.scan_clock_enable),
+                self.test_request.mbist_start.eq(
+                    self.pad_test_request.mbist_start
+                    | self.jtag_request.mbist_start),
+                self.test_request.mbist_abort.eq(
+                    self.pad_test_request.mbist_abort
+                    | self.jtag_request.mbist_abort),
+                self.test_request.loader_enable.eq(
+                    self.pad_test_request.loader_enable
+                    | self.jtag_request.loader_enable),
+                self.test_request.analog_enable.eq(
+                    self.pad_test_request.analog_enable
+                    | self.jtag_request.analog_enable),
+                self.test_request.analog_select.eq(Mux(
+                    self.jtag_request.test_mode,
+                    self.jtag_request.analog_select,
+                    self.pad_test_request.analog_select)),
+            ]
+
         # Optional ASIC JTAG access.  This is a separate transport from the
         # loader UART: the loader is a pre-boot byte path, while JTAGBone gives
         # the host a Wishbone master once a TAP exists.  The TAP itself is
         # independent of sys_clk; JTAGPHY/JTAGBone require sys_clk.
+        #
+        # The TAP is created with own_jtag_domain=False and nested under the
+        # PHY by add_asic_jtagbone(); the PHY therefore owns the only
+        # rising-edge TCK domain, while the TAP keeps its falling-edge domain.
         if jtag_pads is not None:
-            self.submodules.jtag_tap = ASICJTAGTAP(jtag_pads)
-            self.jtag_phy, self.jtagbone = add_asic_jtagbone(
-                self, self.jtag_tap, clock_domain="sys")
+            status_cdc = (
+                TestStatusCDC(self.jtag_status_source) if with_dft else None)
+            tap = ASICJTAGTAP(
+                jtag_pads, own_jtag_domain=False,
+                status_word=(status_cdc.status_word if with_dft else None))
+            if with_dft:
+                # TEST_CONTROL and MBIST_STATUS are transport registers, not
+                # policy.  Keep the command in the TCK domain and cross one
+                # stable word at a time into the system-domain request record.
+                control_cdc = TestControlCDC(
+                    command=tap.test_control.update_value,
+                    strobe=tap.test_control.update,
+                    request=self.jtag_request)
+                tap.submodules.test_control_cdc = control_cdc
+                tap.submodules.test_status_cdc = status_cdc
+                self.comb += self.test_mode.cpu_hold_request.eq(
+                    control_cdc.cpu_hold_request)
+            jtag_phy, jtagbone = add_asic_jtagbone(
+                self, tap, clock_domain="sys")
+            # The PHY is owned by jtagbone; keep handles without adding a
+            # second SoC-level submodule for the same object.
+            object.__setattr__(self, "jtag_phy", jtag_phy)
+            object.__setattr__(self, "jtagbone", jtagbone)
 
         # March C- controllers first: the adapters take their BIST port at
         # construction time, so an adapter built without one would be tied off.
@@ -218,6 +287,12 @@ class VexRiscvSoC(SoCCore):
             # an accidental address to touch ROM or the CSR bridge.
             self.bus.add_master("loader", self.test_mode.loader_bus)
             self.submodules.test_status = TestStatusCSR(self.test_mode.status)
+            if jtag_pads is not None:
+                self.comb += [
+                    self.jtag_status_source.eq(self.test_status.word),
+                    self.test_status.clear.eq(
+                        self.jtag_tap.test_control_cdc.clear),
+                ]
             self.comb += [
                 self.test_mode.mbist_busy.eq(
                     (self.mbist_ram.busy | self.mbist_rom.busy)

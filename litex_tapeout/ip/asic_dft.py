@@ -54,9 +54,11 @@ from litex_tapeout.ip.test_access import (
     MODE_LOADER,
     MODE_MBIST,
     MODE_SCAN,
+    TestControlCDC,
     TestModeController,
     TestRequest,
     TestStatus,
+    TestStatusCDC,
     TestStatusCSR,
 )
 
@@ -89,9 +91,11 @@ __all__ = [
     "MODE_LOADER",
     "MODE_MBIST",
     "MODE_SCAN",
+    "TestControlCDC",
     "TestModeController",
     "TestRequest",
     "TestStatus",
+    "TestStatusCDC",
     "TestStatusCSR",
     "add_asic_dft",
     "budget_from",

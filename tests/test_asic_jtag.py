@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from migen import Record  # noqa: E402
+from migen import ClockDomain, ClockSignal, Module, Record  # noqa: E402
 from migen.sim import run_simulation  # noqa: E402
 from litex.gen.fhdl import verilog  # noqa: E402
 
@@ -120,3 +120,37 @@ def test_tap_elaborates_with_a_real_tck_and_falling_edge_domain():
     assert "tap_bypass_select" in source
     assert endpoint.opcode == IR_LITEX_STREAM
     assert IR_IDCODE == 1
+
+
+def test_a_nested_tap_shares_the_parent_tck_domain():
+    """The TAP must not create a second rising-edge TCK domain when nested.
+
+    ``add_asic_jtagbone`` relies on this: the PHY owns the only jtag clock,
+    and the TAP's rising-edge logic resolves against it.  The negedge domain
+    stays local to the TAP.
+    """
+
+    pads = Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("trst_n", 1),
+        ("tdo", 1), ("tdo_oe", 1),
+    ])
+
+    class Shared(Module):
+        def __init__(self):
+            self.clock_domains.cd_jtag = ClockDomain()
+            self.comb += ClockSignal("jtag").eq(pads.tck)
+            self.submodules.tap = ASICJTAGTAP(
+                pads, own_jtag_domain=False)
+
+    dut = Shared()
+    dut.tap.add_endpoint(IR_LITEX_STREAM)
+    out = verilog.convert(
+        dut,
+        ios={pads.tck, pads.tms, pads.tdi, pads.trst_n, pads.tdo, pads.tdo_oe},
+        special_overrides=asic_special_overrides,
+        name="shared_tap",
+    )
+    source = out.main_source
+    assert source.count("assign jtag_clk = ") == 1
+    assert "tap_jtag_clk" not in source
+    assert "jtag_neg_clk" in source
