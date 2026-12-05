@@ -25,6 +25,8 @@ from litex.soc.cores.uart import RS232PHY
 from litex_tapeout.build import ASICPlatform
 from litex_tapeout.ip.asic_dft import (
     ASICDftEndpoint,
+    ASICJTAGTAP,
+    add_asic_jtagbone,
     MODE_IDLE,
     MODE_LOADER,
     MODE_MBIST,
@@ -54,7 +56,7 @@ class VexRiscvSoC(SoCCore):
                  mbist_start=None, bist_clk=None, with_dft=False,
                  test_reset=None, scan_clk=None, scan_enable=None,
                  scan_in=None, scan_out=None, loader_pads=None,
-                 scan_clock_icg=False):
+                 scan_clock_icg=False, jtag_pads=None):
         self.clock_domains.cd_sys = ClockDomain()
         self.comb += [
             self.cd_sys.clk.eq(clk),
@@ -181,6 +183,15 @@ class VexRiscvSoC(SoCCore):
                 self.test_mode_sync.eq(self.test_mode_meta),
             ]
             test_session = self.test_mode_sync
+        # Optional ASIC JTAG access.  This is a separate transport from the
+        # loader UART: the loader is a pre-boot byte path, while JTAGBone gives
+        # the host a Wishbone master once a TAP exists.  The TAP itself is
+        # independent of sys_clk; JTAGPHY/JTAGBone require sys_clk.
+        if jtag_pads is not None:
+            self.submodules.jtag_tap = ASICJTAGTAP(jtag_pads)
+            self.jtag_phy, self.jtagbone = add_asic_jtagbone(
+                self, self.jtag_tap, clock_domain="sys")
+
         # March C- controllers first: the adapters take their BIST port at
         # construction time, so an adapter built without one would be tied off.
         if with_mbist:
@@ -369,6 +380,8 @@ def main():
         "1", "true", "yes")
     with_dft = os.environ.get("LITEX_TAPEOUT_WITH_DFT", "0").lower() in (
         "1", "true", "yes")
+    with_asic_jtag = os.environ.get("LITEX_TAPEOUT_WITH_ASIC_JTAG", "0").lower() in (
+        "1", "true", "yes")
     scan_clock_icg = os.environ.get("LITEX_TAPEOUT_SCAN_CLK_ICG", "0").lower() in (
         "1", "true", "yes")
     if with_mbist or with_dft:
@@ -391,6 +404,16 @@ def main():
             ("serial_loader", 0, Subsignal("tx", Pins(1)),
              Subsignal("rx", Pins(1))),
         ]
+    if with_asic_jtag:
+        io += [
+            ("jtag", 0,
+             Subsignal("tck", Pins(1)),
+             Subsignal("tms", Pins(1)),
+             Subsignal("tdi", Pins(1)),
+             Subsignal("trst_n", Pins(1)),
+             Subsignal("tdo", Pins(1)),
+             Subsignal("tdo_oe", Pins(1))),
+        ]
 
     platform = ASICPlatform(io=io, name="vexriscv")
     clk = platform.request("sys_clk")
@@ -412,6 +435,9 @@ def main():
     if with_dft:
         scan_clk = platform.request("scan_clk")
         platform.add_period_constraint(scan_clk, BIST_CLOCK_PERIOD_NS, name="scan")
+    jtag_pads = platform.request("jtag") if with_asic_jtag else None
+    if with_asic_jtag:
+        platform.add_period_constraint(jtag_pads.tck, 100, name="tck")
     soc = VexRiscvSoC(
         platform, clk, rst, with_mbist=with_mbist,
         test_mode=platform.request("test_mode") if (with_mbist or with_dft) else None,
@@ -423,7 +449,7 @@ def main():
         scan_in=platform.request("scan_in") if with_dft else None,
         scan_out=platform.request("scan_out") if with_dft else None,
         loader_pads=platform.request("serial_loader") if with_dft else None,
-        scan_clock_icg=scan_clock_icg)
+        scan_clock_icg=scan_clock_icg, jtag_pads=jtag_pads)
 
     platform.build(soc, build_dir=str(build_dir), build_name="vexriscv", run=False)
     cpu_file = _prepare_cpu(build_dir)

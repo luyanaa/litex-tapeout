@@ -2404,8 +2404,8 @@ The module is deliberately separate from `test_access.py`'s policy controller:
 | Pad PHY | IHP/PDK adapter | not implemented; TDO/TDO_OE are explicit pads |
 | TAP | `ASICJTAGTAP` + `JTAGTAPFSM` | implemented in RTL |
 | IR/DR router | active IR + `dr_tdo` mux | implemented; DR placeholders not yet connected to policy |
-| Stream PHY | LiteX `JTAGPHY` | endpoint adapter exists; no SoC pads yet |
-| Wishbone bridge | LiteX `UARTBone` | `add_asic_jtagbone()` API exists; not instantiated |
+| Stream PHY | LiteX `JTAGPHY` | endpoint adapter exists; opt-in SoC wiring implemented |
+| Wishbone bridge | LiteX `UARTBone` | `add_asic_jtagbone()` and opt-in SoC wiring implemented |
 | DFT policy | `TestModeController` | already implemented; TAP not yet driving it |
 
 ### 24.1 Instruction map and register behaviour
@@ -2449,8 +2449,11 @@ adapter as fully wired until that is resolved.
 
 ### 24.4 Still open
 
-* No SoC JTAG pads or `add_asic_jtagbone()` call in `examples/gen_vexriscv_soc.py`;
-  the TCK/sys/BIST clock relationship is not yet constrained in the generated SDC.
+* `examples/gen_vexriscv_soc.py` accepts `LITEX_TAPEOUT_WITH_ASIC_JTAG=1`, adds
+  `jtag` pads and calls `add_asic_jtagbone()`; the DFT SoC test builds and
+  synthesises this variant.  The TCK/sys/BIST clock relationship is still not
+  fully constrained: only `tck` has a period constraint, and the two same-source
+  TCK domains described in §24.3 remain to be merged or constrained explicitly.
 * `TEST_CONTROL`/`MBIST_STATUS`/`SCAN_CONFIG` DR placeholders are not connected to
   `TestModeController`; the request/acknowledge CDC from §23.6 is not implemented.
 * No multi-chain JTAG-to-parallel scan gearbox; the 4-chain plan remains a design

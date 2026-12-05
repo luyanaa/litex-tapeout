@@ -29,6 +29,7 @@ class VexRiscvDftSoCTest(unittest.TestCase):
         env["LITEX_TAPEOUT_VEXRISCV_DIR"] = str(cls.build_dir)
         env["LITEX_TAPEOUT_WITH_MBIST"] = "1"
         env["LITEX_TAPEOUT_WITH_DFT"] = "1"
+        env["LITEX_TAPEOUT_WITH_ASIC_JTAG"] = "1"
         result = subprocess.run(
             [sys.executable, "examples/gen_vexriscv_soc.py"],
             cwd=ROOT, text=True, capture_output=True, check=False, env=env,
@@ -124,6 +125,23 @@ class VexRiscvDftSoCTest(unittest.TestCase):
                       self.verilog)
         self.assertIn("assign dft_dft_scan_reset = dft_dft_test_reset_sync;",
                       self.verilog)
+
+    def test_the_asic_tap_and_jtagbone_are_present(self):
+        for pad in ("jtag_tck", "jtag_tms", "jtag_tdi", "jtag_trst_n"):
+            self.assertIn(f"input  wire          {pad}", self.verilog, pad)
+        for pad in ("jtag_tdo", "jtag_tdo_oe"):
+            self.assertIn(f"output wire          {pad}", self.verilog, pad)
+        self.assertIn("jtag_tap (ASICJTAGTAP)", self.verilog)
+        self.assertIn("jtag_phy (JTAGPHY)", self.verilog)
+        self.assertIn("jtagbone (UARTBone)", self.verilog)
+
+        # The TAP's TCK domain is real; TDO is registered on the falling edge.
+        self.assertIn("assign jtag_tap_jtag_clk = jtag_tck;", self.verilog)
+        self.assertIn("assign jtag_neg_clk = (~jtag_tck);", self.verilog)
+        # JTAGPHY currently creates a second same-source TCK domain.  This is
+        # recorded as a known physical-design issue in docs §24.3; the test
+        # deliberately asserts it so a future merge changes the expectation.
+        self.assertIn("assign jtag_phy_jtag_clk = jtag_tck;", self.verilog)
 
     def test_the_summary_records_the_separate_reset_policy(self):
         self.assertEqual(self.summary["scan_reset"],

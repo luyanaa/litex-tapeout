@@ -342,6 +342,8 @@ class ASICJTAGTAP(Module):
 
         if opcode in self.endpoints:
             raise ValueError(f"JTAG endpoint opcode {opcode:#04x} already exists")
+        sel = Signal(name=f"tap_endpoint_sel_{opcode}")
+        self.comb += sel.eq(self.active_ir == opcode)
         endpoint = ASICJTAGEndpoint(
             opcode=opcode,
             tck=self.tck,
@@ -350,7 +352,7 @@ class ASICJTAGTAP(Module):
             capture=self.tap.CAPTURE_DR,
             shift=self.tap.SHIFT_DR,
             update=self.tap.UPDATE_DR,
-            sel=(self.active_ir == opcode),
+            sel=sel,
         )
         self.submodules += endpoint
         self.endpoints[opcode] = endpoint
@@ -362,7 +364,6 @@ class ASICJTAGTAP(Module):
                self.dr_tdo.eq(endpoint.tdo),
                self.bypass_select.eq(0),
                ),
-            endpoint.update.eq(self.tap.UPDATE_DR & endpoint.sel),
         ]
         return endpoint
 
@@ -384,6 +385,9 @@ def add_asic_jtagbone(soc, tap, opcode=IR_LITEX_STREAM, data_width=8,
                   clock_domain=clock_domain)
     bone = UARTBone(phy=phy, clk_freq=soc.sys_clk_freq,
                     address_width=soc.bus.address_width)
-    soc.submodules += phy, bone
+    # Both PHY and TAP own a local TCK clock domain.  Migen requires such
+    # submodules to be named, so do not append them anonymously.
+    soc.submodules.jtag_phy = phy
+    soc.submodules.jtagbone = bone
     soc.bus.add_master(name, bone.wishbone)
     return phy, bone
