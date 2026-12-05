@@ -47,6 +47,7 @@ def test_the_cpu_hold_does_not_include_scan_reset():
     def bench():
         yield dut.request.test_mode.eq(1)
         yield dut.request.mode.eq(MODE_SCAN)
+        yield dut.request.scan_session.eq(1)
         yield dut.request.scan_enable.eq(1)
         yield dut.request.scan_clock_enable.eq(1)
         yield dut.request.scan_reset.eq(1)
@@ -101,6 +102,7 @@ def test_a_conflicting_request_enables_nobody():
         # Scan mode with an MBIST command is the exact "two owners" case.
         yield dut.request.test_mode.eq(1)
         yield dut.request.mode.eq(MODE_SCAN)
+        yield dut.request.scan_session.eq(1)
         yield dut.request.scan_enable.eq(1)
         yield dut.request.mbist_start.eq(1)
         yield
@@ -147,10 +149,108 @@ def test_mbist_session_and_start_are_separate():
 
         # Loading or scanning also keeps the session, but cannot start MBIST.
         yield dut.request.mode.eq(MODE_SCAN)
+        yield dut.request.scan_session.eq(1)
         yield dut.request.scan_enable.eq(1)
         yield
         assert (yield dut.mbist_session) == 1
         assert (yield dut.mbist_start) == 0
+
+    run_simulation(dut, bench())
+
+
+def test_a_scan_capture_pulse_survives_sce_low_but_a_loader_does_not():
+    dut = TestModeController(with_loader=True)
+
+    def bench():
+        yield dut.request.test_mode.eq(1)
+        yield dut.request.mode.eq(MODE_SCAN)
+        yield dut.request.scan_session.eq(1)
+        yield dut.request.scan_enable.eq(1)
+        yield dut.request.scan_clock_enable.eq(1)
+        yield dut.scan_clk_in.eq(1)
+        yield
+        assert (yield dut.scan_clk) == 1
+        assert (yield dut.scan_session) == 1
+
+        # Capture: session is still owned, SCE and chain shift enable are low,
+        # but the capture request is allowed to issue one clock pulse.
+        yield dut.request.scan_enable.eq(0)
+        yield dut.request.scan_clock_enable.eq(0)
+        yield dut.request.capture_request.eq(1)
+        yield
+        assert (yield dut.scan_clk) == 1
+        assert (yield dut.scan_clock_enable) == 1
+        assert (yield dut.scan_session) == 1
+
+        # A stale loader request must not steal the design during capture.
+        yield dut.request.loader_enable.eq(1)
+        yield
+        assert (yield dut.conflict) == 1
+        assert (yield dut.scan_clk) == 0
+        assert (yield dut.scan_clock_enable) == 0
+        assert (yield dut.loader.flush) == 1
+
+        yield dut.request.loader_enable.eq(0)
+        yield dut.request.capture_request.eq(0)
+        yield
+        assert (yield dut.conflict) == 0
+        assert (yield dut.scan_clk) == 0
+        assert (yield dut.scan_session) == 1
+
+    run_simulation(dut, bench())
+
+
+def test_a_conflicting_scan_request_cannot_run_the_scan_clock():
+    dut = TestModeController(with_loader=True)
+
+    def bench():
+        yield dut.request.test_mode.eq(1)
+        yield dut.request.mode.eq(MODE_SCAN)
+        yield dut.request.scan_session.eq(1)
+        yield dut.request.scan_enable.eq(1)
+        yield dut.request.scan_clock_enable.eq(1)
+        yield dut.request.loader_enable.eq(1)
+        yield dut.scan_clk_in.eq(1)
+        yield
+        assert (yield dut.conflict) == 1
+        assert (yield dut.scan_session) == 0
+        assert (yield dut.scan_enable) == 0
+        assert (yield dut.scan_clock_enable) == 0
+        assert (yield dut.scan_clk) == 0
+        assert (yield dut.loader.flush) == 1
+
+    run_simulation(dut, bench())
+
+
+def test_a_mbist_run_holds_ownership_after_the_start_pulse():
+    dut = TestModeController(with_loader=True)
+
+    def bench():
+        yield dut.request.test_mode.eq(1)
+        yield dut.request.mode.eq(MODE_MBIST)
+        yield dut.request.mbist_start.eq(1)
+        yield dut.mbist_busy.eq(0)
+        yield
+        assert (yield dut.status.mode) == MODE_MBIST
+
+        # The direct-pad start pulse is gone, but the March engine is still
+        # busy.  A new loader mode request must not steal the SoC.
+        yield dut.request.mbist_start.eq(0)
+        yield dut.mbist_busy.eq(1)
+        yield dut.request.mode.eq(MODE_LOADER)
+        yield
+        assert (yield dut.status.mode) == MODE_MBIST
+        assert (yield dut.mbist_session) == 1
+        assert (yield dut.loader.flush) == 1
+
+        # Drain is complete: the next owner can be granted.
+        yield dut.mbist_busy.eq(0)
+        yield dut.mbist_done.eq(1)
+        yield dut.request.loader_enable.eq(1)
+        yield
+        yield
+        assert (yield dut.status.mode) == MODE_LOADER
+        assert (yield dut.loader.flush) == 0
 
     run_simulation(dut, bench())
 

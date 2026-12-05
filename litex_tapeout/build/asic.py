@@ -111,12 +111,15 @@ class ASICToolchain(GenericToolchain):
             "# Periods are nanoseconds. This is a first-pass constraint, not signoff.",
         ]
         names = {}
+        port_names = set()
         for clock, (period, name) in sorted(self.clocks.items(), key=lambda item: item[0].duid):
             net_name = vns.get_name(clock)
             clock_name = net_name if name is None else name
             names[clock] = clock_name
             is_port = any(signal == net_name for signal, _pins, _others, _resource in self.named_sc)
             collection = "ports" if is_port else "nets"
+            if is_port:
+                port_names.add(net_name)
             lines.append(
                 f"create_clock -name {clock_name} -period {period:.3f} "
                 f"[get_{collection} {{{net_name}}}]"
@@ -127,6 +130,7 @@ class ASICToolchain(GenericToolchain):
                 return value
             return names.get(value, vns.get_name(value))
 
+        clock_names = set(names.values())
         for source, destination in sorted(self.false_paths, key=lambda item: tuple(map(constraint_name, item))):
             lines.append(
                 "set_false_path "
@@ -150,10 +154,33 @@ class ASICToolchain(GenericToolchain):
                 f"-from [get_clocks {{{constraint_name(source)}}}] "
                 f"-to [get_clocks {{{constraint_name(destination)}}}]"
             )
-        for name, source, target, divide_by in self.generated_clocks:
+        for name, source, target, divide_by, invert in self.generated_clocks:
+            # A generated clock's -source should name the physical source
+            # object when one exists: a port, a pin, or a net.  Using
+            # [get_clocks] here loses the object relation and makes some STA
+            # tools treat the generated clock as unrelated to the pad.
+            source_net = (vns.get_name(source)
+                          if not isinstance(source, str) else source)
+            # Prefer the physical object when it is a port.  A signal that is
+            # also used as a clock source still has a port object, and using
+            # [get_clocks] would discard the port relation we are trying to
+            # preserve for the generated clock.
+            if source_net in port_names:
+                source_name = source_net
+                source_collection = "ports"
+            elif source in names or (isinstance(source, str)
+                                     and source in clock_names):
+                source_name = constraint_name(source)
+                source_collection = "clocks"
+            else:
+                source_name = source_net
+                source_collection = "nets"
+            invert_option = " -invert" if invert else ""
             lines.append(
-                f"create_generated_clock -name {name} -source [get_clocks {{{source}}}] "
-                f"-divide_by {divide_by} [get_nets {{{target}}}]"
+                f"create_generated_clock -name {name} "
+                f"-source [get_{source_collection} {{{source_name}}}]"
+                f"{invert_option} -divide_by {divide_by} "
+                f"[get_nets {{{constraint_name(target)}}}]"
             )
         lines.append("# set_false_path is a timing exception, not CDC or RDC evidence.")
         for filename, _content, word_count, memory_name in self.memory_manifest:
@@ -205,8 +232,10 @@ class ASICPlatform(GenericPlatform):
     def add_false_path_constraint(self, from_, to):
         self.toolchain.add_false_path_constraint(self, from_, to)
 
-    def add_generated_clock(self, name, source, target, divide_by):
-        self.toolchain.generated_clocks.append((name, source, target, divide_by))
+    def add_generated_clock(self, name, source, target, divide_by,
+                            invert=False):
+        self.toolchain.generated_clocks.append(
+            (name, source, target, divide_by, bool(invert)))
 
     def add_max_delay_constraint(self, from_, to, delay, datapath_only=True):
         self.toolchain.add_max_delay_constraint(from_, to, delay,

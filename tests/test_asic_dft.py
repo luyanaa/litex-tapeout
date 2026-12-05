@@ -19,8 +19,8 @@ from litex_tapeout.ip.asic_dft import (ASICDftEndpoint, BudgetError, add_asic_df
 def test_the_endpoint_exposes_every_port_a_tester_needs():
     endpoint = ASICDftEndpoint(chains=3)
     source = str(verilog.convert(endpoint, ios={signal for signal in endpoint.ports()}))
-    for name in ("test_mode", "scan_enable", "test_reset", "scan_clk",
-                 "scan_in_0", "scan_in_1", "scan_in_2",
+    for name in ("test_mode", "scan_enable", "scan_capture", "test_reset",
+                 "scan_clk", "scan_in_0", "scan_in_1", "scan_in_2",
                  "scan_out_0", "scan_out_1", "scan_out_2"):
         assert name in source, name
     assert "dft_cpu_hold" in source
@@ -53,6 +53,20 @@ def test_the_cpu_is_held_while_the_design_is_in_test_mode():
     # scan-chain reset and may be connected to the scanned flops' async reset
     assert seen == [(0, 0, 0, 0), (1, 0, 1, 0), (1, 1, 1, 1),
                     (0, 1, 0, 1), (0, 0, 0, 0)]
+
+
+def test_a_held_scan_capture_pad_becomes_one_request_pulse():
+    endpoint = ASICDftEndpoint(chains=1)
+    seen = []
+
+    def generator():
+        for cycle in range(12):
+            yield endpoint.scan_capture.eq(1 if cycle >= 3 else 0)
+            yield
+            seen.append((yield endpoint.capture_request))
+
+    run_simulation(endpoint, generator())
+    assert sum(seen) == 1, seen
 
 
 def test_a_shift_clock_the_soc_did_not_route_is_refused():

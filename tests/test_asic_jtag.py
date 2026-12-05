@@ -44,7 +44,7 @@ from litex_tapeout.ip.asic_jtag import (  # noqa: E402
     TapInstructionRegister,
     make_idcode,
 )
-from litex.soc.cores.jtag import JTAGTAPFSM  # noqa: E402
+from litex.soc.cores.jtag import JTAGTAPFSM, JTAGPHY  # noqa: E402
 from litex_tapeout.ip.test_access import JtagDataRegister  # noqa: E402
 
 
@@ -140,9 +140,11 @@ def test_tap_elaborates_with_a_real_tck_and_falling_edge_domain():
 def test_a_nested_tap_shares_the_parent_tck_domain():
     """The TAP must not create a second rising-edge TCK domain when nested.
 
-    ``add_asic_jtagbone`` relies on this: the PHY owns the only jtag clock,
-    and the TAP's rising-edge logic resolves against it.  The negedge domain
-    stays local to the TAP.
+    ``add_asic_jtagbone`` no longer uses this direction: the TAP owns the
+    domain and the PHY sets ``create_jtag_domain=False``.  This test keeps the
+    backward-compatible parent-PHY case covered for standalone use: the parent
+    owns the rising-edge domain and the TAP's rising-edge logic resolves
+    against it.  The negedge domain stays local to the TAP.
     """
 
     pads = Record([
@@ -169,6 +171,30 @@ def test_a_nested_tap_shares_the_parent_tck_domain():
     assert source.count("assign jtag_clk = ") == 1
     assert "tap_jtag_clk" not in source
     assert "jtag_neg_clk" in source
+
+
+def test_jtag_phy_reuses_a_tap_owned_tck_domain():
+    pads = Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("trst_n", 1),
+        ("tdo", 1), ("tdo_oe", 1),
+    ])
+    tap = ASICJTAGTAP(pads, own_jtag_domain=True)
+    endpoint = tap.add_endpoint(IR_LITEX_STREAM)
+    phy = JTAGPHY(
+        jtag=endpoint, data_width=8, clock_domain="jtag",
+        create_jtag_domain=False)
+    tap.submodules.phy = phy
+    out = verilog.convert(
+        tap,
+        ios={pads.tck, pads.tms, pads.tdi, pads.trst_n, pads.tdo, pads.tdo_oe},
+        special_overrides=asic_special_overrides,
+        name="tap_owned_phy",
+    )
+    source = out.main_source
+    assert source.count("assign jtag_clk = ") == 1
+    assert "jtag_phy_jtag_clk" not in source
+    assert "assign jtag_neg_clk" in source
+    assert "litex_tapeout_reset_sync" in source
 
 
 def _pads_without_optional_output_enable():

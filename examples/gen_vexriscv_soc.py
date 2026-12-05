@@ -56,7 +56,7 @@ class VexRiscvSoC(SoCCore):
     def __init__(self, platform, clk, rst, with_mbist=False, test_mode=None,
                  mbist_start=None, bist_clk=None, with_dft=False,
                  test_reset=None, scan_clk=None, scan_enable=None,
-                 scan_in=None, scan_out=None, loader_pads=None,
+                 scan_capture=None, scan_in=None, scan_out=None, loader_pads=None,
                  scan_clock_icg=False, jtag_pads=None):
         self.clock_domains.cd_sys = ClockDomain()
         self.comb += [
@@ -118,6 +118,8 @@ class VexRiscvSoC(SoCCore):
                 self.dft.test_mode.eq(test_mode),
                 self.dft.test_reset.eq(test_reset),
                 self.dft.scan_enable.eq(scan_enable),
+                self.dft.scan_capture.eq(
+                    scan_capture if scan_capture is not None else Constant(0)),
                 self.dft.scan_in[0].eq(scan_in),
                 scan_out.eq(self.dft.scan_out[0]),
             ]
@@ -131,6 +133,17 @@ class VexRiscvSoC(SoCCore):
             self.test_request = TestRequest()
             self.jtag_request = TestRequest()
             self.jtag_status_source = Signal(16, name="jtag_status_source")
+            # Scan session is a level that survives SCE deassertion.  A scan
+            # capture has SCE=0; if the mode followed scan_enable directly,
+            # falling SCE would hand the SoC to the loader in the middle of
+            # the capture.  The first scan-enable or capture request opens the
+            # session; dropping test_mode closes it.
+            self.scan_session = Signal(name="scan_session")
+            self.sync += self.scan_session.eq(Mux(
+                self.dft.test_mode_sync,
+                self.scan_session | self.dft.scan_enable_sync
+                | self.dft.capture_request,
+                0))
             sram_origin = self.cpu.mem_map["sram"]
             loader_base = sram_origin >> 2
             loader_limit = loader_base + (4096 // 4) - 1
@@ -140,15 +153,22 @@ class VexRiscvSoC(SoCCore):
                 scan_clock_icg=scan_clock_icg)
             self.comb += [
                 self.pad_test_request.test_mode.eq(self.dft.test_mode_sync),
+                # A running March engine keeps MBIST ownership even after the
+                # start pulse has gone low.  This is the direct-pad half of the
+                # owner-drain rule; the controller below repeats it for every
+                # transport.
                 self.pad_test_request.mode.eq(Mux(
-                    mbist_start_sync, MODE_MBIST,
-                    Mux(self.dft.scan_enable_sync, MODE_SCAN,
+                    mbist_start_sync | self.test_mode.mbist_busy, MODE_MBIST,
+                    Mux(self.scan_session, MODE_SCAN,
                         Mux(self.dft.test_mode_sync, MODE_LOADER, MODE_IDLE)),
                 )),
+                self.pad_test_request.scan_session.eq(self.scan_session),
                 self.pad_test_request.scan_enable.eq(self.dft.scan_enable_sync),
                 self.pad_test_request.scan_reset.eq(self.dft.scan_reset),
                 self.pad_test_request.scan_clock_enable.eq(
                     self.dft.scan_enable_sync),
+                self.pad_test_request.capture_request.eq(
+                    self.dft.capture_request),
                 self.pad_test_request.mbist_start.eq(mbist_start_sync),
                 self.pad_test_request.mbist_abort.eq(0),
                 # With test mode asserted and neither scan nor MBIST selected,
@@ -156,7 +176,8 @@ class VexRiscvSoC(SoCCore):
                 # stream can feed it without adding a second policy layer.
                 self.pad_test_request.loader_enable.eq(
                     self.dft.test_mode_sync
-                    & ~mbist_start_sync & ~self.dft.scan_enable_sync),
+                    & ~mbist_start_sync & ~self.test_mode.mbist_busy
+                    & ~self.scan_session),
                 self.pad_test_request.analog_enable.eq(0),
                 self.pad_test_request.analog_select.eq(0),
                 self.test_mode.scan_clk_in.eq(scan_clk),
@@ -201,6 +222,9 @@ class VexRiscvSoC(SoCCore):
                     self.jtag_request.test_mode,
                     self.jtag_request.mode,
                     self.pad_test_request.mode)),
+                self.test_request.scan_session.eq(
+                    self.pad_test_request.scan_session
+                    | self.jtag_request.scan_session),
                 self.test_request.scan_enable.eq(
                     self.pad_test_request.scan_enable
                     | self.jtag_request.scan_enable),
@@ -210,6 +234,9 @@ class VexRiscvSoC(SoCCore):
                 self.test_request.scan_clock_enable.eq(
                     self.pad_test_request.scan_clock_enable
                     | self.jtag_request.scan_clock_enable),
+                self.test_request.capture_request.eq(
+                    self.pad_test_request.capture_request
+                    | self.jtag_request.capture_request),
                 self.test_request.mbist_start.eq(
                     self.pad_test_request.mbist_start
                     | self.jtag_request.mbist_start),
@@ -233,14 +260,15 @@ class VexRiscvSoC(SoCCore):
         # the host a Wishbone master once a TAP exists.  The TAP itself is
         # independent of sys_clk; JTAGPHY/JTAGBone require sys_clk.
         #
-        # The TAP is created with own_jtag_domain=False and nested under the
-        # PHY by add_asic_jtagbone(); the PHY therefore owns the only
-        # rising-edge TCK domain, while the TAP keeps its falling-edge domain.
+        # The TAP is created with own_jtag_domain=True.  add_asic_jtagbone()
+        # nests the JTAGPHY/UARTBone below the TAP and creates the PHY with
+        # create_jtag_domain=False, so the TAP owns the rising-edge TCK domain
+        # and its TRST reset; the PHY keeps its system-side CDC reset.
         if jtag_pads is not None:
             status_cdc = (
                 TestStatusCDC(self.jtag_status_source) if with_dft else None)
             tap = ASICJTAGTAP(
-                jtag_pads, own_jtag_domain=False,
+                jtag_pads, own_jtag_domain=True,
                 status_word=(status_cdc.status_word if with_dft else None))
             if with_dft:
                 # TEST_CONTROL and MBIST_STATUS are transport registers, not
@@ -473,6 +501,7 @@ def main():
             ("test_reset", 0, Pins(1)),
             ("scan_clk", 0, Pins(1)),
             ("scan_enable", 0, Pins(1)),
+            ("scan_capture", 0, Pins(1)),
             ("scan_in", 0, Pins(1)),
             ("scan_out", 0, Pins(1)),
             # Dedicated loader UART: test mode must not steal the console pins.
@@ -521,6 +550,7 @@ def main():
         test_reset=platform.request("test_reset") if with_dft else None,
         scan_clk=scan_clk,
         scan_enable=platform.request("scan_enable") if with_dft else None,
+        scan_capture=platform.request("scan_capture") if with_dft else None,
         scan_in=platform.request("scan_in") if with_dft else None,
         scan_out=platform.request("scan_out") if with_dft else None,
         loader_pads=platform.request("serial_loader") if with_dft else None,

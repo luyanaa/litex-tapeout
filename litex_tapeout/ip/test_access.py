@@ -60,9 +60,14 @@ class TestRequest(Record):
         super().__init__([
             ("test_mode", 1),
             ("mode", 3),
+            # A scan session is the ownership window.  scan_enable is the
+            # chain shift enable and scan_clock_enable is the clock gate; both
+            # may be low during capture while the session stays selected.
+            ("scan_session", 1),
             ("scan_enable", 1),
             ("scan_reset", 1),
             ("scan_clock_enable", 1),
+            ("capture_request", 1),
             ("mbist_start", 1),
             ("mbist_abort", 1),
             ("loader_enable", 1),
@@ -130,12 +135,18 @@ class ScanClockControl(Module):
         self.scan_enable = Signal()
         self.scan_reset = Signal()
         self.scan_clock_enable = Signal()
+        self.capture_request = Signal()
         self.scan_clk = Signal()
         self.scan_enable_out = Signal()
         self.scan_reset_out = Signal()
 
+        # Capture is a separate request: the scan session owns the mode, but
+        # SCE may be low while the tester still needs a capture pulse.  Keep
+        # the gate purely combinational here; the ICG option below is the
+        # library-cell path for a glitch-free gate.
         gate = Signal()
-        self.comb += gate.eq(self.scan_clock_enable & self.test_mode)
+        self.comb += gate.eq(
+            (self.scan_clock_enable | self.capture_request) & self.test_mode)
         if use_icg:
             self.submodules.icg = IhpClockGate(
                 self.scan_clk_in, gate, self.scan_clk)
@@ -162,6 +173,7 @@ class MbistOwnership(Module):
     def __init__(self, request):
         self.request = request
         self.test_mode = Signal()
+        self.owner_valid = Signal()
         self.scan_owner = Signal()
         self.mbist_owner = Signal()
         self.loader_owner = Signal()
@@ -177,33 +189,44 @@ class MbistOwnership(Module):
         mode = request.mode
         self.comb += [
             self.test_mode.eq(request.test_mode),
-            self.scan_owner.eq(request.test_mode & (mode == MODE_SCAN)),
-            self.mbist_owner.eq(request.test_mode & (mode == MODE_MBIST)),
-            self.loader_owner.eq(request.test_mode & (mode == MODE_LOADER)),
-            self.analog_owner.eq(request.test_mode & (mode == MODE_ANALOG)),
-            # A component enable outside its own mode is a programming error.
-            # mode > MODE_ANALOG covers a transport that leaves a reserved code
-            # on the wire.
+            # A conflict invalidates the whole request, not only the field
+            # that caused it.  Grants are all derived from this one signal so
+            # scan, MBIST, loader and analog cannot disagree about whether the
+            # owner is valid.
             self.conflict.eq(request.test_mode & (
-                (request.scan_enable & (mode != MODE_SCAN))
-                | (request.scan_clock_enable & (mode != MODE_SCAN))
+                # A scan session and its chain/clock/capture controls must all
+                # live in MODE_SCAN.  The scan_session check is what keeps a
+                # stale SCE or capture bit from enabling a chain in MBIST mode.
+                (request.scan_session & (mode != MODE_SCAN))
+                | ((request.scan_enable
+                    | request.scan_clock_enable
+                    | request.capture_request) & (mode != MODE_SCAN))
+                # A scan control without a session is just as dangerous as a
+                # scan control in the wrong mode.
+                | ((request.scan_enable
+                    | request.scan_clock_enable
+                    | request.capture_request) & ~request.scan_session)
                 | (request.mbist_start & (mode != MODE_MBIST))
                 | (request.mbist_abort & (mode != MODE_MBIST))
                 | (request.loader_enable & (mode != MODE_LOADER))
                 | (request.analog_enable & (mode != MODE_ANALOG))
                 | (request.mode > MODE_ANALOG)
             )),
+            self.owner_valid.eq(request.test_mode & ~self.conflict),
+            # The mode field is only an ownership request.  scan_session is
+            # the actual scan ownership bit, so lowering SCE does not silently
+            # hand the design to the loader.
+            self.scan_owner.eq(self.owner_valid & request.scan_session),
+            self.mbist_owner.eq(self.owner_valid & (mode == MODE_MBIST)),
+            self.loader_owner.eq(self.owner_valid & (mode == MODE_LOADER)),
+            self.analog_owner.eq(self.owner_valid & (mode == MODE_ANALOG)),
             # A session is the whole test window, not just the MBIST run: the
             # CPU stays held while the scan or loader owns the design too.
             self.mbist_session.eq(request.test_mode),
-            self.mbist_start.eq(self.mbist_owner & request.mbist_start
-                                & ~self.conflict),
-            self.mbist_abort.eq(self.mbist_owner & request.mbist_abort
-                                & ~self.conflict),
-            self.loader_enable.eq(self.loader_owner & request.loader_enable
-                                  & ~self.conflict),
-            self.analog_enable.eq(self.analog_owner & request.analog_enable
-                                  & ~self.conflict),
+            self.mbist_start.eq(self.mbist_owner & request.mbist_start),
+            self.mbist_abort.eq(self.mbist_owner & request.mbist_abort),
+            self.loader_enable.eq(self.loader_owner & request.loader_enable),
+            self.analog_enable.eq(self.analog_owner & request.analog_enable),
             self.analog_select.eq(Mux(self.analog_enable,
                                       request.analog_select, 0)),
         ]
@@ -286,6 +309,8 @@ class TestModeController(Module):
         self.scan_reset = Signal()
         self.scan_enable = Signal()
         self.scan_clock_enable = Signal()
+        self.capture_request = Signal()
+        self.scan_session = Signal()
         self.cpu_hold = Signal()
         self.cpu_hold_request = Signal()
         self.mbist_session = Signal()
@@ -298,8 +323,18 @@ class TestModeController(Module):
         self.conflict = Signal()
         self.analog_enable = Signal()
         self.analog_select = Signal(4)
+        # The controller's policy view is separate from the transport record:
+        # owner_mode is the latched owner, and policy_request is the record the
+        # ownership decoder actually sees.  This is where a direct-pad mode
+        # change is stopped while a March engine is still running.
+        self.policy_request = TestRequest()
+        self.policy_mode = Signal(3)
+        self.owner_mode = Signal(3, reset=MODE_IDLE)
+        self.owner_active = Signal()
+        self.mbist_run = Signal()
+        self.loader_active = Signal()
 
-        self.submodules.ownership = MbistOwnership(self.request)
+        self.submodules.ownership = MbistOwnership(self.policy_request)
         self.submodules.scan = ScanClockControl(use_icg=scan_clock_icg)
         self.submodules.analog = AnalogTestAccess()
 
@@ -308,24 +343,75 @@ class TestModeController(Module):
         analog = self.analog
 
         self.comb += [
+            self.policy_mode.eq(Mux(self.owner_mode == MODE_IDLE,
+                                    self.request.mode,
+                                    Mux(self.owner_active,
+                                        self.owner_mode,
+                                        self.request.mode))),
+            self.owner_active.eq(
+                self.mbist_run | self.mbist_busy | self.loader_active
+                | (self.request.scan_session
+                   & (self.request.mode == MODE_SCAN))),
+            self.policy_request.test_mode.eq(self.request.test_mode),
+            self.policy_request.mode.eq(self.policy_mode),
+            self.policy_request.scan_session.eq(self.request.scan_session),
+            self.policy_request.scan_enable.eq(self.request.scan_enable),
+            self.policy_request.scan_reset.eq(self.request.scan_reset),
+            self.policy_request.scan_clock_enable.eq(
+                self.request.scan_clock_enable),
+            self.policy_request.capture_request.eq(
+                self.request.capture_request),
+            self.policy_request.mbist_start.eq(self.request.mbist_start),
+            self.policy_request.mbist_abort.eq(self.request.mbist_abort),
+            self.policy_request.loader_enable.eq(self.request.loader_enable),
+            self.policy_request.analog_enable.eq(self.request.analog_enable),
+            self.policy_request.analog_select.eq(self.request.analog_select),
+        ]
+
+        # Hold the owner until the running block is idle.  For MBIST this is
+        # the start edge plus busy/done; for loader it is loader_active; a
+        # scan session is held until test_mode drops.  A full quiesce/drain
+        # FSM is still the next step, but this closes the direct-pad hole
+        # where a start pulse ending silently reassigned the SoC to loader.
+        self.sync += [
+            If(~self.request.test_mode,
+               self.owner_mode.eq(MODE_IDLE),
+               self.mbist_run.eq(0),
+               ),
+            If(self.request.test_mode,
+               If(self.mbist_start, self.mbist_run.eq(1)),
+               If(self.mbist_abort | self.mbist_done,
+                  self.mbist_run.eq(0)),
+               If(~self.owner_active | (self.owner_mode == MODE_IDLE),
+                  self.owner_mode.eq(self.request.mode)),
+               ),
+        ]
+
+        self.comb += [
             self.test_mode.eq(self.request.test_mode),
             # The controller passes the owner-qualified mode to the scan
             # block: it is a test-mode session for scan only when scan owns
-            # the design.  MBIST/loader modes cannot run the scan clock even
-            # if a transport leaves scan_clock_enable high.
+            # the design.  ownership.scan_owner already includes the
+            # conflict veto, so a stale MBIST/loader enable cannot run the
+            # scan clock.
             scan.test_mode.eq(self.test_mode & ownership.scan_owner),
             scan.scan_enable.eq(self.request.scan_enable),
             scan.scan_reset.eq(self.request.scan_reset),
             scan.scan_clock_enable.eq(self.request.scan_clock_enable),
+            scan.capture_request.eq(self.request.capture_request),
             scan.scan_clk_in.eq(self.scan_clk_in),
             self.scan_clk.eq(scan.scan_clk),
             self.scan_enable.eq(scan.scan_enable_out),
             self.scan_reset.eq(scan.scan_reset_out),
+            self.capture_request.eq(
+                scan.capture_request & scan.test_mode),
+            self.scan_session.eq(ownership.scan_owner),
             # The policy-level gate state, not the gated clock waveform: the
             # latter is zero whenever the tester stops the clock, which would
             # make a status read indistinguishable from a disabled owner.
-            self.scan_clock_enable.eq(scan.scan_clock_enable
-                                      & scan.test_mode),
+            self.scan_clock_enable.eq(
+                (scan.scan_clock_enable | scan.capture_request)
+                & scan.test_mode),
             # The CPU is held for the whole test session.  scan_reset is not
             # part of this expression; it may reach a scanned flop's async
             # reset and must be usable without stopping the CPU hold policy.
@@ -357,10 +443,17 @@ class TestModeController(Module):
                 self.loader.enable.eq(ownership.loader_enable),
                 self.loader.flush_ext.eq(0),
             ]
+            # Register the activity indication before it feeds owner_active;
+            # loader_active itself depends on loader.enable, which depends on
+            # policy_mode.  Combining that with owner_active would create a
+            # combinational loop around the owner hold.
+            self.sync += self.loader_active.eq(self.loader.loader_active)
+        else:
+            self.comb += self.loader_active.eq(0)
 
         self.comb += [
             self.status.test_mode.eq(self.test_mode),
-            self.status.mode.eq(self.request.mode),
+            self.status.mode.eq(self.policy_mode),
             self.status.conflict.eq(self.conflict),
             self.status.scan_clock_enabled.eq(self.scan_clock_enable),
             self.status.loader_active.eq(
@@ -517,6 +610,7 @@ class TestControlCDC(Module):
             req_sync.eq(req_meta),
             self.request_valid.eq(0),
             self.clear.eq(0),
+            self.request.capture_request.eq(0),
             self.request.mbist_start.eq(0),
             self.request.mbist_abort.eq(0),
             If(req_sync != ack_toggle,
@@ -526,9 +620,11 @@ class TestControlCDC(Module):
                   # Release wins over every request bit in the same word.
                   self.request.test_mode.eq(0),
                   self.request.mode.eq(MODE_IDLE),
+                  self.request.scan_session.eq(0),
                   self.request.scan_enable.eq(0),
                   self.request.scan_reset.eq(0),
                   self.request.scan_clock_enable.eq(0),
+                  self.request.capture_request.eq(0),
                   self.request.mbist_start.eq(0),
                   self.request.mbist_abort.eq(0),
                   self.request.loader_enable.eq(0),
@@ -542,9 +638,16 @@ class TestControlCDC(Module):
                                                 Mux(cmd[5], MODE_ANALOG,
                                                     Mux(cmd[6], MODE_LOADER,
                                                         MODE_IDLE))))),
-                        self.request.scan_enable.eq(cmd[3]),
+                        # bit3 selects the scan session; bit13 asks for a
+                        # capture cycle.  During capture SCE and the chain
+                        # shift enable are low, but the session remains
+                        # selected so the clock gate can issue the capture
+                        # pulse through capture_request.
+                        self.request.scan_session.eq(cmd[3]),
+                        self.request.scan_enable.eq(cmd[3] & ~cmd[13]),
                         self.request.scan_reset.eq(0),
-                        self.request.scan_clock_enable.eq(cmd[3]),
+                        self.request.scan_clock_enable.eq(cmd[3] & ~cmd[13]),
+                        self.request.capture_request.eq(cmd[13]),
                         self.request.mbist_start.eq(cmd[4]),
                         self.request.mbist_abort.eq(0),
                         self.request.loader_enable.eq(cmd[6]),

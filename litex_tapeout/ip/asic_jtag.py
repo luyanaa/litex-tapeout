@@ -8,8 +8,10 @@ This module deliberately separates three things that have different owners:
 
 * :class:`ASICJTAGTAP` owns the TAP FSM, the active instruction and the TDO
   output register.  It owns the falling-edge TCK domain always, and the
-  rising-edge TCK domain when ``own_jtag_domain=True``.  When nested under a
-  PHY, ``own_jtag_domain=False`` makes it share the PHY's rising-edge domain.
+  rising-edge TCK domain and its TRST reset when
+  ``own_jtag_domain=True``.  When nested under a PHY,
+  ``own_jtag_domain=False`` makes it share the PHY's rising-edge domain; the
+  ASIC SoC integration uses the opposite direction (TAP owns, PHY reuses).
 * :class:`ASICJTAGEndpoint` is a primitive-compatible view of one data
   register.  ``JTAGPHY`` sees the same ``tck/tdi/tdo/reset/capture/shift``
   signals it would see from an FPGA BSCAN primitive.
@@ -19,9 +21,11 @@ This module deliberately separates three things that have different owners:
 The TAP FSM runs on the rising edge of TCK.  IR/DR shift and capture happen on
 the rising edge; the active instruction latch and the TDO output register
 happen on the falling edge.  That gives the tester a full half-cycle to sample
-TDO.  The negative-edge domain is a real clock domain (``cd_jtag_neg``), not a
-combinational inverter; it must be constrained and clock-tree balanced in the
-physical flow.
+TDO.  The falling-edge logic is a Migen domain whose clock is the inverted TCK
+net (``jtag_neg_clk``), not a hand-written negedge always block; the ASIC SDC
+therefore emits an inverted generated clock against the TCK port, and CTS/STA
+must check that final net.  TDO and TDO_OE are also gated by ``trst_n`` so
+TRST can force the pad safe while TCK is stopped.
 
 Only the IEEE state behaviour that this project can prove is implemented here.
 EXTEST/SAMPLE/PRELOAD still need a pad-level boundary-scan register and BSDL,
@@ -220,14 +224,16 @@ class ASICJTAGTAP(Module):
         # below; do not also drive it with a constant here.
         self.tdo_oe = getattr(pads, "tdo_oe", Signal(name="tap_tdo_oe"))
 
-        # TCK and its falling-edge companion.  These are two real clock
-        # domains; do not collapse this into a combinational inverter.
+        # TCK and its falling-edge companion.  These are two clock domains.
+        # The rising domain is owned here; the falling domain is a Migen
+        # domain driven by an inverted TCK net and is constrained by an
+        # inverted generated clock in the ASIC SDC.
         #
-        # ``own_jtag_domain=False`` is used when this TAP is nested under
-        # LiteX's JTAGPHY: the PHY already owns the rising-edge TCK domain, and
-        # letting the TAP create a second same-source domain is exactly the
-        # clock-tree/STA defect this split avoids.  The TAP still owns its
-        # negedge domain; its rising-edge logic resolves against the PHY domain.
+        # ``own_jtag_domain=False`` is used only when this TAP is nested under
+        # LiteX's JTAGPHY: the PHY then owns the rising-edge TCK domain.  The
+        # ASIC SoC path uses the preferred opposite direction and has the PHY
+        # setting ``create_jtag_domain=False``.  The TAP always owns its
+        # negedge domain.
         self.own_jtag_domain = own_jtag_domain
         self.clock_domains.cd_jtag_neg = ClockDomain("jtag_neg")
         self.comb += ClockSignal("jtag_neg").eq(~self.tck)
@@ -343,8 +349,14 @@ class ASICJTAGTAP(Module):
             tdo_oe_reg.eq(tdo_oe_next),
         ]
         self.comb += [
-            self.tdo.eq(tdo_reg),
-            self.tdo_oe.eq(tdo_oe_reg),
+            # The falling-edge registers are ordinary domain flops in this
+            # ASIC flow, so their domain reset is synchronous.  If TRST is
+            # asserted while TCK is stopped there is no edge to clear them;
+            # gate the pad outputs with TRST_N so TDO is low and the output
+            # enable is off in that case.  This is an output-safety property,
+            # not a claim that every TAP register has an async reset.
+            self.tdo.eq(tdo_reg & self.trst_n),
+            self.tdo_oe.eq(tdo_oe_reg & self.trst_n),
         ]
 
     def _validate_opcode(self, opcode, internal=False):
@@ -492,35 +504,49 @@ def add_asic_jtagbone(soc, tap, opcode=IR_LITEX_STREAM, data_width=8,
     the caller.  ``tap.add_endpoint()`` uses the TAP's single opcode registry,
     so a built-in or reserved opcode is rejected before the PHY is attached.
 
-    The TAP must have been created with ``own_jtag_domain=False``.  It is nested
-    under the PHY so both share the PHY's single rising-edge ``jtag`` clock
-    domain; the TAP still owns its falling-edge domain.  Nesting is why the TAP
-    is not added to ``soc.submodules`` separately.
+    The TAP owns the rising-edge TCK domain (and its TRST reset), and the PHY
+    is instantiated with ``create_jtag_domain=False``.  The PHY is nested below
+    the TAP through ``UARTBone`` so its ``sync.jtag`` logic resolves to the
+    TAP's domain.  Nesting the PHY under the TAP is the ownership direction
+    recommended for the ASIC flow: the TAP can be reset by TRST while the PHY
+    transport still has its own CDC/reset path on the system side.
     """
 
     from litex.soc.cores.jtag import JTAGPHY
     from litex.soc.cores.uart import UARTBone
 
-    if getattr(tap, "own_jtag_domain", True):
+    if not getattr(tap, "own_jtag_domain", False):
         raise ValueError(
-            "add_asic_jtagbone needs ASICJTAGTAP(..., own_jtag_domain=False) "
-            "so the TAP and PHY share one TCK clock domain")
+            "add_asic_jtagbone needs ASICJTAGTAP(..., own_jtag_domain=True) "
+            "so the TAP owns the TCK domain and its TRST reset")
 
     endpoint = tap.add_endpoint(opcode, name=f"{name}_endpoint")
-    phy = JTAGPHY(jtag=endpoint, data_width=data_width,
-                  clock_domain=clock_domain)
-    # The TAP is a child of the PHY: its rising-edge logic then resolves to
-    # the PHY's local jtag domain instead of creating a sibling domain with
-    # the same TCK source.  The TAP's negedge domain remains local to it.
-    phy.submodules.tap = tap
-    # UARTBone owns the PHY as its ``phy`` submodule; do not also add the PHY
-    # at the SoC level, or the same fragment would be elaborated twice.
+    try:
+        phy = JTAGPHY(jtag=endpoint, data_width=data_width,
+                      clock_domain=clock_domain,
+                      create_jtag_domain=False)
+    except TypeError as error:
+        raise RuntimeError(
+            "this LiteX JTAGPHY lacks create_jtag_domain; apply "
+            "patches/litex-jtag-phy-create-domain.patch to deps/litex") from error
+    # UARTBone owns the PHY as its ``phy`` submodule.  Put the bone below the
+    # TAP rather than below the SoC: the PHY then resolves ``sync.jtag`` to the
+    # TAP's domain.  Do not also add the PHY at SoC level, or the same fragment
+    # would be elaborated twice.
     bone = UARTBone(phy=phy, clk_freq=soc.sys_clk_freq,
                     address_width=soc.bus.address_width)
-    soc.submodules.jtagbone = bone
+    tap.submodules.jtagbone = bone
+    soc.submodules.jtag_tap = tap
     # Keep the handles available without LiteXModule's __setattr__ adding
     # another submodule with the same object.
     object.__setattr__(soc, "jtag_tap", tap)
     object.__setattr__(soc, "jtag_phy", phy)
     soc.bus.add_master(name, bone.wishbone)
+    # The falling-edge TDO domain is a real generated clock, not a second
+    # unrelated primary clock.  Let the platform express it against the TCK
+    # port if it supports generated clocks; FPGA targets can ignore this.
+    platform = getattr(soc, "platform", None)
+    if platform is not None and hasattr(platform, "add_generated_clock"):
+        platform.add_generated_clock(
+            "jtag_neg", tap.tck, tap.cd_jtag_neg.clk, 1, invert=True)
     return phy, bone

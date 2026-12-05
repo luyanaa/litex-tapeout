@@ -1584,7 +1584,7 @@ set_dft_config {*}$dft_args
 
 | 对象 | 作用 |
 |---|---|
-| `ASICDftEndpoint(chains=N)` | `test_mode / scan_enable / test_reset / scan_clk / scan_in[N] / scan_out[N]`；`cpu_hold = test_mode_sync`，`scan_reset = test_reset_sync`，两者独立 |
+| `ASICDftEndpoint(chains=N)` | `test_mode / scan_enable / scan_capture / test_reset / scan_clk / scan_in[N] / scan_out[N]`；`cpu_hold = test_mode_sync`，`scan_reset = test_reset_sync`，两者独立 |
 | `add_asic_dft(soc, ...)` | 挂到 `soc.submodules`，并记下 `endpoint.reserved` 预算 |
 | `budget_from(...)` / `check_budget(...)` | 两阶段 contract 的 SoC 侧 |
 
@@ -2137,16 +2137,22 @@ SoC 的 MBIST/CPU-hold 接线；JTAG TAP、loader 总线和 analog pad 仍按 §
 | 字段 | 含义 |
 | --- | --- |
 | `test_mode` | 整个测试会话；CPU hold 只由它驱动 |
-| `mode` | `IDLE/SCAN/MBIST/LOADER/ANALOG`，同一时刻只能有一个 owner |
-| `scan_enable` / `scan_reset` / `scan_clock_enable` | scan 链控制 |
+| `mode` | `IDLE/SCAN/MBIST/LOADER/ANALOG`，同一时刻只能有一个 owner 请求 |
+| `scan_session` | scan 所有权窗口；capture 期间 SCE 拉低也要保持 |
+| `scan_enable` | scan 链 shift 使能，不等于 session |
+| `scan_reset` | scan 链 reset，独立于 CPU hold |
+| `scan_clock_enable` | scan 时钟门（SCE） |
+| `capture_request` | 独立 capture 请求；可以在一拍内允许时钟脉冲而不打开 SCE |
 | `mbist_start` / `mbist_abort` | MBIST 命令 |
 | `loader_enable` | loader 总线授权 |
 | `analog_enable` / `analog_select` | 模拟测试总线 |
 
-`MbistOwnership` 把 `mode` 解码成 `scan_owner/mbist_owner/loader_owner/analog_owner`。它不
-信任“模式字段”和“组件 enable”一定一致：如果 `mode=SCAN` 而 `mbist_start=1`，或者
-`scan_clock_enable=1` 出现在 MBIST 模式，`conflict` 拉高，四个 owner 的输出全部被压低。
-`conflict` 同时进入 `TestStatus`，软件/测试机可以读到拒绝原因，而不是只看到“没有反应”。
+`MbistOwnership` 把 `mode + scan_session` 解码成
+`scan_owner/mbist_owner/loader_owner/analog_owner`。它不信任“模式字段”和“组件 enable”
+一定一致：如果 `mode=SCAN` 而 `mbist_start=1`，或者 `scan_clock_enable=1` 出现在 MBIST
+模式，或者 scan 控制位没有对应的 `scan_session`，`conflict` 拉高。所有 grant 都从
+`owner_valid = test_mode & ~conflict` 派生，因此 scan/MBIST/loader/analog 不可能对“当前
+owner 是否有效”给出不同答案。`conflict` 同时进入 `TestStatus`。
 `mode > MODE_ANALOG` 也按冲突处理，避免保留编码落进某个 owner。
 
 ### 22.2 CPU hold、scan reset 和 scan clock 是三条独立策略
@@ -2156,13 +2162,19 @@ SoC 的 MBIST/CPU-hold 接线；JTAG TAP、loader 总线和 analog pad 仍按 §
 * `scan_reset` 不参与 CPU hold。 把 scan reset 接到被扫描 FF 的异步 reset 是 scan 插入的
   正常要求；如果它同时参与 CPU hold，shift 期间就会把 CPU 一直按住或把链清零。 这两件事
   必须分开。
-* `ScanClockControl` 内部是 `scan_clk = scan_clk_in & scan_clock_enable & test_mode`；
+* `ScanClockControl` 内部是
+  `scan_clk = scan_clk_in & (scan_clock_enable | capture_request) & test_mode`；
   控制器把这个 `test_mode` 驱动成 `request.test_mode & scan_owner`，`scan_enable_out`
   和 `scan_reset_out` 也经过同一个 owner 限定。 因而 MBIST/loader 模式即使有人把
   `scan_clock_enable` 留在 1，scan 时钟也不会跑。
+* `scan_session` 是独立的锁存会话位：先由 `scan_enable` 或 `capture_request` 打开，
+  只在 `test_mode` 撤销时关闭。 capture 时可以把 SCE 和链 shift enable 拉低，同时拉高
+  `capture_request`，仍保持 `MODE_SCAN` 并产生一个时钟脉冲；不能用 SCE 去切换 mode。
+* `capture_request` 来自 pad 时是同步后的单拍脉冲；来自 `TEST_CONTROL` 时也是单拍命令，
+  不是第二个常开 clock enable。
 * 这个门是**组合 AND**，不是库级 ICG。 它要求 tester 在 `scan_clk` 为低时改变
-  `scan_clock_enable`；RTL 不声称 glitch-free。 真正的 clock mux/ICG 和“两路时钟都停”的
-  切换协议仍要在库单元和 PnR 层完成。
+  `scan_clock_enable` / `capture_request`；RTL 不声称 glitch-free。 真正的 clock mux/ICG
+  和“两路时钟都停”的切换协议仍要在库单元和 PnR 层完成。
 * `scan_clock_enable` 状态位报告的是策略门状态，不是被门控后的波形；后者在 tester 停钟时
   恒为 0，无法区分“没有使能”和“时钟停了”。
 
@@ -2177,13 +2189,22 @@ SoC 的 MBIST/CPU-hold 接线；JTAG TAP、loader 总线和 analog pad 仍按 §
 `busy/done/failed/timeout` 四个状态信号，SoC 把 ROM/RAM 两个控制器的状态 OR 后送入
 `TestStatus`；`done` 是控制器的一周期 strobe，不是 CSR 的 sticky 位。
 
+`TestModeController` 不再把 transport 的 `request.mode` 直接交给 ownership decoder：它把
+owner mode 锁存到 `policy_mode`，并由 `owner_active = mbist_run | mbist_busy |
+loader_active | scan_session` 保持。 `mbist_run` 在 start 脉冲时置位，在 abort/done 时清除；
+所以 start 脉冲结束而 March engine 仍在 `busy` 时，direct-pad 的 `mode` 仍保持 MBIST，
+loader 请求被挡在 `loader_enable`/`conflict` 之外。 scan session 则一直持有到
+`test_mode` 撤销。 这是 P0 的 owner-hold；完整的
+`IDLE -> QUIESCE -> GRANT -> ACTIVE -> DRAIN/COMPLETE -> RESTORE -> IDLE` 状态机仍需下一轮
+实现，尤其是 loader 的 in-flight frame 和 analog/scan 的 drain/restore 时序。
+
 ### 22.4 loader：未授权时 flush 常高
 
 `LoaderAccess` 包装现有的 `WishboneStreamLoader`，`flush = ~enable | flush_ext`。 控制器
 没有把 loader 选为 owner 时，flush 常高：loader 状态被复位，CYC/STB 被清掉，已经在传输
 中的帧也会被丢弃，不会在总线上留下半截事务。 这比只挡新帧更接近 `WishboneSRAM` 的 abort
-约定。 loader 的 Wishbone master 还没有接进 SoC 总线；当前 SoC 以
-`with_loader=False` 例化控制器，等地址窗口/总线仲裁确定后再接。
+约定。 当前 SoC 以 `with_loader=True` 例化控制器，`serial_loader` 是专用 UART；loader
+Wishbone master 的地址窗口固定为 SRAM word aperture。
 
 ### 22.5 analog：只保证数字安全态
 
@@ -2207,17 +2228,20 @@ TDO 是当前 LSB。 `JtagInstructionRegister` 单独保存 IR，reset 回 IDCOD
 
 `examples/gen_vexriscv_soc.py` 在 `LITEX_TAPEOUT_WITH_DFT=1` 时：
 
-* 仍然例化 `ASICDftEndpoint` 接 `test_mode/test_reset/scan_clk/scan_enable/scan_in/scan_out`
-  pad；
-* 新增 `TestRequest` 和 `TestModeController(with_loader=False)`；
+* 仍然例化 `ASICDftEndpoint` 接
+  `test_mode/test_reset/scan_clk/scan_enable/scan_capture/scan_in/scan_out` pad；
+* 新增 `TestRequest` 和 `TestModeController(with_loader=True)`；
 * `test_mode` 用 endpoint 的 2FF 输出，`scan_enable` 用 endpoint 的 2FF 输出，
-  `scan_reset` 用 endpoint 的独立输出，`mbist_start` 用 SoC 的 2FF；
-* `mode` 由 `mbist_start_sync` 优先选 `MBIST`，否则由 `scan_enable_sync` 选 `SCAN`，
-  否则 `IDLE`；两者同时为高会形成 conflict，而不是悄悄让一个模式赢；
+  `scan_capture` 是同步后的单拍 capture request，`scan_reset` 用 endpoint 的独立输出，
+  `mbist_start` 用 SoC 的 2FF；
+* `scan_session` 由 `test_mode & (scan_enable | scan_capture)` 置位，只在 `test_mode`
+  撤销时清除；`mode` 由 `mbist_start_sync | test_mode.mbist_busy` 优先选 `MBIST`，
+  否则由 `scan_session` 选 `SCAN`，否则 `LOADER/IDLE`；start 脉冲结束但 March busy 时
+  不会被 loader 抢走；
 * CPU reset 使用 `test_mode_cpu_hold`，`mbist_*_test_session` 使用
   `test_mode_mbist_session`，`mbist_*_external_start` 使用 `test_mode_mbist_start`；
 * `test_mode.conflict`、`scan_clock_enabled`、MBIST 状态写入 `TestStatus`；目前 status
-  只生成网表，没有接到 CSR/SoC 可读端口。
+  已通过 CSR 和 JTAG status DR 可读。
 
 `tests/test_vexriscv_dft_soc.py` 因此改成检查控制器路径：CPU reset 必须出现
 `test_mode_cpu_hold`，MBIST session 必须来自 `test_mode_mbist_session`，start 必须经过
@@ -2270,8 +2294,9 @@ register initialisers, so `Signal(reset=...)` without a driver is not a bound.
 
 `test_mode` with neither scan nor MBIST selected selects `MODE_LOADER` and asserts
 `loader_enable`; the CPU is already held by `cpu_hold = test_mode`.  Asserting test mode
-for scan does not leave loader ownership on: `scan_enable` wins the mode mux and loader is
-disabled.  If both scan and MBIST request at once, the existing conflict rule still wins.
+for scan opens a `scan_session`; MBIST busy keeps ownership until March completes, and
+loader is disabled while the session or busy is held.  If both scan and MBIST request at
+once, the existing conflict rule still wins.
 
 ### 23.2 TestStatus is a CSR
 
@@ -2456,23 +2481,46 @@ updated to the corrected values (`0xA5` shifted with TDI=1 becomes `0xD2`).
 
 ### 24.3 Clock domains and physical-design caveats
 
-A standalone `ASICJTAGTAP` has two real clock domains: `cd_jtag` (rising TCK)
-and `cd_jtag_neg` (falling TCK).  The negative domain is a real clock, not a
-combinational inverter, and must enter CTS/STA.  A manual Icarus testbench read
-the 32-bit IDCODE correctly and checked TDO_OE during Shift-DR.
+A standalone `ASICJTAGTAP` has two clock domains: `cd_jtag` (rising TCK) and
+`cd_jtag_neg` (falling TCK).  The TAP creates the rising domain and binds its
+reset to `trst_n`; the falling domain has its own reset synchroniser.  A
+generated SoC has one `assign jtag_clk = jtag_tck;` and one
+`assign jtag_neg_clk = (~jtag_tck);`, with no `jtag_tap_jtag_clk` or
+`jtag_phy_jtag_clk`.
 
-When `add_asic_jtagbone()` is used, the TAP is created with
-`own_jtag_domain=False` and nested under `JTAGPHY`; the PHY owns the only
-rising-edge `jtag` domain.  The generated SoC has one `assign jtag_clk =
-jtag_tck;` and one `jtag_neg_clk`, with no `jtag_tap_jtag_clk` or
-`jtag_phy_jtag_clk`.  The TAP still owns the falling-edge domain.  A standalone
-TAP keeps `own_jtag_domain=True`; `add_asic_jtagbone()` rejects the opposite
-combination rather than silently creating a second same-source domain.
+`add_asic_jtagbone()` requires `own_jtag_domain=True`; it creates the PHY with
+`create_jtag_domain=False` and nests `UARTBone -> JTAGPHY` below the TAP.  The
+local LiteX submodule needs the small `patches/litex-jtag-phy-create-domain.patch`
+change for this keyword; without it the call fails rather than silently making
+a second same-source domain.  The generated hierarchy is
+`soc.jtag_tap.jtagbone.phy` (the old parent-PHY direction remains supported for
+standalone use with `own_jtag_domain=False`).
 
-`add_asic_jtagbone()` also lets `UARTBone` own the PHY as its `phy` submodule.
-The PHY handle is still returned and exposed as `soc.jtag_phy`, but it is not
-added twice at SoC level.  The generated hierarchy is
-`soc.jtagbone.phy.tap`.
+`jtag_rst` is now driven by the TAP's `trst_n` through
+`litex_tapeout_reset_sync`; `jtag_neg_rst` is the falling-edge synchroniser.
+The PHY's system-side CDC reset is still visibly `sys_rst | jtag_rst`, so a
+TRST assertion flushes the stream transport as well.  This is intentional for
+the first revision: the host must re-synchronise after TRST.  The TAP FSM, IR,
+active instruction and TDO state are in the TRST-reset domain; ordinary
+`sync.jtag_neg` registers do not claim asynchronous reset by themselves.  TDO
+and TDO_OE are therefore combinationally gated by `trst_n`, so a TRST assertion
+with TCK stopped forces TDO low and output enable off.
+
+The falling-edge domain is still emitted as a Migen domain whose clock is an
+inverted TCK net, not a hand-written `always @(negedge tck)` block.  It is
+acceptable only with the SDC path below and a CTS/STA check on the final
+inverted net; `build/asic.py` now emits:
+
+```
+create_generated_clock -name jtag_neg -source [get_ports {jtag_tck}] \
+    -invert -divide_by 1 [get_nets {jtag_neg_clk}]
+```
+
+This is a generated clock relative to the TCK port object, not a second
+unrelated primary clock.  The source is the port when one exists; a known
+clock collection is used only when no port/pin object can name the source.
+The final pin/net name must be re-checked after PnR; the flow does not yet
+prove CTS skew on the inverted node.
 
 ### 24.4 TEST_CONTROL and TEST_STATUS CDC
 
@@ -2491,10 +2539,13 @@ payload, not a per-bit 2FF on a changing bus:
   is retained for the next transfer.
 
 The command map in `test_access.py` is the project's first transport map:
-bit 0 test session, bit 1 release, bit 2 independent CPU hold, bit 3 scan,
-bit 4 MBIST plus one start pulse, bit 5 analog, bit 6 loader, bit 7 sticky
-clear, bits 11:8 analog select, bits 15:12 scan target/bank.  This is not an
-IEEE-mandated register layout.
+bit 0 test session, bit 1 release, bit 2 independent CPU hold, bit 3 scan
+session, bit 4 MBIST plus one start pulse, bit 5 analog, bit 6 loader, bit 7
+sticky clear, bit 13 one-cycle scan capture, bits 11:8 analog select, and
+bits 15, 14 and 12 reserved for scan target/bank.  With bit 3 set and bit 13
+set, SCE and the chain shift enable are low while the capture request is one
+cycle; the scan session remains selected.  This is not an IEEE-mandated
+register layout.
 
 `TestModeController.cpu_hold_request` is separate from `test_mode`; bit 2 can
 hold the CPU without claiming a scan or MBIST owner.  In the SoC, the pad
@@ -2512,9 +2563,20 @@ domain.  MBIST abort/stop remains a `TEST_CONTROL`/policy action.
 
 * `examples/gen_vexriscv_soc.py` accepts `LITEX_TAPEOUT_WITH_ASIC_JTAG=1`, adds
   `jtag` pads and calls `add_asic_jtagbone()`; the DFT SoC test builds and
-  synthesises this variant.  Only `tck` has a period constraint; the full
-  TCK/sys/BIST four-mode STA is still not implemented, and the PHY's internal
-  TCK-domain CDC must still be covered by the final SDC.
+  synthesises this variant.  TCK has a period constraint and `jtag_neg` has an
+  inverted generated-clock constraint, but TDI/TMS setup/hold, posedge-TCK to
+  negedge-TDO, TDO-to-pad, instruction-latch-to-DR-select and the full
+  TCK/sys/BIST four-mode STA are still not implemented.
+* The LiteX `JTAGPHY` keyword change is carried as
+  `patches/litex-jtag-phy-create-domain.patch`; a checkout with an unpatched
+  submodule must apply it before `add_asic_jtagbone()` can reuse the TAP domain.
+* The controller now holds an owner across a running March/loader/scan session,
+  but the full quiesce/drain/restore state machine is still open.  In
+  particular, loader in-flight frames are aborted by `flush`, not drained, and
+  analog/scan restore ordering is not formalised.
+* TDO/TDO_OE are gated by `trst_n`, but not every ordinary `sync.jtag_neg`
+  register has an asynchronous reset.  A TRST-with-TCK-stopped test and a
+  standard-cell netlist check for those registers are still required.
 * `TEST_CONTROL` and `MBIST_STATUS` now have working CDC paths.  The other
   project opcodes (`MBIST_CONTROL`, `ANALOG_TEST`, `SCAN_CONFIG`,
   `INTERNAL_SCAN`, `DTMCS`, `DMI`) are not instantiated; they resolve to BYPASS

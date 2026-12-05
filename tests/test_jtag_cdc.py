@@ -50,6 +50,7 @@ def test_a_control_word_crosses_as_one_stable_word():
         yield from _settle()
         assert (yield dut.ctrl.request.test_mode) == 1
         assert (yield dut.ctrl.request.mode) == MODE_SCAN
+        assert (yield dut.ctrl.request.scan_session) == 1
         assert (yield dut.ctrl.request.scan_enable) == 1
         assert (yield dut.ctrl.request.scan_clock_enable) == 1
         assert (yield dut.ctrl.cpu_hold_request) == 1
@@ -84,6 +85,29 @@ def test_a_second_command_while_busy_is_rejected_and_release_clears():
         assert (yield dut.ctrl.request.mode) == MODE_IDLE
         assert (yield dut.ctrl.request.scan_enable) == 0
         assert (yield dut.ctrl.cpu_hold_request) == 0
+
+    run_simulation(dut, bench(), clocks={"sys": 10, "jtag": 10})
+
+
+def test_a_scan_capture_word_keeps_the_scan_session():
+    dut = _ControlTop()
+
+    def bench():
+        # bit 0 session, bit 3 scan session, bit 13 capture request.
+        yield dut.command.eq((1 << 0) | (1 << 3) | (1 << 13))
+        yield dut.strobe.eq(1)
+        yield
+        yield dut.strobe.eq(0)
+        seen_capture = []
+        for _ in range(20):
+            yield
+            seen_capture.append((yield dut.ctrl.request.capture_request))
+        assert (yield dut.ctrl.request.test_mode) == 1
+        assert (yield dut.ctrl.request.mode) == MODE_SCAN
+        assert (yield dut.ctrl.request.scan_session) == 1
+        assert (yield dut.ctrl.request.scan_enable) == 0
+        assert (yield dut.ctrl.request.scan_clock_enable) == 0
+        assert sum(seen_capture) == 1, seen_capture
 
     run_simulation(dut, bench(), clocks={"sys": 10, "jtag": 10})
 

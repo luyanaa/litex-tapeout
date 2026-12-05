@@ -118,6 +118,25 @@ class ASICPlatformTest(unittest.TestCase):
         self.assertIn("create_generated_clock -name clk_div -source [get_clocks {sys}] -divide_by 2 [get_nets {clk_div}]", sdc)
         self.assertIn("set_false_path is a timing exception, not CDC or RDC evidence", sdc)
 
+    def test_generated_clock_can_be_sourced_from_a_port_and_inverted(self):
+        io = [("sys_clk", 0, Pins(1))]
+        platform = ASICPlatform(io=io)
+        sys_clk = platform.request("sys_clk")
+        platform.add_period_constraint(sys_clk, 10, name="sys")
+        platform.add_generated_clock(
+            "clk_inv", sys_clk, "clk_inv", 1, invert=True)
+        dut = Module()
+        dut.clock_domains.cd_sys = ClockDomain()
+        dut.comb += dut.cd_sys.clk.eq(sys_clk)
+        with tempfile.TemporaryDirectory() as build_dir:
+            platform.build(dut, build_dir=build_dir, build_name="clocks", run=False)
+            with open(os.path.join(build_dir, "clocks.sdc"), encoding="utf-8") as source:
+                sdc = source.read()
+        self.assertIn(
+            "create_generated_clock -name clk_inv "
+            "-source [get_ports {sys_clk}] -invert -divide_by 1 "
+            "[get_nets {clk_inv}]", sdc)
+
     def test_sdc_uses_ports_and_false_paths(self):
         io = [("sys_clk", 0, Pins(1)), ("aux_clk", 0, Pins(1))]
         platform = ASICPlatform(io=io)

@@ -38,6 +38,7 @@ class VexRiscvDftSoCTest(unittest.TestCase):
             cls._temporary.cleanup()
             raise AssertionError(result.stdout + result.stderr)
         cls.verilog = (cls.build_dir / "vexriscv.v").read_text(encoding="utf-8")
+        cls.sdc = (cls.build_dir / "vexriscv.sdc").read_text(encoding="utf-8")
         cls.summary = json.loads(
             (cls.build_dir / "mbist.json").read_text(encoding="utf-8"))
 
@@ -46,7 +47,8 @@ class VexRiscvDftSoCTest(unittest.TestCase):
         cls._temporary.cleanup()
 
     def test_the_tester_pads_reach_the_endpoint(self):
-        for pad in ("test_mode", "test_reset", "scan_clk", "scan_enable"):
+        for pad in ("test_mode", "test_reset", "scan_clk", "scan_enable",
+                    "scan_capture"):
             self.assertIn(f"input  wire          {pad}", self.verilog, pad)
         self.assertIn("input  wire          scan_in", self.verilog)
         self.assertIn("output wire          scan_out", self.verilog)
@@ -131,8 +133,9 @@ class VexRiscvDftSoCTest(unittest.TestCase):
             self.assertIn(f"input  wire          {pad}", self.verilog, pad)
         for pad in ("jtag_tdo", "jtag_tdo_oe"):
             self.assertIn(f"output wire          {pad}", self.verilog, pad)
-        # The TAP is nested under the PHY so there is exactly one
-        # rising-edge TCK domain.  The TAP keeps its own falling-edge domain.
+        # The TAP owns the rising-edge TCK domain; the PHY is nested below
+        # the TAP through JTAGBone and reuses that one domain.  The TAP keeps
+        # its own falling-edge domain.
         self.assertIn("tap (ASICJTAGTAP)", self.verilog)
         self.assertIn("jtagbone (UARTBone)", self.verilog)
         self.assertIn("phy (JTAGPHY)", self.verilog)
@@ -141,6 +144,10 @@ class VexRiscvDftSoCTest(unittest.TestCase):
         self.assertNotIn("jtag_tap_jtag_clk", self.verilog)
         self.assertNotIn("jtag_phy_jtag_clk", self.verilog)
         self.assertEqual(self.verilog.count("assign jtag_clk = jtag_tck;"), 1)
+        self.assertIn(
+            "create_generated_clock -name jtag_neg "
+            "-source [get_ports {jtag_tck}] -invert -divide_by 1 "
+            "[get_nets {jtag_neg_clk}]", self.sdc)
 
         # TEST_CONTROL/STATUS are bridged through request/ack CDC, not
         # wired directly across TCK/sys.

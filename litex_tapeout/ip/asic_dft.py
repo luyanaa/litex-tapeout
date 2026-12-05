@@ -199,6 +199,7 @@ class ASICDftEndpoint(Module):
 
         self.test_mode = Signal(name="test_mode")
         self.scan_enable = Signal(name="scan_enable")
+        self.scan_capture = Signal(name="scan_capture")
         self.test_reset = Signal(name="test_reset")
         self.scan_clk = Signal(name=scan_clk)
         self.scan_in = [Signal(name=f"scan_in_{index}") for index in range(chains)]
@@ -208,23 +209,28 @@ class ASICDftEndpoint(Module):
         self.cpu_hold = Signal(name="dft_cpu_hold")
         #: the only reset DFT insertion may connect to the scan chain reset tree
         self.scan_reset = Signal(name="dft_scan_reset")
+        #: one-cycle capture request, synchronised from the scan_capture pad
+        self.capture_request = Signal(name="dft_scan_capture")
         #: test mode after synchronisation, for the MBIST/test-session logic
         self.test_mode_sync = Signal(name="dft_test_mode_sync")
 
         # these ports are connected by DFT insertion, not by RTL, so synthesis
         # must be told to keep them; without this an unused scan_in disappears
         # and the stitched netlist ends up with a chain nothing can drive
-        for signal in ([self.test_mode, self.scan_enable, self.test_reset,
-                        self.scan_clk] + self.scan_in + self.scan_out):
+        for signal in ([self.test_mode, self.scan_enable, self.scan_capture,
+                        self.test_reset, self.scan_clk] + self.scan_in
+                       + self.scan_out):
             signal.attr.add("keep")
         self.scan_reset.attr.add("keep")
+        self.capture_request.attr.add("keep")
 
         # two flops on each asynchronous pin, marked so synthesis and PnR keep
         # them together and STA does not treat them as ordinary logic
         meta = {}
         for name, source in (("test_mode", self.test_mode),
                              ("test_reset", self.test_reset),
-                             ("scan_enable", self.scan_enable)):
+                             ("scan_enable", self.scan_enable),
+                             ("scan_capture", self.scan_capture)):
             stages = [Signal(name=f"dft_{name}_meta")]
             stages += [Signal(name=f"dft_{name}_sync")]
             for signal in stages:
@@ -240,11 +246,20 @@ class ASICDftEndpoint(Module):
             self.cpu_hold.eq(meta["test_mode"]),
         ]
         self.scan_enable_sync = meta["scan_enable"]
+        # The capture pad is a request, not a second clock enable: turn its
+        # synchronised rising edge into one sys-domain cycle so a held tester
+        # input cannot leave the scan clock running through the capture phase.
+        scan_capture_d = Signal(name="dft_scan_capture_d")
+        scan_capture_d.attr.add("keep")
+        self.sync += scan_capture_d.eq(meta["scan_capture"])
+        self.comb += self.capture_request.eq(
+            meta["scan_capture"] & ~scan_capture_d)
 
     def ports(self):
         """The signals the SoC top level has to expose."""
 
-        return ([self.test_mode, self.scan_enable, self.test_reset, self.scan_clk]
+        return ([self.test_mode, self.scan_enable, self.scan_capture,
+                 self.test_reset, self.scan_clk]
                 + self.scan_in + self.scan_out)
 
     def budget(self, clock_domains=("sys",), shift_clock="scan_clk",
