@@ -242,18 +242,56 @@ class ASICJTAGTAP(Module):
         if boundary_register is not None:
             self.submodules.boundary = boundary_register
 
-        registers = [self.idcode, self.bypass, self.test_control,
-                     self.mbist_control, self.mbist_status,
-                     self.analog_test, self.scan_config]
-        if boundary_register is not None:
-            registers.append(self.boundary)
-        for register in registers:
+        # Only the selected DR may capture, shift or update.  Driving all
+        # registers from the global TAP strokes would make a scan of IDCODE
+        # silently overwrite the bypass/control registers and would give an
+        # unselected endpoint side effects, which the TAP contract forbids.
+        self.dr_selects = {}
+        other_select = Signal(name="tap_other_dr_select")
+
+        def add_select(code, register):
+            select = Signal(name=f"tap_dr_select_{code}")
+            self.dr_selects[code] = select
             self.comb += [
+                select.eq(active_ir == code),
                 register.tdi.eq(self.tdi),
-                register.capture.eq(self.tap.CAPTURE_DR),
-                register.shift.eq(self.tap.SHIFT_DR),
-                register.update.eq(self.tap.UPDATE_DR),
+                register.capture.eq(self.tap.CAPTURE_DR & select),
+                register.shift.eq(self.tap.SHIFT_DR & select),
+                register.update.eq(self.tap.UPDATE_DR & select),
             ]
+
+        add_select(IR_IDCODE, self.idcode)
+        add_select(IR_TEST_CONTROL, self.test_control)
+        add_select(IR_MBIST_CONTROL, self.mbist_control)
+        add_select(IR_MBIST_STATUS, self.mbist_status)
+        add_select(IR_ANALOG_TEST, self.analog_test)
+        add_select(IR_SCAN_CONFIG, self.scan_config)
+        if boundary_register is not None:
+            add_select(IR_EXTEST, self.boundary)
+            add_select(IR_SAMPLE_PRELOAD, self.boundary)
+
+        # BYPASS is the default for IR_BYPASS, unimplemented instructions and
+        # the optional boundary opcodes when no boundary register was supplied.
+        # An endpoint installed later overrides this when its own select is
+        # active.
+        self.bypass_select = bypass_select = Signal(name="tap_bypass_select")
+        base_selects = [self.dr_selects[code] for code in
+                        (IR_IDCODE, IR_TEST_CONTROL, IR_MBIST_CONTROL,
+                         IR_MBIST_STATUS, IR_ANALOG_TEST, IR_SCAN_CONFIG)]
+        if boundary_register is not None:
+            base_selects += [self.dr_selects[IR_EXTEST],
+                             self.dr_selects[IR_SAMPLE_PRELOAD]]
+        other_expr = base_selects[0]
+        for select in base_selects[1:]:
+            other_expr = other_expr | select
+        self.comb += [
+            other_select.eq(other_expr),
+            bypass_select.eq((active_ir == IR_BYPASS) | ~other_select),
+            self.bypass.tdi.eq(self.tdi),
+            self.bypass.capture.eq(self.tap.CAPTURE_DR & bypass_select),
+            self.bypass.shift.eq(self.tap.SHIFT_DR & bypass_select),
+            self.bypass.update.eq(self.tap.UPDATE_DR & bypass_select),
+        ]
 
         # TDO selection for the built-in DRs.  Unknown and unimplemented
         # instructions take the BYPASS path.  EXTEST/SAMPLE are included here
@@ -319,7 +357,13 @@ class ASICJTAGTAP(Module):
         # A later assignment has priority in Migen comb statements; the
         # endpoint's active select is one-hot, so this remains deterministic
         # even when several endpoints exist.
-        self.comb += If(endpoint.sel, self.dr_tdo.eq(endpoint.tdo))
+        self.comb += [
+            If(endpoint.sel,
+               self.dr_tdo.eq(endpoint.tdo),
+               self.bypass_select.eq(0),
+               ),
+            endpoint.update.eq(self.tap.UPDATE_DR & endpoint.sel),
+        ]
         return endpoint
 
 

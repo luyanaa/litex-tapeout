@@ -2342,6 +2342,9 @@ state machine does not provide:
 * Update-IR commits the active instruction on the falling TCK edge.
 * IDCODE, BYPASS and the project's DR placeholders are selected by the active
   instruction; unknown or unimplemented instructions fall back to BYPASS.
+  Capture/shift/update are qualified per selected DR, so scanning one register
+  cannot alter the contents of another or give an unselected endpoint side
+  effects.
 * TDO and TDO output-enable are registered on the falling TCK edge.  TRST is an
   asynchronous reset synchronised into both the rising and falling TCK domains.
 

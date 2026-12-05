@@ -114,5 +114,9 @@ def test_tap_elaborates_with_a_real_tck_and_falling_edge_domain():
     assert "litex_tapeout_reset_sync" in source
     # Endpoint selection is by active IR, not by IR shift-register contents.
     assert "active_ir" in source
+    # DR strokes must be qualified per register; a global shift would make an
+    # unselected DR change during another DR's scan.
+    assert "tap_dr_select_1" in source
+    assert "tap_bypass_select" in source
     assert endpoint.opcode == IR_LITEX_STREAM
     assert IR_IDCODE == 1
