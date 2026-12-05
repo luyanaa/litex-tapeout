@@ -245,7 +245,8 @@ def _pin_name(pin):
 
 def dft_contract(instances, library_cells, library, *, test_mode_pin="test_mode",
                  scan_in="scan_in", scan_out="scan_out", scan_enable="scan_enable",
-                 reset_pins=(), clock_pins=(), macro_cut_supported=_AUTO_DETECT):
+                 scan_clock="scan_clk", control_pins=(), reset_pins=(), clock_pins=(),
+                 macro_cut_supported=_AUTO_DETECT):
     """Derive the DFT contract from the macro instances the flow already has."""
     mapping = scan_mapping(library_cells, library)
     excluded = []
@@ -282,7 +283,8 @@ def dft_contract(instances, library_cells, library, *, test_mode_pin="test_mode"
 
     for pin in list(reset_pins) + list(clock_pins):
         excluded.append(pin)
-    for pin in (test_mode_pin, scan_in, scan_out, scan_enable):
+    for pin in (test_mode_pin, scan_in, scan_out, scan_enable,
+                *control_pins):
         if pin:
             excluded.append(pin)
     excluded = sorted(dict.fromkeys(excluded))
@@ -314,7 +316,7 @@ def dft_contract(instances, library_cells, library, *, test_mode_pin="test_mode"
     return DftContract(library=library, scan_mapping=mapping, excluded_io=excluded,
                        macro_cut_list=cut_list, macro_test_ports=test_ports,
                        test_mode_pin=test_mode_pin,
-                       scan_pins={"in": scan_in, "out": scan_out, "enable": scan_enable},
+                       scan_pins={"in": scan_in, "out": scan_out, "enable": scan_enable, "clock": scan_clock},
                        rules=rules, blockers=blockers,
                        macro_cut_supported=supported)
 

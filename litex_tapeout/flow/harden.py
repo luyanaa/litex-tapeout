@@ -4,6 +4,7 @@
 
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -104,8 +105,9 @@ def plan_for(profile, process=None, scl=None, run_tag=None):
             "test access: JTAG TAP, MBIST, scan clock/capture, and loader pads are bound in the netlist",
             "signoff: KLayout DRC and timing; LVS is not part of this phase",
             (
-                "command: nix-shell deps/librelane --run "
-                f"librelane flow/ihp130/vexriscv/config.dft.yaml --pdk {chosen.process} --scl {chosen.scl}"
+                "command: nix --extra-experimental-features \"nix-command flakes\" "
+                "develop . -c librelane flow/ihp130/vexriscv/config.dft.yaml "
+                f"--pdk {chosen.process} --scl {chosen.scl}"
             ),
             "status: implemented",
         ],
@@ -121,8 +123,9 @@ def plan_for(profile, process=None, scl=None, run_tag=None):
             "software: no BIOS or Linux image; RTL2GDS only",
             "signoff: KLayout DRC and timing; LVS uses KLayout extraction + Netgen",
             (
-                "command: nix-shell deps/librelane --run "
-                f"librelane flow/ihp130/vexriscv_chip/config.yaml --pdk {chosen.process} --scl {chosen.scl}"
+                "command: nix --extra-experimental-features \"nix-command flakes\" "
+                "develop . -c librelane flow/ihp130/vexriscv_chip/config.yaml "
+                f"--pdk {chosen.process} --scl {chosen.scl}"
             ),
             "status: implemented",
         ],
@@ -190,7 +193,13 @@ def _run_vexriscv(process=None, scl=None):
         "--skip Checker.LVS --skip Checker.IllegalOverlap "
         "--save-views-to results/ihp130/vexriscv_dft"
     )
-    subprocess.check_call(["nix-shell", "deps/librelane", "--run", command], cwd=ROOT, env=env)
+    _run_librelane(command, env)
+
+
+def _run_librelane(command, env):
+    argv = ["nix", "--extra-experimental-features", "nix-command flakes",
+            "develop", ".", "-c", *shlex.split(command)]
+    subprocess.check_call(argv, cwd=ROOT, env=env)
 
 
 def _run_vexriscv_chip(process=None, scl=None):
@@ -213,7 +222,7 @@ def _run_vexriscv_chip(process=None, scl=None):
         "--skip Netgen.LVS --skip Checker.LVS "
         "--save-views-to results/ihp130/vexriscv_chip"
     )
-    subprocess.check_call(["nix-shell", "deps/librelane", "--run", command], cwd=ROOT, env=env)
+    _run_librelane(command, env)
 
 
 def _run_core(process=None, scl=None, run_tag=None):

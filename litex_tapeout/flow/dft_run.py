@@ -154,8 +154,13 @@ def contract(instances=None, process=DEFAULT_PROCESS, root=None, **kwargs):
     return dft.dft_contract(
         sram_instances() if instances is None else instances,
         library_cells(process, root), STDCELL_LIBRARY,
-        reset_pins=kwargs.pop("reset_pins", ("sys_rst",)),
-        clock_pins=kwargs.pop("clock_pins", ("sys_clk",)),
+        reset_pins=kwargs.pop(
+            "reset_pins", ("sys_rst", "test_reset", "jtag_trst_n")),
+        clock_pins=kwargs.pop(
+            "clock_pins", ("sys_clk", "bist_clk", "scan_clk", "jtag_tck")),
+        control_pins=kwargs.pop("control_pins", (
+            "scan_capture", "mbist_start", "jtag_tms", "jtag_tdi", "jtag_tdo",
+            "serial_loader_rx", "serial_loader_tx")),
         **kwargs)
 
 

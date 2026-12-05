@@ -117,61 +117,6 @@ class IhpClockGate(Module):
         )
 
 
-class ScanCaptureSequencer(Module):
-    """Emit exactly one complete scan-clock period for one capture request.
-
-    The sequencer runs in ``sys`` and samples the tester's scan clock.  It
-    waits for a low phase, arms on the next rising edge, and releases the gate
-    on the following falling edge.  The gated clock therefore contains exactly
-    one high phase and one falling edge, with no second rising edge and no runt
-    pulse.  A held request cannot produce a second pulse until it is released.
-
-    This requires ``sys`` to sample the scan clock at least twice per period;
-    the reference profile uses 50 MHz sys and 25 MHz scan.
-    """
-
-    __test__ = False
-
-    def __init__(self):
-        self.scan_clk_in = Signal()
-        self.test_mode = Signal()
-        self.request = Signal()
-        self.gate = Signal()
-        self.ack = Signal()
-        self.busy = Signal()
-
-        state = Signal(3, name="scan_capture_state")
-        self.sync += [
-            self.ack.eq(0),
-            If(~self.test_mode,
-               state.eq(0),
-               self.gate.eq(0),
-               self.busy.eq(0),
-               ).Elif(state == 0,
-                     If(self.request & ~self.scan_clk_in,
-                        self.busy.eq(1),
-                        state.eq(1),
-                        ),
-                     ).Elif(state == 1,
-                           If(self.scan_clk_in,
-                              self.gate.eq(1),
-                              state.eq(2),
-                              ),
-                           ).Elif(state == 2,
-                                 If(~self.scan_clk_in,
-                                    self.gate.eq(0),
-                                    self.ack.eq(1),
-                                    state.eq(3),
-                                    ),
-                                 ).Elif(state == 3,
-                                       If(~self.request,
-                                          self.busy.eq(0),
-                                          state.eq(0),
-                                          ),
-                                       ),
-        ]
-
-
 class ScanClockControl(Module):
     """Gate the tester's scan clock and keep reset separate from CPU hold.
 
@@ -184,50 +129,34 @@ class ScanClockControl(Module):
     before this can be closed.
     """
 
-    def __init__(self, use_icg=False, use_capture_sequencer=False):
+    def __init__(self, use_icg=False):
         self.scan_clk_in = Signal()
         self.test_mode = Signal()
         self.scan_enable = Signal()
         self.scan_reset = Signal()
         self.scan_clock_enable = Signal()
         self.capture_request = Signal()
+        # There is no automatic capture-pulse generator.  The tester owns
+        # the complete scan clock pulse and changes capture_request while
+        # scan_clk_in is low; a SYS-domain oversampler cannot guarantee the
+        # standard-cell minimum pulse width.
         self.capture_ack = Signal()
         self.capture_busy = Signal()
         self.scan_clk = Signal()
         self.scan_enable_out = Signal()
         self.scan_reset_out = Signal()
 
-        # Capture is a separate request.  The default path is the explicit
-        # scan-clock-domain sequencer: one asserted request produces exactly
-        # one gated scan period.  The combinational fallback remains for
-        # legacy tests and for an ATE that explicitly drives the complete
-        # pulse itself; it is not the default in the SoC.
+        # Capture is a separate request, but the clock pulse itself comes
+        # from the ATE.  The gate is a plain AND; the tester must change
+        # scan_clock_enable/capture_request while scan_clk_in is low.
         gate = Signal()
-        if use_capture_sequencer:
-            self.submodules.capture = ScanCaptureSequencer()
-            self.comb += [
-                self.capture.scan_clk_in.eq(self.scan_clk_in),
-                self.capture.test_mode.eq(self.test_mode),
-                self.capture.request.eq(self.capture_request),
-            ]
-            capture_ack_meta = Signal(name="scan_capture_ack_meta")
-            capture_ack_sync = Signal(name="scan_capture_ack_sync")
-            capture_ack_meta.attr.add("async_reg")
-            capture_ack_sync.attr.add("async_reg")
-            self.sync += [
-                capture_ack_meta.eq(self.capture.ack),
-                capture_ack_sync.eq(capture_ack_meta),
-            ]
-            self.comb += [
-                self.capture_ack.eq(capture_ack_sync),
-                self.capture_busy.eq(self.capture.busy),
-                gate.eq((self.scan_clock_enable | self.capture.gate)
-                        & self.test_mode),
-            ]
-        else:
-            self.comb += gate.eq(
-                (self.scan_clock_enable | self.capture_request)
-                & self.test_mode)
+        self.comb += gate.eq(
+            (self.scan_clock_enable | self.capture_request)
+            & self.test_mode)
+        self.comb += [
+            self.capture_ack.eq(0),
+            self.capture_busy.eq(0),
+        ]
         if use_icg:
             self.submodules.icg = IhpClockGate(
                 self.scan_clk_in, gate, self.scan_clk)
@@ -382,7 +311,8 @@ class TestModeController(Module):
 
     def __init__(self, request=None, with_loader=True, rst=None,
                  loader_base=None, loader_limit=None, scan_clock_icg=False,
-                 scan_capture_sequencer=False, transport_id=None):
+                 transport_id=None, quiesce_ack=None, mbist_grant=None,
+                 restore_ack=None):
         self.request = request if request is not None else TestRequest()
         self.status = TestStatus()
         self.test_mode = Signal()
@@ -406,6 +336,7 @@ class TestModeController(Module):
         self.mbist_failed = Signal()
         self.mbist_timeout = Signal()
         self.conflict = Signal()
+        self.request_conflict = Signal()
         self.analog_enable = Signal()
         self.analog_select = Signal(4)
         self.owner_transport = Signal(2)
@@ -431,12 +362,26 @@ class TestModeController(Module):
         self.owner_mode = Signal(3, reset=MODE_IDLE)
         self.owner_active = Signal()
         self.mbist_run = Signal()
+        self.mbist_start_pending = Signal()
+        self.mbist_start_prev = Signal()
+        self.mbist_start_pulse = Signal()
+        self.mbist_acquire = Signal()
         self.loader_active = Signal()
+        # Resource acknowledgements are explicit ports, not assumptions.
+        # ``quiesce_ack`` says the functional bus has no accepted transaction,
+        # ``mbist_grant`` says the SRAM wrapper has handed the array to BIST,
+        # and ``restore_ack`` says the array and clock mux are back on the
+        # functional side.  Defaults are tied high for unit tests and for
+        # designs with no such resources; the SoC connects the real signals.
+        self.quiesce_ack = (quiesce_ack if quiesce_ack is not None
+                            else Signal(reset=1))
+        self.mbist_grant = (mbist_grant if mbist_grant is not None
+                            else Signal(reset=1))
+        self.restore_ack = (restore_ack if restore_ack is not None
+                            else Signal(reset=1))
 
         self.submodules.ownership = MbistOwnership(self.policy_request)
-        self.submodules.scan = ScanClockControl(
-            use_icg=scan_clock_icg,
-            use_capture_sequencer=scan_capture_sequencer)
+        self.submodules.scan = ScanClockControl(use_icg=scan_clock_icg)
         self.submodules.analog = AnalogTestAccess()
 
         ownership = self.ownership
@@ -464,8 +409,9 @@ class TestModeController(Module):
                 & (self.fsm_state == fsm_active)),
             self.policy_request.capture_request.eq(
                 self.request.capture_request & (self.fsm_state == fsm_active)),
-            self.policy_request.mbist_start.eq(
-                self.request.mbist_start & (self.fsm_state == fsm_active)),
+            # The start pulse is launched by the FSM, not by a live transport
+            # field.  A one-cycle JTAG command must survive QUIESCE/ACQUIRE.
+            self.policy_request.mbist_start.eq(self.mbist_start_pulse),
             self.policy_request.mbist_abort.eq(
                 self.request.mbist_abort
                 & ((self.fsm_state == fsm_active)
@@ -475,6 +421,16 @@ class TestModeController(Module):
             self.policy_request.analog_enable.eq(
                 self.request.analog_enable & (self.fsm_state == fsm_active)),
             self.policy_request.analog_select.eq(self.request.analog_select),
+            # Hold the SRAM array from QUIESCE through ACTIVE.  This is the
+            # ownership request that makes the wrapper stop accepting new
+            # functional Wishbone transactions before the March engine can
+            # start; waiting for grant in ACQUIRE then covers an in-flight
+            # transaction that was accepted before test mode.
+            self.mbist_acquire.eq(
+                ((self.fsm_state == fsm_quiesce)
+                 | (self.fsm_state == fsm_acquire)
+                 | (self.fsm_state == fsm_active))
+                & (self.owner_mode == MODE_MBIST) & ~self.conflict),
         ]
 
         self.sync += [
@@ -485,28 +441,38 @@ class TestModeController(Module):
                   self.fsm_state.eq(fsm_quiesce),
                   ),
                ).Elif(self.fsm_state == fsm_quiesce,
-                     self.fsm_state.eq(fsm_acquire),
+                     If(self.quiesce_ack,
+                        self.fsm_state.eq(fsm_acquire),
+                        ),
                      ).Elif(self.fsm_state == fsm_acquire,
-                           self.fsm_state.eq(fsm_active),
+                           If((self.owner_mode != MODE_MBIST)
+                              | self.mbist_grant,
+                              self.fsm_state.eq(fsm_active),
+                              ),
                            ).Elif(self.fsm_state == fsm_active,
                                  If(~self.request.test_mode
                                     | self.request.mbist_abort
-                                    | (self.mbist_done
-                                       & (self.request.mode != self.owner_mode)),
+                                    | (self.request.mode != self.owner_mode)
+                                    | ((self.owner_mode == MODE_SCAN)
+                                       & ~self.request.scan_session),
                                     self.fsm_state.eq(fsm_drain),
                                     ),
                                  ).Elif(self.fsm_state == fsm_drain,
                                        If(~self.mbist_run & ~self.mbist_busy
-                                          & ~self.loader_active,
+                                          & ~self.loader_active
+                                          & ~self.capture_busy
+                                          & ~self.analog_enable,
                                           self.fsm_state.eq(fsm_restore),
                                           ),
                                        ).Elif(self.fsm_state == fsm_restore,
-                                             self.fsm_state.eq(fsm_idle),
-                                             self.owner_mode.eq(MODE_IDLE),
-                                             self.owner_transport.eq(0),
+                                             If(self.restore_ack,
+                                                self.fsm_state.eq(fsm_idle),
+                                                self.owner_mode.eq(MODE_IDLE),
+                                                self.owner_transport.eq(0),
+                                                ),
                                              ),
             If(self.fsm_state == fsm_active,
-               If(self.request.mbist_start, self.mbist_run.eq(1)),
+               If(self.mbist_start_pulse, self.mbist_run.eq(1)),
                If(self.mbist_abort | self.mbist_done,
                   self.mbist_run.eq(0)),
                ).Elif(self.fsm_state == fsm_drain,
@@ -514,6 +480,23 @@ class TestModeController(Module):
                      ).Elif(self.fsm_state == fsm_restore,
                            self.mbist_run.eq(0),
                            ),
+        ]
+
+        self.sync += [
+            self.mbist_start_prev.eq(self.request.mbist_start),
+            self.mbist_start_pulse.eq(0),
+            If(~self.request.test_mode | (self.request.mode != MODE_MBIST),
+               self.mbist_start_pending.eq(0),
+               ).Elif(self.request.mbist_start & ~self.mbist_start_prev,
+                     self.mbist_start_pending.eq(1),
+                     ),
+            If((self.fsm_state == fsm_active)
+               & self.mbist_start_pending & ~self.conflict
+               & self.mbist_grant
+               & ~self.mbist_busy & ~self.mbist_run,
+               self.mbist_start_pulse.eq(1),
+               self.mbist_start_pending.eq(0),
+               ),
         ]
 
         self.comb += [
@@ -548,7 +531,26 @@ class TestModeController(Module):
             self.mbist_session.eq(ownership.mbist_session),
             self.mbist_start.eq(ownership.mbist_start),
             self.mbist_abort.eq(ownership.mbist_abort),
-            self.conflict.eq(ownership.conflict),
+            self.request_conflict.eq(self.request.test_mode & (
+                (self.request.scan_session
+                 & (self.request.mode != MODE_SCAN))
+                | ((self.request.scan_enable
+                    | self.request.scan_clock_enable
+                    | self.request.capture_request)
+                   & (self.request.mode != MODE_SCAN))
+                | ((self.request.scan_enable
+                    | self.request.scan_clock_enable
+                    | self.request.capture_request)
+                   & ~self.request.scan_session)
+                | ((self.request.mbist_start | self.request.mbist_abort)
+                   & (self.request.mode != MODE_MBIST))
+                | (self.request.loader_enable
+                   & (self.request.mode != MODE_LOADER))
+                | (self.request.analog_enable
+                   & (self.request.mode != MODE_ANALOG))
+                | (self.request.mode > MODE_ANALOG)
+            )),
+            self.conflict.eq(ownership.conflict | self.request_conflict),
             analog.test_mode.eq(self.fsm_state == fsm_active),
             analog.enable.eq(ownership.analog_enable),
             analog.select.eq(self.request.analog_select),
@@ -685,6 +687,9 @@ class TestControlCDC(Module):
 
     ``busy`` is in the TCK domain and tells the host why a new Update-DR was
     not accepted.  ``rejected`` is a one-cycle TCK pulse for the same event.
+    A busy command is always rejected, including cancel: cancel is a normal
+    command that may only be sent after the previous ACK, so the stable
+    payload invariant is never broken.
     """
 
     __test__ = False
@@ -760,16 +765,7 @@ class TestControlCDC(Module):
                          If(self.command[16],
                             self.cancel_sticky.eq(1),
                             ),
-                         ).Elif(self.command[16],
-                               # A cancel may replace the payload while the
-                               # previous word is still in flight.  The
-                               # request toggle is left alone: the system side
-                               # either samples the replacement word, or has
-                               # already acknowledged it and will receive the
-                               # cancel as the next command.
-                               command_hold.eq(self.command),
-                               self.cancel_sticky.eq(1),
-                               ).Else(
+                         ).Else(
                              self.rejected.eq(1),
                              self.rejected_sticky.eq(1),
                          ),
@@ -921,8 +917,12 @@ class TestStatusCDC(Module):
 
     __test__ = False
 
-    def __init__(self, status):
+    def __init__(self, status, epoch=None):
         self.status = status
+        #: High while the transport link is in reset.  A reset invalidates the
+        #: in-flight snapshot and forces the next full status word to be
+        #: retransmitted even if the live status has not changed.
+        self.epoch = Signal() if epoch is None else epoch
         self.status_word = Signal(32)
 
         status_ext = Signal(32)
@@ -949,19 +949,33 @@ class TestStatusCDC(Module):
         status_inflight.attr.add("keep")
         self.sync.sys += [
             status_current.eq(status_ext),
-            If(~status_inflight_valid,
-               # Compare against the last snapshot that actually crossed, not
-               # against status_current.  A value that arrived while the link
-               # was busy must still be sent after the acknowledgement even
-               # though status_current has already moved to it.
-               If(status_inflight != status_current,
-                  status_inflight.eq(status_current),
-                  status_inflight_valid.eq(1),
-                  req_toggle.eq(~req_toggle),
-                  ),
-               ).Elif(req_toggle == ack_sync,
-                     status_inflight_valid.eq(0),
-                     ),
+            If(self.epoch,
+               # A TCK reset (or a link epoch change) clears the TAP's copy of
+               # the word.  Mark the in-flight snapshot invalid and use a
+               # sentinel that cannot equal a real status word (the upper 24
+               # bits are always zero), so the next non-epoch cycle always
+               # launches a fresh transfer even when the live value is
+               # unchanged.  Re-baseline the request toggle against the
+               # current acknowledgement so a reset edge is not consumed as
+               # a new status event.
+               status_inflight_valid.eq(0),
+               status_inflight.eq(Constant((1 << 32) - 1, 32)),
+               req_toggle.eq(ack_sync),
+               ).Else(
+                   If(~status_inflight_valid,
+                      # Compare against the last snapshot that actually crossed, not
+                      # against status_current.  A value that arrived while the link
+                      # was busy must still be sent after the acknowledgement even
+                      # though status_current has already moved to it.
+                      If(status_inflight != status_current,
+                         status_inflight.eq(status_current),
+                         status_inflight_valid.eq(1),
+                         req_toggle.eq(~req_toggle),
+                         ),
+                      ).Elif(req_toggle == ack_sync,
+                            status_inflight_valid.eq(0),
+                            ),
+               ),
             ack_meta.eq(ack_toggle),
             ack_sync.eq(ack_meta),
         ]

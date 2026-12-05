@@ -362,6 +362,16 @@ class MbistCSR(Module, AutoCSR):
         self.fail_addr = self.ctrl.fail_addr
         self.fail_bitmask = self.ctrl.fail_bitmask
         self.external_start = Signal()
+        #: Controller-level array request.  It is asserted from QUIESCE,
+        #: before the March engine is allowed to start, so the SRAM wrapper
+        #: stops accepting functional Wishbone transactions and grants the
+        #: BIST port while MEN/WEN/REN are still deasserted.
+        self.acquire = Signal()
+        self.sram_grant = Signal()
+        #: A transport-level abort request.  It is synchronized into the BIST
+        #: domain and ORed with the local stall timeout, so the policy layer
+        #: can stop a March run without pretending to be a clock-stall detector.
+        self.external_abort = Signal()
         #: High for a whole external test session (test mode entered, not just
         #: the start pulse).  It is a *hold* input, kept separate from the start
         #: command so a start pin cannot pin the CPU forever.
@@ -375,6 +385,7 @@ class MbistCSR(Module, AutoCSR):
         # the sticky version reads the CSR or extends it itself.
         self.busy = self.ctrl.busy
         self.done = self.ctrl.done
+        self.comb += self.sram_grant.eq(self.bist.grant)
         self.failed = self.ctrl.failed
         self.timeout = Signal()
 
@@ -421,7 +432,7 @@ class MbistCSR(Module, AutoCSR):
             run_active = Signal(name="mbist_run_active")
             start_pending = Signal(name="mbist_start_pending")
             start_rejected = Signal(name="mbist_start_rejected")
-            self.comb += self.bist.req.eq(run_active)
+            self.comb += self.bist.req.eq(run_active | self.acquire)
             self.sync += [
                 If(start_req,
                    If(run_active | start_pending | self.ctrl.busy,
@@ -550,14 +561,16 @@ class MbistCSR(Module, AutoCSR):
         release_count = Signal(9, name="mbist_timeout_release_count")
         abort_sync = Signal(name="mbist_abort_sync")
         abort_sync_prev = Signal(name="mbist_abort_sync_prev")
+        abort_request = Signal(name="mbist_abort_request")
         abort_ack_sync = Signal(name="mbist_abort_ack_sync")
         abort_ack_prev = Signal(name="mbist_abort_ack_prev")
         for signal in (abort_sync, abort_sync_prev, abort_ack_sync,
                        abort_ack_prev):
             signal.attr.add("async_reg")
             signal.attr.add("keep")
+        self.comb += abort_request.eq(start_timeout | self.external_abort)
         sync_bist += [
-            abort_sync.eq(start_timeout),
+            abort_sync.eq(abort_request),
             abort_sync_prev.eq(abort_sync),
         ]
         self.sync += [
@@ -580,9 +593,9 @@ class MbistCSR(Module, AutoCSR):
         #: from the abandoned run cannot be mistaken for the new run's result.
         stale_run = Signal(name="mbist_stale_run")
         self.comb += [
-            self.bist.req.eq(run_active),
+            self.bist.req.eq(run_active | self.acquire),
             self.ctrl.start.eq(start_fire),
-            self.ctrl.abort.eq(abort_sync),
+            self.ctrl.abort.eq(abort_sync_prev),
         ]
         ack_event = Signal(name="mbist_start_ack_event")
         reject_event = Signal(name="mbist_start_reject_event")

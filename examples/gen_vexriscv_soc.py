@@ -152,7 +152,6 @@ class VexRiscvSoC(SoCCore):
                 request=self.test_request, with_loader=True,
                 loader_base=loader_base, loader_limit=loader_limit,
                 scan_clock_icg=scan_clock_icg,
-                scan_capture_sequencer=True,
                 transport_id=self.transport_owner)
             self.comb += [
                 self.pad_test_request.test_mode.eq(self.dft.test_mode_sync),
@@ -326,13 +325,15 @@ class VexRiscvSoC(SoCCore):
                     request=self.jtag_request)
                 tap.submodules.test_control_cdc = control_cdc
                 tap.submodules.test_status_cdc = status_cdc
+                self.comb += status_cdc.epoch.eq(control_cdc.link_reset)
                 self.comb += transport_status.eq(Cat(
                     control_cdc.busy,
                     control_cdc.rejected_sticky,
                     control_cdc.link_ready,
                     control_cdc.cancel_sticky,
                     control_cdc.command_sequence_hold,
-                    Constant(0, 24),
+                    control_cdc.last_accepted_sequence,
+                    Constant(0, 20),
                 ))
                 self.comb += self.test_mode.cpu_hold_request.eq(
                     control_cdc.cpu_hold_request)
@@ -396,6 +397,38 @@ class VexRiscvSoC(SoCCore):
                 "mbist_rom": ("rom", self.mbist_rom, self.rom),
                 "mbist_ram": ("ram", self.mbist_ram, self.ram),
             }
+            if with_dft:
+                # The controller owns the array from QUIESCE, not from the
+                # first March cycle.  The SRAM wrapper therefore revokes the
+                # functional bus before it grants BIST, and RESTORE waits for
+                # both grants to drop before the session is released.
+                self.comb += [
+                    self.mbist_rom.acquire.eq(self.test_mode.mbist_acquire),
+                    self.mbist_ram.acquire.eq(self.test_mode.mbist_acquire),
+                    self.test_mode.mbist_grant.eq(
+                        self.mbist_rom.sram_grant
+                        & self.mbist_ram.sram_grant),
+                    self.test_mode.restore_ack.eq(
+                        ~(self.mbist_rom.sram_grant
+                          | self.mbist_ram.sram_grant)),
+                    # No functional master may have an accepted transaction
+                    # when QUIESCE hands the array over.  The CPU is already
+                    # in reset; the loader is disabled in QUIESCE; this covers
+                    # the bridge's own CYC/STB and the loader master.
+                    self.test_mode.quiesce_ack.eq(
+                        ~(self.rom.bus.cyc | self.rom.bus.stb
+                          | self.ram.bus.cyc | self.ram.bus.stb
+                          | self.test_mode.loader_bus.cyc
+                          | self.test_mode.loader_bus.stb)),
+                ]
+            else:
+                # No DFT controller exists in this configuration; the MBIST
+                # CSR still exposes ``acquire``, so tie it off rather than
+                # leaving a dangling input in the synthesized netlist.
+                self.comb += [
+                    self.mbist_rom.acquire.eq(0),
+                    self.mbist_ram.acquire.eq(0),
+                ]
             bist_clock = (self.cd_bist.clk
                           if self.mbist_bist_clock_domain else self.cd_sys.clk)
             self.comb += [
@@ -413,6 +446,10 @@ class VexRiscvSoC(SoCCore):
                 # it only for the run
                 self.comb += ctrl.test_session.eq(test_session)
                 self.comb += ctrl.test_reset.eq(0)
+                # A controller abort is a transport command; the CSR adds
+                # the local clock-stall timeout on the same request node.
+                self.comb += ctrl.external_abort.eq(
+                    self.test_mode.mbist_abort if with_dft else 0)
                 if mbist_start is not None:
                     # a pad-driven run needs no firmware at all (DFT-009); it is
                     # gated by test mode so a functional boot cannot trigger it

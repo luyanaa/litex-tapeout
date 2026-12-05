@@ -43,7 +43,7 @@ def _step(dut, cycles=2):
 
 def _enter_active(dut):
     # IDLE -> QUIESCE -> ACQUIRE -> ACTIVE
-    yield from _step(dut, 4)
+    yield from _step(dut, 5)
 
 
 def test_the_cpu_hold_does_not_include_scan_reset():
@@ -81,7 +81,7 @@ def test_the_cpu_hold_does_not_include_scan_reset():
         yield dut.request.scan_session.eq(0)
         yield dut.request.scan_enable.eq(0)
         yield dut.request.scan_clock_enable.eq(0)
-        yield from _step(dut, 4)
+        yield from _step(dut, 5)
         assert (yield dut.cpu_hold) == 0
         assert (yield dut.scan_reset) == 0
         assert (yield dut.scan_enable) == 0
@@ -107,6 +107,29 @@ def test_an_independent_cpu_hold_request_is_not_a_test_session():
         assert (yield dut.cpu_hold) == 0
 
     run_simulation(dut, bench())
+
+
+def test_a_one_cycle_mbist_start_is_latched_until_active():
+    dut = TestModeController(with_loader=False)
+
+    def bench():
+        # The JTAG transport presents mbist_start for one sys cycle.  It must
+        # survive QUIESCE/ACQUIRE and produce exactly one start pulse.
+        yield dut.request.test_mode.eq(1)
+        yield dut.request.mode.eq(MODE_MBIST)
+        yield dut.request.mbist_start.eq(1)
+        yield
+        yield dut.request.mbist_start.eq(0)
+        pulses = 0
+        for _ in range(14):
+            yield
+            if (yield dut.mbist_start):
+                pulses += 1
+        assert pulses == 1, f"expected one latched MBIST start, got {pulses}"
+        assert (yield dut.mbist_session) == 1
+        assert (yield dut.mbist_run) == 1
+
+    run_simulation(dut, bench(), clocks={"sys": 10})
 
 
 def test_a_conflicting_request_enables_nobody():
@@ -214,41 +237,6 @@ def test_a_scan_capture_pulse_survives_sce_low_but_a_loader_does_not():
     run_simulation(dut, bench())
 
 
-def test_capture_sequencer_emits_exactly_one_scan_period():
-    dut = ScanClockControl(use_capture_sequencer=True)
-
-    def bench():
-        yield dut.test_mode.eq(1)
-        yield dut.scan_clock_enable.eq(0)
-        yield dut.scan_clk_in.eq(0)
-        yield from _step(dut, 2)
-        yield dut.capture_request.eq(1)
-        rising = 0
-        high = 0
-        ack_seen = 0
-        previous = 0
-        for i in range(32):
-            yield dut.scan_clk_in.eq(1 if (i % 4) < 2 else 0)
-            yield
-            value = (yield dut.scan_clk)
-            if value and not previous:
-                rising += 1
-            if value:
-                high += 1
-            if (yield dut.capture_ack):
-                ack_seen = 1
-            previous = value
-        assert rising == 1, f"expected one capture rising edge, got {rising}"
-        assert high >= 1, f"expected a scan high phase, got {high} samples"
-        assert (yield dut.capture_busy) == 1
-        assert ack_seen == 1
-        yield dut.capture_request.eq(0)
-        yield from _step(dut, 4)
-        assert (yield dut.capture_busy) == 0
-
-    run_simulation(dut, bench(), clocks={"sys": 10})
-
-
 def test_a_conflicting_scan_request_cannot_run_the_scan_clock():
     dut = TestModeController(with_loader=True)
 
@@ -332,9 +320,61 @@ def test_a_test_session_is_held_until_the_owner_drains():
         yield
         yield
         assert (yield dut.mbist_done) == 1
-        yield from _step(dut, 4)
+        yield from _step(dut, 5)
         assert (yield dut.test_mode) == 0
         assert (yield dut.cpu_hold) == 0
+
+    run_simulation(dut, bench())
+
+
+def test_the_controller_waits_for_bus_quiesce_and_sram_grant():
+    quiesce = Signal(reset=0)
+    grant = Signal(reset=0)
+    dut = TestModeController(with_loader=False,
+                             quiesce_ack=quiesce,
+                             mbist_grant=grant)
+
+    def bench():
+        yield dut.request.test_mode.eq(1)
+        yield dut.request.mode.eq(MODE_MBIST)
+        yield dut.request.mbist_start.eq(1)
+        yield from _step(dut, 6)
+        # QUIESCE must not hand the array over while a functional transaction
+        # can still be accepted, and ACQUIRE must not enter ACTIVE before the
+        # SRAM wrapper has granted the BIST port.
+        assert (yield dut.mbist_acquire) == 1
+        assert (yield dut.mbist_start) == 0
+        assert (yield dut.scan_clk) == 0
+        yield quiesce.eq(1)
+        yield from _step(dut, 2)
+        assert (yield dut.mbist_start) == 0
+        yield grant.eq(1)
+        yield from _step(dut, 3)
+        assert (yield dut.mbist_start) == 1
+
+    run_simulation(dut, bench())
+
+
+def test_a_low_restore_ack_keeps_the_session_held_after_drain():
+    restore = Signal(reset=0)
+    dut = TestModeController(with_loader=False, restore_ack=restore)
+
+    def bench():
+        yield dut.request.test_mode.eq(1)
+        yield dut.request.mode.eq(MODE_SCAN)
+        yield dut.request.scan_session.eq(1)
+        yield from _enter_active(dut)
+        yield dut.request.test_mode.eq(0)
+        yield dut.request.scan_session.eq(0)
+        yield from _step(dut, 8)
+        # DRAIN has completed, but RESTORE has not been acknowledged by the
+        # memory/clock-mux side, so the CPU must stay held.
+        assert (yield dut.test_mode) == 1
+        assert (yield dut.session_active) == 1
+        yield restore.eq(1)
+        yield from _step(dut, 3)
+        assert (yield dut.test_mode) == 0
+        assert (yield dut.session_active) == 0
 
     run_simulation(dut, bench())
 
@@ -364,7 +404,7 @@ def test_scan_clock_reset_and_enable_are_off_when_mbist_owns_the_design():
         yield dut.request.scan_clock_enable.eq(0)
         yield dut.request.scan_reset.eq(0)
         yield dut.request.scan_enable.eq(0)
-        yield
+        yield from _step(dut, 2)
         assert (yield dut.conflict) == 0
         assert (yield dut.mbist_start) == 1
         assert (yield dut.scan_clk) == 0

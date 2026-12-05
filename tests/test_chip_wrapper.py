@@ -50,6 +50,17 @@ class ChipWrapperTest(unittest.TestCase):
         self.assertIn(".c2p_en(sig_jtag_tdo_oe)", wrapper)
 
 
+    def test_chip_sdc_references_each_io_domain(self):
+        sdc = (ROOT / "flow/ihp130/vexriscv_chip/chip_top.sdc").read_text(
+            encoding="utf-8")
+        self.assertIn("set scan_clocks [get_clocks scan_clk_PAD]", sdc)
+        self.assertIn("set jtag_clocks [get_clocks jtag_tck_PAD]", sdc)
+        self.assertIn("set_input_delay -max $input_delay_value -clock $jtag_clocks $jtag_inputs", sdc)
+        self.assertIn("set_output_delay $output_delay_value -clock $jtag_clocks -clock_fall $jtag_outputs", sdc)
+        self.assertIn("set_input_delay -max $input_delay_value -clock $scan_clocks $scan_inputs", sdc)
+        self.assertNotIn("set_clock_groups -asynchronous -group [get_clocks {clk_PAD}]", sdc)
+        self.assertNotIn("set_input_delay -min 0 -clock $clocks $input_ports", sdc)
+
     def test_the_wrapper_elaborates_against_a_stub_core_and_pad_library(self):
         yosys = shutil.which("yosys")
         if yosys is None:

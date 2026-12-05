@@ -182,7 +182,7 @@ class VexRiscvDftSoCTest(unittest.TestCase):
         self.assertIn("test_status_cdc (TestStatusCDC)", self.verilog)
         self.assertIn("control_cdc_test_control_command_hold", self.verilog)
         self.assertIn("test_status_req_sync", self.verilog)
-        self.assertIn("assign status_ext = {16'd0, jtag_status_source};",
+        self.assertIn("assign teststatuscdc_status_ext = {16'd0, jtag_status_source};",
                       self.verilog)
 
     def test_the_summary_records_the_separate_reset_policy(self):

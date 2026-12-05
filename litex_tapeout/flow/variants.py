@@ -51,6 +51,8 @@ DFT_KEYS = frozenset({
     "DFT_SCAN_IN_PATTERN",
     "DFT_SCAN_OUT_PATTERN",
     "DFT_JSON_MAPPING",
+    "DFT_TEST_MODE_WIRE",
+    "DFT_TEST_CLOCK_WIRE",
     "DFT_MACRO_CUT_LIST",
     "DFT_MACRO_TEST_PORTS",
     "meta",
@@ -123,7 +125,10 @@ def variants(base, contract=None, *, sram_words=1024, mapping_path=None):
         raise DftError(f"difetto_config produced keys this module does not own: {unknown}")
     enabled = dict(base)
     enabled.update(added)
+    enabled["DFT_TEST_MODE_WIRE"] = contract.test_mode_pin
+    enabled["DFT_TEST_CLOCK_WIRE"] = contract.scan_pins.get("clock", "scan_clk")
     metadata = dict(enabled.get("meta", {}))
+    metadata["flow"] = "DifettoPNR"
     metadata["mbist"] = _mbist(sram_words, contract)
     enabled["meta"] = metadata
     on = FlowVariant("dft", True, enabled, DFT_NAME)
