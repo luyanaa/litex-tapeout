@@ -2390,9 +2390,10 @@ host shifts.
   a scan-insertion clock swap.
 * `IhpClockGate` is optional and not enabled in the default build; the IHP Liberty
   mapping and `dont_touch` preservation must be checked in the actual synthesis run.
-* The soft TAP and request CDC are specified here, not instantiated in the SoC.  They
-  need their own pad list, TCK-domain reset test and a host-side protocol test before they
-  can be called manufacturing test access.
+* A real `ASICJTAGTAP` is implemented in `asic_jtag.py` and can be instantiated with
+  `LITEX_TAPEOUT_WITH_ASIC_JTAG=1`; the TEST_CONTROL/STATUS DR-to-`TestModeController`
+  CDC and a host-side protocol test are still open.  The TAP alone is not manufacturing
+  test access until those exist.
 
 ## 24. ASIC JTAG TAP implementation status
 
