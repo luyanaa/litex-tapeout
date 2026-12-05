@@ -2231,13 +2231,13 @@ DR 的 capture/shift/update、IR 的 LSB-first 移位。
 这一轮让控制器成为**可仿真的策略层并接入 SoC 的 MBIST/CPU hold 路径**，但不是完整的
 manufacturing test controller：
 
-* 没有 TCK/TMS/TDI/TDO/TRST 的软 TAP；`JtagDRRouter` 只有 DR 侧协议。
-* `TestRequest` 假定已经在 `sys` 域；从 TCK 到 `sys` 的多比特 CDC 还没有实现。 多比特
-  request 不能简单打两拍，需要握手或稳定寄存器 + 使能。
+* §24 已实现带 TCK/TMS/TDI/TDO/TRST 的 ASIC soft TAP；这里描述的是当时仅有 DR 侧协议的状态。
+* §24.4 已通过 request/acknowledge CDC 把 `TEST_CONTROL` 和 `MBIST_STATUS` 接到
+  `TestModeController`；多比特 request/status 不再直接打两拍。
 * analog select 仍未接 pad/开关；§23 没有把模拟开关纳入默认 SoC。
 * §23.3 已把 endpoint 的 `scan_clk` 换成控制器门控输出，但 scan chain 仍用功能时钟；
   §22.2 的 owner gate 尚未成为插入后 scan flop 的真实 shift clock。
-* §23.2 已把 `TestStatus` 接成 CSR；JTAG status DR 仍未实现。
+* §23.2 已把 `TestStatus` 接成 CSR；§24.4 已实现 JTAG status DR 的 CDC 路径。
 * `ScanClockControl` 默认仍是组合门；`IhpClockGate`（`sg13cmos5l_slgcp_1`）只是可选，
   未启用、未做 Liberty 映射和 `dont_touch` 保留证明；clock mux 的 glitch-free 切换仍未证明。
 
@@ -2340,14 +2340,15 @@ state machine does not provide:
   active instruction are separate, so a Shift-IR value cannot select a DR or test
   mode before Update-IR.
 * Update-IR commits the active instruction on the falling TCK edge.
-* IDCODE, BYPASS and the project's DR placeholders are selected by the active
-  instruction; unknown or unimplemented instructions fall back to BYPASS.
-  Capture/shift/update are qualified per selected DR, so scanning one register
-  cannot alter the contents of another or give an unselected endpoint side
+* IDCODE, BYPASS and the registered DRs are selected by the active instruction;
+  unknown or unimplemented instructions fall back to BYPASS.  Capture/shift/
+  update are qualified per selected DR at the router boundary, so scanning one
+  register cannot alter another register or give an unselected endpoint side
   effects.
-* TDO and TDO output-enable are registered on the falling TCK edge.  In the
-  standalone TAP, TRST is an asynchronous reset synchronised into both the
-  rising and falling TCK domains.  In the nested `add_asic_jtagbone()` mode,
+* `trst_n` is mandatory in this first ASIC TAP revision: a TRST-less power-up
+  sequence has not been proven against the ASIC register initialization rules.
+  In the standalone TAP, TRST is an asynchronous reset synchronised into both
+  the rising and falling TCK domains.  In the nested `add_asic_jtagbone()` mode,
   the falling domain still resets from TRST, but the shared rising domain uses
   the PHY's system reset; asynchronous TRST reset of the shared TAP state is an
   open item.
@@ -2415,7 +2416,7 @@ The module is deliberately separate from `test_access.py`'s policy controller:
 |---|---|---|
 | Pad PHY | IHP/PDK adapter | not implemented; TDO/TDO_OE are explicit pads |
 | TAP | `ASICJTAGTAP` + `JTAGTAPFSM` | implemented in RTL |
-| IR/DR router | active IR + `dr_tdo` mux | implemented; TEST_CONTROL/TEST_STATUS wired, other DRs placeholders |
+| IR/DR router | single opcode registry + `dr_tdo` mux | implemented; TEST_CONTROL/TEST_STATUS wired, unimplemented opcodes BYPASS |
 | Stream PHY | LiteX `JTAGPHY` | endpoint adapter exists; opt-in SoC wiring implemented |
 | Wishbone bridge | LiteX `UARTBone` | `add_asic_jtagbone()` and opt-in SoC wiring implemented |
 | DFT policy | `TestModeController` | implemented; driven through TEST_CONTROL CDC |
@@ -2433,6 +2434,15 @@ IDCODE is parameterised with `make_idcode()`; the default is the test value `1`,
 not an IHP or other vendor JEDEC ID.  EXTEST/SAMPLE currently select BYPASS because
 there is no pad-level boundary-scan register; a real boundary path needs boundary
 cells, direction/safe-state control and a BSDL file.
+
+The router is the only opcode authority.  `register_dr(opcodes, endpoint, width)`
+registers one data register under one or more aliases; every opcode has exactly
+one owner and the same endpoint may have several opcodes (EXTEST and SAMPLE are
+registered together when a boundary register is supplied).  `add_endpoint()`
+delegates to the same registry and rejects built-in/reserved opcodes, out-of-range
+opcodes and duplicate claims.  `MBIST_CONTROL`, `ANALOG_TEST`, `SCAN_CONFIG`,
+`INTERNAL_SCAN`, `DTMCS` and `DMI` are intentionally not instantiated in this
+revision: their opcodes resolve to BYPASS rather than exposing an unwired register.
 
 ### 24.2 Shift orientation and a real bug
 
@@ -2491,6 +2501,13 @@ hold the CPU without claiming a scan or MBIST owner.  In the SoC, the pad
 request remains the pre-JTAG fallback; JTAG request fields are combined with
 it, with the JTAG mode selected only while its test-session bit is set.
 
+The TAP router itself qualifies each endpoint's capture/shift/update with the
+endpoint's select.  `JTAGPHY` also checks `sel`, but relying on that alone would
+let a future MBIST/scan/analog endpoint execute when it is not selected.
+Endpoint `reset` remains the TAP state reset only; it is not an MBIST abort
+signal and must not cancel a March run already executing in another clock
+domain.  MBIST abort/stop remains a `TEST_CONTROL`/policy action.
+
 ### 24.5 Still open
 
 * `examples/gen_vexriscv_soc.py` accepts `LITEX_TAPEOUT_WITH_ASIC_JTAG=1`, adds
@@ -2498,9 +2515,11 @@ it, with the JTAG mode selected only while its test-session bit is set.
   synthesises this variant.  Only `tck` has a period constraint; the full
   TCK/sys/BIST four-mode STA is still not implemented, and the PHY's internal
   TCK-domain CDC must still be covered by the final SDC.
-* `TEST_CONTROL` and `MBIST_STATUS` now have working CDC paths, but
-  `MBIST_CONTROL` and `SCAN_CONFIG` remain placeholders.  The command map is a
-  first internal layout, not an IEEE or RISC-V register definition.
+* `TEST_CONTROL` and `MBIST_STATUS` now have working CDC paths.  The other
+  project opcodes (`MBIST_CONTROL`, `ANALOG_TEST`, `SCAN_CONFIG`,
+  `INTERNAL_SCAN`, `DTMCS`, `DMI`) are not instantiated; they resolve to BYPASS
+  until a real protocol/policy exists.  The command map is a first internal
+  layout, not an IEEE or RISC-V register definition.
 * No multi-chain JTAG-to-parallel scan gearbox; the 4-chain plan remains a design
   target, not RTL.
 * No TCK-stop test, TAP-state random test, Pause/Resume test or boundary-scan test in

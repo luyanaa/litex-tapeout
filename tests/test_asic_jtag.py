@@ -17,7 +17,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from migen import ClockDomain, ClockSignal, Module, Record  # noqa: E402
+import pytest  # noqa: E402
+
+from migen import (ClockDomain, ClockDomainsRenamer, ClockSignal, Module,  # noqa: E402
+                   Record, Signal)
 from migen.sim import run_simulation  # noqa: E402
 from litex.gen.fhdl import verilog  # noqa: E402
 
@@ -25,12 +28,24 @@ from litex_tapeout.build.asic import asic_special_overrides  # noqa: E402
 from litex_tapeout.ip.asic_jtag import (  # noqa: E402
     ASICJTAGTAP,
     DEFAULT_IDCODE,
+    IR_ANALOG_TEST,
     IR_BYPASS,
+    IR_DTMCS,
+    IR_DMI,
+    IR_EXTEST,
     IR_IDCODE,
+    IR_INTERNAL_SCAN,
     IR_LITEX_STREAM,
+    IR_MBIST_CONTROL,
+    IR_MBIST_STATUS,
+    IR_SAMPLE_PRELOAD,
+    IR_SCAN_CONFIG,
+    IR_TEST_CONTROL,
     TapInstructionRegister,
     make_idcode,
 )
+from litex.soc.cores.jtag import JTAGTAPFSM  # noqa: E402
+from litex_tapeout.ip.test_access import JtagDataRegister  # noqa: E402
 
 
 def test_idcode_layout_and_default_is_not_a_vendor_id():
@@ -154,3 +169,188 @@ def test_a_nested_tap_shares_the_parent_tck_domain():
     assert source.count("assign jtag_clk = ") == 1
     assert "tap_jtag_clk" not in source
     assert "jtag_neg_clk" in source
+
+
+def _pads_without_optional_output_enable():
+    return Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("trst_n", 1), ("tdo", 1),
+    ])
+
+
+def _convert_tap(tap, pads, name):
+    ios = {pads.tck, pads.tms, pads.tdi, pads.trst_n, pads.tdo}
+    if hasattr(pads, "tdo_oe"):
+        ios.add(pads.tdo_oe)
+    else:
+        ios.add(tap.tdo_oe)
+    return verilog.convert(
+        tap, ios=ios,
+        special_overrides=asic_special_overrides,
+        name=name,
+    ).main_source
+
+
+def test_dr_router_rejects_builtin_and_reserved_opcodes():
+    pads = Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("trst_n", 1),
+        ("tdo", 1), ("tdo_oe", 1),
+    ])
+    tap = ASICJTAGTAP(pads)
+
+    for opcode in (IR_IDCODE, IR_TEST_CONTROL, IR_MBIST_STATUS, IR_EXTEST,
+                   IR_SAMPLE_PRELOAD, IR_BYPASS, IR_MBIST_CONTROL,
+                   IR_ANALOG_TEST, IR_SCAN_CONFIG, IR_INTERNAL_SCAN,
+                   IR_DTMCS, IR_DMI):
+        with pytest.raises(ValueError):
+            tap.add_endpoint(opcode)
+    for opcode in (-1, 0x20, 1 << 8):
+        with pytest.raises(ValueError):
+            tap.add_endpoint(opcode)
+
+    endpoint = tap.add_endpoint(IR_LITEX_STREAM)
+    assert endpoint.opcode == IR_LITEX_STREAM
+    assert tap.dr_registry[IR_LITEX_STREAM]["endpoint"] is endpoint
+    with pytest.raises(ValueError):
+        tap.add_endpoint(IR_LITEX_STREAM)
+
+
+def test_boundary_register_is_registered_once_for_extest_and_sample():
+    pads = Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("trst_n", 1),
+        ("tdo", 1), ("tdo_oe", 1),
+    ])
+    boundary = ClockDomainsRenamer("jtag")(JtagDataRegister(8))
+    tap = ASICJTAGTAP(pads, boundary_register=boundary)
+
+    assert tap.dr_registry[IR_EXTEST]["endpoint"] is boundary
+    assert tap.dr_registry[IR_SAMPLE_PRELOAD]["endpoint"] is boundary
+    assert tap.dr_registry[IR_EXTEST]["width"] == 8
+    assert tap.dr_registry[IR_SAMPLE_PRELOAD]["width"] == 8
+
+    source = _convert_tap(tap, pads, "boundary_probe")
+    capture_lines = [line for line in source.splitlines()
+                     if "assign jtagdataregister_capture" in line]
+    assert len(capture_lines) == 1
+    assert "tap_dr_select_0" in capture_lines[0]
+    assert "tap_dr_select_4" in capture_lines[0]
+
+
+def test_public_register_dr_supports_aliases():
+    pads = Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("trst_n", 1),
+        ("tdo", 1), ("tdo_oe", 1),
+    ])
+    tap = ASICJTAGTAP(pads)
+    boundary = ClockDomainsRenamer("jtag")(JtagDataRegister(8))
+    binding = tap.register_dr((0x0a, 0x0b), boundary, width=8,
+                              name="aliased")
+    tap.submodules += boundary
+
+    assert binding["endpoint"] is boundary
+    assert binding["width"] == 8
+    assert tap.dr_registry[0x0a]["endpoint"] is boundary
+    assert tap.dr_registry[0x0b]["endpoint"] is boundary
+    assert tap.dr_selects[0x0a] is not tap.dr_selects[0x0b]
+
+    source = _convert_tap(tap, pads, "alias_probe")
+    capture_lines = [line for line in source.splitlines()
+                     if line.strip().startswith("assign jtagdataregister_capture")]
+    assert len(capture_lines) == 1
+    assert "tap_dr_select_10" in capture_lines[0]
+    assert "tap_dr_select_11" in capture_lines[0]
+
+
+def test_unimplemented_register_opcodes_resolve_to_bypass():
+    pads = Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("trst_n", 1),
+        ("tdo", 1), ("tdo_oe", 1),
+    ])
+    tap = ASICJTAGTAP(pads)
+
+    for opcode in (IR_MBIST_CONTROL, IR_ANALOG_TEST, IR_SCAN_CONFIG,
+                   IR_INTERNAL_SCAN, IR_DTMCS, IR_DMI):
+        assert opcode not in tap.dr_registry
+        assert opcode not in tap.dr_selects
+
+    source = _convert_tap(tap, pads, "bypass_probe")
+    # BYPASS is the unconditional default; only registered opcodes clear it.
+    assert "tap_bypass_select = 1'd1" in source
+    assert "tap_dr_tdo = bypass_tdo" in source
+    assert "mbist_control_jtagdataregister" not in source
+    assert "analog_test_jtagdataregister" not in source
+    assert "scan_config_jtagdataregister" not in source
+
+
+def test_external_endpoints_are_gated_and_dr_select_is_one_hot():
+    pads = Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("trst_n", 1),
+        ("tdo", 1), ("tdo_oe", 1),
+    ])
+    tap = ASICJTAGTAP(pads)
+    endpoint_a = tap.add_endpoint(0x0a, name="endpoint_a")
+    endpoint_b = tap.add_endpoint(0x0b, name="endpoint_b")
+
+    assert endpoint_a.capture is not None
+    assert endpoint_b.capture is not None
+    assert tap.dr_selects[0x0a] is not tap.dr_selects[0x0b]
+    assert len(tap.dr_registry) == 5  # IDCODE, TEST_CONTROL, MBIST_STATUS + two
+
+    source = _convert_tap(tap, pads, "endpoint_probe")
+    # The router itself qualifies the endpoint strobes; a caller cannot forget
+    # the select and let an unselected DR consume another scan.
+    for prefix, code in (("endpoint_a_asicjtagtap", "tap_dr_select_10"),
+                         ("endpoint_b_asicjtagtap", "tap_dr_select_11")):
+        capture_line = next(line for line in source.splitlines()
+                            if f"{prefix}0 = (ongoing3" in line)
+        shift_line = next(line for line in source.splitlines()
+                          if f"{prefix}1 = (ongoing4" in line)
+        update_line = next(line for line in source.splitlines()
+                           if f"{prefix}2 = (ongoing8" in line)
+        assert code in capture_line
+        assert code in shift_line
+        assert code in update_line
+
+    # The one-hot check covers every registered select and the BYPASS default.
+    onehot_lines = [line for line in source.splitlines()
+                    if "tap_dr_select_onehot = " in line]
+    assert onehot_lines
+    final_onehot = onehot_lines[-1]
+    for code in tap.dr_selects:
+        assert f"tap_dr_select_{code}" in final_onehot
+    assert "tap_bypass_select" in final_onehot
+
+
+def test_trst_is_required_for_the_first_asic_tap_version():
+    pads = Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("tdo", 1),
+    ])
+    with pytest.raises(ValueError, match="trst_n"):
+        ASICJTAGTAP(pads)
+
+
+def test_tdo_oe_is_driven_once_when_the_pad_has_no_output_enable():
+    pads = _pads_without_optional_output_enable()
+    tap = ASICJTAGTAP(pads)
+    tap.add_endpoint(IR_LITEX_STREAM)
+    source = _convert_tap(tap, pads, "no_oe_probe")
+    assert source.count("assign tap_tdo_oe") == 1
+
+
+def test_five_tms_high_reaches_test_logic_reset():
+    """The FSM contract behind the mandatory TRST decision.
+
+    Five TCK edges with TMS high must reach Test-Logic-Reset.  This does not
+    prove arbitrary ASIC power-up state without TRST; it is the state-machine
+    half of that proof, while TRST_N stays mandatory in the first revision.
+    """
+
+    tms = Signal()
+    dut = JTAGTAPFSM(tms)
+
+    def bench():
+        yield tms.eq(1)
+        for _ in range(5):
+            yield
+        assert (yield dut.TEST_LOGIC_RESET) == 1
+
+    run_simulation(dut, bench(), clocks={"sys": 10})

@@ -55,6 +55,25 @@ IR_DTMCS = 0x10
 IR_DMI = 0x11
 IR_BYPASS = 0x1f
 
+# Opcodes that belong to the TAP's own instruction map.  They are never
+# available to ``add_endpoint``/``register_dr``; an external DR must use one of
+# the unclaimed opcodes.  EXTEST and SAMPLE/PRELOAD are listed even when no
+# boundary register is supplied: an absent boundary register means BYPASS, not
+# permission to repurpose their opcodes.
+TAP_OWNED_OPCODES = frozenset({
+    IR_EXTEST, IR_IDCODE, IR_TEST_CONTROL, IR_SAMPLE_PRELOAD,
+    IR_INTERNAL_SCAN, IR_MBIST_CONTROL, IR_MBIST_STATUS, IR_ANALOG_TEST,
+    IR_SCAN_CONFIG, IR_DTMCS, IR_DMI, IR_BYPASS,
+})
+
+# Opcodes that are intentionally left as placeholders in this revision.  They
+# must resolve to BYPASS rather than presenting an empty register as a
+# supported test feature.
+TAP_UNIMPLEMENTED_OPCODES = frozenset({
+    IR_INTERNAL_SCAN, IR_MBIST_CONTROL, IR_ANALOG_TEST, IR_SCAN_CONFIG,
+    IR_DTMCS, IR_DMI,
+})
+
 INSTRUCTION_NAMES = {
     IR_EXTEST: "EXTEST",
     IR_IDCODE: "IDCODE",
@@ -140,9 +159,10 @@ class ASICJTAGEndpoint(Module):
     pad.  The TAP selects it when the active instruction equals ``opcode`` and
     registers it on the falling TCK edge.
 
-    ``sel`` is exposed so a caller that understands multiple user chains can
-    tell whether this endpoint is selected; ``JTAGPHY`` also uses it when
-    present.
+    ``capture``/``shift``/``update`` are qualified by the TAP router with
+    ``sel`` before they reach this endpoint.  ``sel`` is also exposed for
+    ``JTAGPHY``; callers must never re-drive the raw global DR strokes into a
+    new endpoint.
     """
 
     def __init__(self, opcode, tck, tdi, reset, capture, shift, update, sel):
@@ -160,11 +180,12 @@ class ASICJTAGEndpoint(Module):
 class ASICJTAGTAP(Module):
     """A 5-bit IEEE 1149.1 TAP on plain ASIC pins.
 
-    Pads are a record with ``tck``, ``tms``, ``tdi``, ``trst_n``, ``tdo`` and
-    ``tdo_oe``.  ``trst_n`` is optional; if absent the TAP relies on TCK
-    clocks and Test-Logic-Reset.  The TDO output and output-enable are
-    registered on the falling TCK edge.  They are explicit pads, not a
-    ``Tristate`` special, because the IHP pad provider exposes the enable
+    Pads are a record with ``tck``, ``tms``, ``tdi``, ``trst_n``, ``tdo`` and,
+    optionally, ``tdo_oe``.  ``trst_n`` is required in this first ASIC
+    revision: a TRST-less power-up sequence has not been proven against the
+    ASICPlatform register initialisation rules.  The TDO output and output
+    enable are registered on the falling TCK edge; they are explicit pads, not
+    a ``Tristate`` special, because the IHP pad provider exposes the enable
     separately.
     """
 
@@ -179,14 +200,25 @@ class ASICJTAGTAP(Module):
         self.ir_width = ir_width
         self.idcode_value = idcode
         self.endpoints = {}
+        self.dr_registry = {}
+        self.dr_selects = {}
         self.tck = pads.tck
         self.tms = pads.tms
         self.tdi = pads.tdi
-        self.trst_n = getattr(pads, "trst_n", Constant(1))
+        # TRST_N is part of the first ASIC TAP contract.  Without an
+        # asynchronous reset, ASIC power-up state cannot be assumed to match an
+        # FPGA configuration initialisation, so the reset pad stays mandatory
+        # until a five-TMS/TCK recovery test exists for a TRST-less variant.
+        if not hasattr(pads, "trst_n"):
+            raise ValueError(
+                "ASICJTAGTAP requires a trst_n pad in this revision; "
+                "a TRST-less power-up sequence is not yet proven")
+        self.trst_n = pads.trst_n
         self.tdo = pads.tdo
+        # If the pad provider has a separate output enable, use it directly.
+        # If it does not, this signal is driven by the falling-edge register
+        # below; do not also drive it with a constant here.
         self.tdo_oe = getattr(pads, "tdo_oe", Signal(name="tap_tdo_oe"))
-        if not hasattr(pads, "tdo_oe"):
-            self.comb += self.tdo_oe.eq(0)
 
         # TCK and its falling-edge companion.  These are two real clock
         # domains; do not collapse this into a combinational inverter.
@@ -230,9 +262,10 @@ class ASICJTAGTAP(Module):
                      ),
         ]
 
-        # IDCODE and BYPASS are required DRs.  The other register objects are
-        # placeholders for the instruction map; only the ones explicitly wired
-        # by the SoC have protocol meaning.
+        # Required and project-defined DRs.  Only registers with a real
+        # protocol are instantiated; an unimplemented opcode must resolve to
+        # BYPASS, not to a writable-looking register that the host could
+        # mistake for a supported feature.
         def dr(width, capture_value=None):
             return ClockDomainsRenamer("jtag")(
                 JtagDataRegister(width, capture_value=capture_value))
@@ -240,92 +273,58 @@ class ASICJTAGTAP(Module):
         self.submodules.idcode = dr(32, Constant(idcode))
         self.submodules.bypass = dr(1, Constant(0))
         self.submodules.test_control = dr(32)
-        self.submodules.mbist_control = dr(32)
         self.submodules.mbist_status = dr(32)
-        self.submodules.analog_test = dr(16)
-        self.submodules.scan_config = dr(16)
+        # MBIST_CONTROL, ANALOG_TEST and SCAN_CONFIG are not instantiated in
+        # this revision.  Their opcodes resolve to BYPASS until a real policy
+        # and protocol exist; an empty writable register would advertise a
+        # capability the silicon does not have.
         self.boundary = (boundary_register
                          if boundary_register is not None
                          else self.bypass)
         if boundary_register is not None:
             self.submodules.boundary = boundary_register
 
-        # The status word is supplied by the SoC's status CDC in the TCK
-        # domain.  A standalone TAP has no policy layer to ask, so it presents
-        # zero until one is wired.
+        # Status word is supplied by the SoC's status CDC in the TCK domain.
+        # A standalone TAP has no policy layer to ask, so it presents zero.
         if status_word is None:
             self.comb += self.mbist_status.capture_value.eq(0)
         else:
             self.comb += self.mbist_status.capture_value.eq(status_word)
 
-        # Only the selected DR may capture, shift or update.  Driving all
-        # registers from the global TAP strokes would make a scan of IDCODE
-        # silently overwrite the bypass/control registers and would give an
-        # unselected endpoint side effects, which the TAP contract forbids.
-        self.dr_selects = {}
-        other_select = Signal(name="tap_other_dr_select")
-
-        def add_select(code, register):
-            select = Signal(name=f"tap_dr_select_{code}")
-            self.dr_selects[code] = select
-            self.comb += [
-                select.eq(active_ir == code),
-                register.tdi.eq(self.tdi),
-                register.capture.eq(self.tap.CAPTURE_DR & select),
-                register.shift.eq(self.tap.SHIFT_DR & select),
-                register.update.eq(self.tap.UPDATE_DR & select),
-            ]
-
-        add_select(IR_IDCODE, self.idcode)
-        add_select(IR_TEST_CONTROL, self.test_control)
-        add_select(IR_MBIST_CONTROL, self.mbist_control)
-        add_select(IR_MBIST_STATUS, self.mbist_status)
-        add_select(IR_ANALOG_TEST, self.analog_test)
-        add_select(IR_SCAN_CONFIG, self.scan_config)
-        if boundary_register is not None:
-            add_select(IR_EXTEST, self.boundary)
-            add_select(IR_SAMPLE_PRELOAD, self.boundary)
-
-        # BYPASS is the default for IR_BYPASS, unimplemented instructions and
-        # the optional boundary opcodes when no boundary register was supplied.
-        # An endpoint installed later overrides this when its own select is
-        # active.
-        self.bypass_select = bypass_select = Signal(name="tap_bypass_select")
-        base_selects = [self.dr_selects[code] for code in
-                        (IR_IDCODE, IR_TEST_CONTROL, IR_MBIST_CONTROL,
-                         IR_MBIST_STATUS, IR_ANALOG_TEST, IR_SCAN_CONFIG)]
-        if boundary_register is not None:
-            base_selects += [self.dr_selects[IR_EXTEST],
-                             self.dr_selects[IR_SAMPLE_PRELOAD]]
-        other_expr = base_selects[0]
-        for select in base_selects[1:]:
-            other_expr = other_expr | select
+        # One router owns all opcode claims.  The default data path is BYPASS;
+        # every registered opcode clears the default and selects its one DR.
+        self.dr_tdo = Signal(name="tap_dr_tdo")
+        self.bypass_select = Signal(name="tap_bypass_select")
+        self.dr_select_onehot = Signal(name="tap_dr_select_onehot")
+        self.dr_select_error = Signal(name="tap_dr_select_error")
         self.comb += [
-            other_select.eq(other_expr),
-            bypass_select.eq((active_ir == IR_BYPASS) | ~other_select),
+            self.dr_tdo.eq(self.bypass.tdo),
+            self.bypass_select.eq(1),
             self.bypass.tdi.eq(self.tdi),
-            self.bypass.capture.eq(self.tap.CAPTURE_DR & bypass_select),
-            self.bypass.shift.eq(self.tap.SHIFT_DR & bypass_select),
-            self.bypass.update.eq(self.tap.UPDATE_DR & bypass_select),
+            self.bypass.capture.eq(self.tap.CAPTURE_DR & self.bypass_select),
+            self.bypass.shift.eq(self.tap.SHIFT_DR & self.bypass_select),
+            self.bypass.update.eq(self.tap.UPDATE_DR & self.bypass_select),
         ]
 
-        # TDO selection for the built-in DRs.  Unknown and unimplemented
-        # instructions take the BYPASS path.  EXTEST/SAMPLE are included here
-        # only if a real boundary register was supplied; otherwise the default
-        # below selects BYPASS.
-        self.dr_tdo = dr_tdo = Signal()
-        self.comb += Case(active_ir, {
-            IR_IDCODE: dr_tdo.eq(self.idcode.tdo),
-            IR_BYPASS: dr_tdo.eq(self.bypass.tdo),
-            IR_TEST_CONTROL: dr_tdo.eq(self.test_control.tdo),
-            IR_MBIST_CONTROL: dr_tdo.eq(self.mbist_control.tdo),
-            IR_MBIST_STATUS: dr_tdo.eq(self.mbist_status.tdo),
-            IR_ANALOG_TEST: dr_tdo.eq(self.analog_test.tdo),
-            IR_SCAN_CONFIG: dr_tdo.eq(self.scan_config.tdo),
-            IR_EXTEST: dr_tdo.eq(self.boundary.tdo),
-            IR_SAMPLE_PRELOAD: dr_tdo.eq(self.boundary.tdo),
-            "default": dr_tdo.eq(self.bypass.tdo),
-        })
+        self.unimplemented_opcodes = TAP_UNIMPLEMENTED_OPCODES
+        if boundary_register is None:
+            self.unimplemented_opcodes |= frozenset(
+                {IR_EXTEST, IR_SAMPLE_PRELOAD})
+        self._registered_endpoints = []
+        self._register_dr(
+            (IR_IDCODE,), self.idcode, width=32, name="IDCODE", internal=True)
+        self._register_dr(
+            (IR_TEST_CONTROL,), self.test_control, width=32,
+            name="TEST_CONTROL", internal=True)
+        self._register_dr(
+            (IR_MBIST_STATUS,), self.mbist_status, width=32,
+            name="MBIST_STATUS", internal=True)
+        if boundary_register is not None:
+            self._register_dr(
+                (IR_EXTEST, IR_SAMPLE_PRELOAD), boundary_register,
+                width=getattr(boundary_register, "width", None),
+                name="BOUNDARY", internal=True)
+        self._refresh_router_check()
 
         # TDO and its output enable are registered on the falling edge.  The
         # last Shift bit is therefore stable before the tester's next rising
@@ -336,7 +335,7 @@ class ASICJTAGTAP(Module):
         tdo_oe_reg = Signal()
         self.comb += [
             tdo_next.eq(Mux(self.tap.SHIFT_IR, self.ir.tdo,
-                             Mux(self.tap.SHIFT_DR, dr_tdo, 0))),
+                             Mux(self.tap.SHIFT_DR, self.dr_tdo, 0))),
             tdo_oe_next.eq(self.tap.SHIFT_IR | self.tap.SHIFT_DR),
         ]
         self.sync.jtag_neg += [
@@ -348,39 +347,139 @@ class ASICJTAGTAP(Module):
             self.tdo_oe.eq(tdo_oe_reg),
         ]
 
+    def _validate_opcode(self, opcode, internal=False):
+        if isinstance(opcode, bool) or not isinstance(opcode, int):
+            raise ValueError(f"JTAG opcode must be an integer, not {opcode!r}")
+        if opcode < 0 or opcode >= (1 << self.ir_width):
+            raise ValueError(
+                f"JTAG opcode {opcode:#x} is outside the {self.ir_width}-bit IR")
+        if opcode in self.dr_registry:
+            raise ValueError(f"JTAG opcode {opcode:#04x} is already registered")
+        if not internal and opcode in TAP_OWNED_OPCODES:
+            raise ValueError(
+                f"JTAG opcode {opcode:#04x} is owned by the TAP instruction map")
+
+    def _register_dr(self, opcodes, endpoint, width=None, name="jtag_dr",
+                     internal=False):
+        """Register one DR under one or more opcodes, atomically.
+
+        The endpoint is a Migen module exposing at least ``tdi``, ``tdo``,
+        ``capture``, ``shift`` and ``update``.  A data register may have several
+        aliases (EXTEST and SAMPLE/PRELOAD are the canonical example), but each
+        opcode has exactly one owner and the endpoint's control signals are
+        driven once, from the OR of its select signals.
+        """
+        codes = (opcodes,) if isinstance(opcodes, int) else tuple(opcodes)
+        if not codes:
+            raise ValueError("at least one opcode is required")
+        for opcode in codes:
+            self._validate_opcode(opcode, internal=internal)
+        if len(set(codes)) != len(codes):
+            raise ValueError("opcode aliases must be unique")
+        for existing in self._registered_endpoints:
+            if existing is endpoint:
+                raise ValueError("the same DR endpoint cannot be registered twice")
+        for attr in ("tdi", "tdo", "capture", "shift", "update"):
+            if not hasattr(endpoint, attr):
+                raise ValueError(
+                    f"DR endpoint is missing the {attr!r} port required by the TAP")
+
+        if width is None:
+            width = getattr(endpoint, "width", None)
+        if width is None:
+            width = 1
+        if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
+            raise ValueError(f"DR width must be a positive integer, not {width!r}")
+
+        selects = []
+        for opcode in codes:
+            select = Signal(name=f"tap_dr_select_{opcode}")
+            selects.append(select)
+            self.comb += select.eq(self.active_ir == opcode)
+        select_expr = selects[0]
+        for select in selects[1:]:
+            select_expr = select_expr | select
+
+        # Qualify the endpoint's strokes at the router boundary.  JTAGPHY
+        # also checks sel, but an endpoint used without JTAGPHY must not see
+        # capture/shift/update for another DR's scan.
+        self.comb += [
+            endpoint.capture.eq(self.tap.CAPTURE_DR & select_expr),
+            endpoint.shift.eq(self.tap.SHIFT_DR & select_expr),
+            endpoint.update.eq(self.tap.UPDATE_DR & select_expr),
+        ]
+        if getattr(endpoint, "tdi", None) is not self.tdi:
+            self.comb += endpoint.tdi.eq(self.tdi)
+        if hasattr(endpoint, "reset"):
+            self.comb += endpoint.reset.eq(self.tap.TEST_LOGIC_RESET)
+        if hasattr(endpoint, "sel"):
+            self.comb += endpoint.sel.eq(select_expr)
+
+        for opcode, select in zip(codes, selects):
+            self.dr_selects[opcode] = select
+            self.dr_registry[opcode] = {
+                "endpoint": endpoint,
+                "width": width,
+                "name": name,
+                "select": select,
+                "selects": tuple(selects),
+            }
+        self._registered_endpoints.append(endpoint)
+        # BYPASS is the default; a registered opcode overrides both the data
+        # mux and the default-select flag exactly once for all its aliases.
+        self.comb += Case(self.active_ir, {
+            opcode: self.dr_tdo.eq(endpoint.tdo) for opcode in codes})
+        self.comb += Case(self.active_ir, {
+            opcode: self.bypass_select.eq(0) for opcode in codes})
+        return self.dr_registry[codes[0]]
+
+    def register_dr(self, opcodes, endpoint, width=None, name="jtag_dr"):
+        """Public single-registry entry point for an external DR.
+
+        ``opcodes`` may be one integer or an iterable of aliases.  The endpoint
+        is not added as a submodule here; the caller owns its placement.  Call
+        this before the TAP is elaborated.
+        """
+        binding = self._register_dr(
+            opcodes, endpoint, width=width, name=name, internal=False)
+        self._refresh_router_check()
+        return binding
+
+    def _refresh_router_check(self):
+        selects = list(self.dr_selects.values())
+        count = self.bypass_select
+        for select in selects:
+            count = count + select
+        self.comb += self.dr_select_onehot.eq(count == 1)
+        self.comb += self.dr_select_error.eq(~self.dr_select_onehot)
+
     def add_endpoint(self, opcode, name="jtag_endpoint"):
         """Expose one DR through the ``JTAGPHY``/BSCAN-shaped interface.
 
         The returned endpoint is a view, not another TAP.  Its ``tdo`` must be
         driven by the stream PHY; this method only selects it when the active
-        IR equals ``opcode``.
+        IR equals ``opcode``.  Built-in and reserved opcodes are rejected here
+        before a second DR can participate in the same scan.
         """
-
+        if isinstance(opcode, bool) or not isinstance(opcode, int):
+            raise ValueError(f"JTAG opcode must be an integer, not {opcode!r}")
         if opcode in self.endpoints:
             raise ValueError(f"JTAG endpoint opcode {opcode:#04x} already exists")
-        sel = Signal(name=f"tap_endpoint_sel_{opcode}")
-        self.comb += sel.eq(self.active_ir == opcode)
+        # Validate before constructing/registering anything.
+        self._validate_opcode(opcode, internal=False)
         endpoint = ASICJTAGEndpoint(
             opcode=opcode,
             tck=self.tck,
             tdi=self.tdi,
             reset=self.tap.TEST_LOGIC_RESET,
-            capture=self.tap.CAPTURE_DR,
-            shift=self.tap.SHIFT_DR,
-            update=self.tap.UPDATE_DR,
-            sel=sel,
+            capture=Signal(),
+            shift=Signal(),
+            update=Signal(),
+            sel=Signal(),
         )
+        self.register_dr((opcode,), endpoint, width=1, name=name)
         self.submodules += endpoint
         self.endpoints[opcode] = endpoint
-        # A later assignment has priority in Migen comb statements; the
-        # endpoint's active select is one-hot, so this remains deterministic
-        # even when several endpoints exist.
-        self.comb += [
-            If(endpoint.sel,
-               self.dr_tdo.eq(endpoint.tdo),
-               self.bypass_select.eq(0),
-               ),
-        ]
         return endpoint
 
 
@@ -390,7 +489,8 @@ def add_asic_jtagbone(soc, tap, opcode=IR_LITEX_STREAM, data_width=8,
 
     This is the ASIC equivalent of ``SoC.add_jtagbone()``.  It does not select
     an FPGA device or inspect ``platform.jtag_support``; the TAP is supplied by
-    the caller.  The endpoint opcode must be unique.
+    the caller.  ``tap.add_endpoint()`` uses the TAP's single opcode registry,
+    so a built-in or reserved opcode is rejected before the PHY is attached.
 
     The TAP must have been created with ``own_jtag_domain=False``.  It is nested
     under the PHY so both share the PHY's single rising-edge ``jtag`` clock
