@@ -55,7 +55,7 @@ def test_the_cpu_is_held_while_the_design_is_in_test_mode():
                     (0, 1, 0, 1), (0, 0, 0, 0)]
 
 
-def test_a_held_scan_capture_pad_becomes_one_request_pulse():
+def test_a_scan_capture_pad_is_an_ate_controlled_level():
     endpoint = ASICDftEndpoint(chains=1)
     seen = []
 
@@ -66,7 +66,12 @@ def test_a_held_scan_capture_pad_becomes_one_request_pulse():
             seen.append((yield endpoint.capture_request))
 
     run_simulation(endpoint, generator())
-    assert sum(seen) == 1, seen
+    # The pad is synchronised but not edge-converted into a sys-cycle pulse.
+    # The ATE owns scan_clk and must supply exactly one complete pulse while
+    # this level is asserted.
+    assert seen[0] == 0
+    assert seen[-1] == 1
+    assert all(value == 1 for value in seen[5:]), seen
 
 
 def test_a_shift_clock_the_soc_did_not_route_is_refused():

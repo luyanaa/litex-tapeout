@@ -67,6 +67,16 @@ def test_the_cpu_hold_does_not_include_scan_reset():
         assert (yield dut.scan_reset) == 0
 
         yield dut.request.test_mode.eq(0)
+        # The scan session is still selected on this cycle, so ownership is
+        # held even though the transport dropped test_mode.  Release the
+        # session explicitly to let the controller drain.
+        yield
+        assert (yield dut.cpu_hold) == 1
+        assert (yield dut.test_mode) == 1
+        yield dut.request.scan_session.eq(0)
+        yield dut.request.scan_enable.eq(0)
+        yield dut.request.scan_clock_enable.eq(0)
+        yield
         yield
         assert (yield dut.cpu_hold) == 0
         assert (yield dut.scan_reset) == 0
@@ -251,6 +261,42 @@ def test_a_mbist_run_holds_ownership_after_the_start_pulse():
         yield
         assert (yield dut.status.mode) == MODE_LOADER
         assert (yield dut.loader.flush) == 0
+
+    run_simulation(dut, bench())
+
+
+def test_a_test_session_is_held_until_the_owner_drains():
+    dut = TestModeController(with_loader=False)
+
+    def bench():
+        yield dut.request.test_mode.eq(1)
+        yield dut.request.mode.eq(MODE_MBIST)
+        yield dut.request.mbist_start.eq(1)
+        yield
+        assert (yield dut.test_mode) == 1
+        assert (yield dut.mbist_session) == 1
+
+        # The transport drops test_mode while the March engine is still
+        # running.  The CPU must stay held and ownership must stay MBIST.
+        yield dut.request.test_mode.eq(0)
+        yield dut.request.mbist_start.eq(0)
+        yield dut.mbist_busy.eq(1)
+        yield
+        yield
+        assert (yield dut.test_mode) == 1
+        assert (yield dut.cpu_hold) == 1
+        assert (yield dut.status.mode) == MODE_MBIST
+
+        # DRAIN: the engine reports completion; only then does the session
+        # release.
+        yield dut.mbist_busy.eq(0)
+        yield dut.mbist_done.eq(1)
+        yield
+        yield
+        assert (yield dut.mbist_done) == 1
+        yield
+        assert (yield dut.test_mode) == 0
+        assert (yield dut.cpu_hold) == 0
 
     run_simulation(dut, bench())
 

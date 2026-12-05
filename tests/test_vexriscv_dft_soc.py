@@ -46,6 +46,33 @@ class VexRiscvDftSoCTest(unittest.TestCase):
     def tearDownClass(cls):
         cls._temporary.cleanup()
 
+    def test_the_jtag_command_cdc_samples_the_shift_register(self):
+        # Update-DR and update_value are updated on the same TCK edge; the
+        # CDC must take the stable shift payload, not the register that is
+        # still one command behind.
+        self.assertIn(
+            "control_cdc_test_control_command_hold <= "
+            "test_control_jtagdataregister_shift_value;", self.verilog)
+        self.assertNotIn(
+            "control_cdc_test_control_command_hold <= "
+            "test_control_jtagdataregister_update_value;", self.verilog)
+
+    def test_transport_requests_are_selected_whole(self):
+        self.assertIn("test_transport_owner", self.verilog)
+        # A field-wise OR could combine JTAG mode with a direct-pad SCE.
+        self.assertNotIn("pad_test_request_test_mode | "
+                         "jtag_request_test_mode", self.verilog)
+        self.assertIn("test_request_test_mode = jtag_request_test_mode;",
+                      self.verilog)
+        self.assertIn("test_request_test_mode = "
+                      "pad_test_request_test_mode;", self.verilog)
+
+    def test_mbist_done_requires_both_sram_macros(self):
+        self.assertIn(
+            "assign test_mode_mbist_done = "
+            "(mbist_ram_mbist_done_sticky & mbist_rom_mbist_done_sticky);",
+            self.verilog)
+
     def test_the_tester_pads_reach_the_endpoint(self):
         for pad in ("test_mode", "test_reset", "scan_clk", "scan_enable",
                     "scan_capture"):

@@ -402,6 +402,10 @@ class MbistCSR(Module, AutoCSR):
         prev_csr = Signal(name="mbist_start_csr_prev")
         prev_pin = Signal(name="mbist_start_pin_prev")
         done_sticky = Signal(name="mbist_done_sticky")
+        #: latched completion for a policy block combining two macros; the
+        #: public ``done`` above is a one-cycle controller strobe and would
+        #: miss the second macro if the two finish on different cycles.
+        self.done_sticky = done_sticky
         fail_bits = Signal(WIDTH, name="mbist_fail_bits_latched")
         start_req = Signal(name="mbist_start_req")
         self.sync += [
@@ -497,17 +501,20 @@ class MbistCSR(Module, AutoCSR):
         ]
 
         start_fire = Signal(name="mbist_start_fire")
-        self.comb += start_fire.eq(start_sync & ~start_seen
-                                   & ~self.ctrl.busy & grant_sync)
+        # Resolve the request and grant only on the second synchroniser stage.
+        # Using start_sync/grant_sync here would let a metastable first-stage
+        # value decide whether a destructive March run is launched or refused.
+        self.comb += start_fire.eq(start_sync_prev & ~start_seen
+                                   & ~self.ctrl.busy & grant_sync_prev)
         sync_bist += [
-            If(~start_sync,
+            If(~start_sync_prev,
                start_seen.eq(0),
                start_ack_bist.eq(0),
                start_reject_bist.eq(0),
                ).Elif(start_fire,
                      start_seen.eq(1),
                      start_ack_bist.eq(1),
-                     ).Elif(start_sync & ~start_seen & self.ctrl.busy,
+                     ).Elif(start_sync_prev & ~start_seen & self.ctrl.busy,
                            start_seen.eq(1),
                            start_reject_bist.eq(1),
                            ),

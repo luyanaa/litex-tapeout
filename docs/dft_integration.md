@@ -205,7 +205,7 @@ pin 到 `68e722e`，tag v0.7.0）。它是 OpenRAM SRAM macro + sky130 + LibreLa
 所以本轮不改用它生成控制器，而是先把「序列 + 判据 + 官方模型」闭环做实。
 下一步接它时的验收条件：把它的 phase 表逐项映射到 `march.py` 的 6 phase，
 两者 word 操作数必须都等于 `10*words`（1024 → 10,240），并让生成的 controller
-驱动同一个 `bist_harness`；在此之前 `DFT_MBIST` 只描述本仓库实际跑过的序列。
+驱动同一个 `bist_harness`；在此之前 `meta.mbist` 只描述本仓库实际跑过的序列。
 
 ### 6.3 以 `deps/autoMBIST` 为参照：序列对齐 + 2D 失效流
 
@@ -332,12 +332,12 @@ base config 派生出两个变体：
 | 文件 | 内容 |
 | --- | --- |
 | `config.yaml` | 现有 flow，不含任何 `DFT_*` key |
-| `config.dft.yaml` | base + `difetto_config(contract)` + `DFT_MBIST` |
+| `config.dft.yaml` | base + `difetto_config(contract)` + `meta.mbist` |
 
 强制约束（都有测试）：base 里若已经有 `DFT_*` key 直接报错（避免两个真相源）；
 开启变体必须给 `DftContract`，其 `DFT_BSCAN_EXCLUDE_IO` 就是 contract 的排除
 列表，所以模拟/电源/参考 pin 无法通过手写列表进入 boundary scan reg；
-两个变体除 DFT key 外完全一致；`DFT_MBIST` 的操作数直接来自 `march.py`，
+两个变体除 DFT key 外完全一致；`meta.mbist` 的操作数直接来自 `march.py`，
 配置和实际测试不会互相漂移。
 
 顺带修掉一个分类错误：`EXCLUDED_ELECTRICAL` 原来写的是 `power`，而本仓库
@@ -2157,7 +2157,7 @@ owner 是否有效”给出不同答案。`conflict` 同时进入 `TestStatus`�
 
 ### 22.2 CPU hold、scan reset 和 scan clock 是三条独立策略
 
-`TestModeController.cpu_hold` 只等于 `request.test_mode`：
+`TestModeController.cpu_hold` 由内部锁存的测试会话驱动，而不是直接等于 transport 的 `request.test_mode`：
 
 * `scan_reset` 不参与 CPU hold。 把 scan reset 接到被扫描 FF 的异步 reset 是 scan 插入的
   正常要求；如果它同时参与 CPU hold，shift 期间就会把 CPU 一直按住或把链清零。 这两件事
@@ -2168,10 +2168,11 @@ owner 是否有效”给出不同答案。`conflict` 同时进入 `TestStatus`�
   和 `scan_reset_out` 也经过同一个 owner 限定。 因而 MBIST/loader 模式即使有人把
   `scan_clock_enable` 留在 1，scan 时钟也不会跑。
 * `scan_session` 是独立的锁存会话位：先由 `scan_enable` 或 `capture_request` 打开，
-  只在 `test_mode` 撤销时关闭。 capture 时可以把 SCE 和链 shift enable 拉低，同时拉高
-  `capture_request`，仍保持 `MODE_SCAN` 并产生一个时钟脉冲；不能用 SCE 去切换 mode。
-* `capture_request` 来自 pad 时是同步后的单拍脉冲；来自 `TEST_CONTROL` 时也是单拍命令，
-  不是第二个常开 clock enable。
+  只在 `test_mode` 撤销且当前 owner 已 drain 后关闭。 capture 时可以把 SCE 和链 shift
+  enable 拉低，同时拉高 `capture_request`，仍保持 `MODE_SCAN`；不能用 SCE 去切换 mode。
+* `capture_request` 来自 pad 或 `TEST_CONTROL` 时是 **ATE 控制的电平窗口**，不是 SYS 域
+  单拍脉冲，也不是第二个常开 clock enable。 tester 必须在拉高该窗口时提供恰好一个完整
+  的 `scan_clk` 脉冲，再拉低；RTL 不尝试用 20 ns 的 SYS 脉冲去覆盖 40 ns 的 scan 周期。
 * 这个门是**组合 AND**，不是库级 ICG。 它要求 tester 在 `scan_clk` 为低时改变
   `scan_clock_enable` / `capture_request`；RTL 不声称 glitch-free。 真正的 clock mux/ICG
   和“两路时钟都停”的切换协议仍要在库单元和 PnR 层完成。
@@ -2186,8 +2187,9 @@ owner 是否有效”给出不同答案。`conflict` 同时进入 `TestStatus`�
 死锁，也避免两个边沿检测器在慢时钟下把命令宽度变成不可预测的值。
 
 `TestModeController` 还收集 `mbist_busy/done/failed/timeout`。 `MbistCSR` 现在公开
-`busy/done/failed/timeout` 四个状态信号，SoC 把 ROM/RAM 两个控制器的状态 OR 后送入
-`TestStatus`；`done` 是控制器的一周期 strobe，不是 CSR 的 sticky 位。
+`busy/done/failed/timeout` 四个状态信号。 SoC 用 `done_sticky` 的 AND 表示两块 SRAM 都完成，
+避免一块先完成就把整个测试报告成 PASS；`failed/timeout` 仍是 OR。 公开的 `done` 一周期
+strobe 不能跨时钟域直接 AND。
 
 `TestModeController` 不再把 transport 的 `request.mode` 直接交给 ownership decoder：它把
 owner mode 锁存到 `policy_mode`，并由 `owner_active = mbist_run | mbist_busy |
@@ -2196,7 +2198,8 @@ loader_active | scan_session` 保持。 `mbist_run` 在 start 脉冲时置位，
 loader 请求被挡在 `loader_enable`/`conflict` 之外。 scan session 则一直持有到
 `test_mode` 撤销。 这是 P0 的 owner-hold；完整的
 `IDLE -> QUIESCE -> GRANT -> ACTIVE -> DRAIN/COMPLETE -> RESTORE -> IDLE` 状态机仍需下一轮
-实现，尤其是 loader 的 in-flight frame 和 analog/scan 的 drain/restore 时序。
+实现，尤其是 loader 的 in-flight frame 和 analog/scan 的 drain/restore 时序；本轮只完成
+了 test_mode 会话锁存、MBIST/loader busy owner-hold 和 transport 整包选择。
 
 ### 22.4 loader：未授权时 flush 常高
 
@@ -2232,12 +2235,12 @@ TDO 是当前 LSB。 `JtagInstructionRegister` 单独保存 IR，reset 回 IDCOD
   `test_mode/test_reset/scan_clk/scan_enable/scan_capture/scan_in/scan_out` pad；
 * 新增 `TestRequest` 和 `TestModeController(with_loader=True)`；
 * `test_mode` 用 endpoint 的 2FF 输出，`scan_enable` 用 endpoint 的 2FF 输出，
-  `scan_capture` 是同步后的单拍 capture request，`scan_reset` 用 endpoint 的独立输出，
+  `scan_capture` 是同步后的 ATE capture 电平窗口，`scan_reset` 用 endpoint 的独立输出，
   `mbist_start` 用 SoC 的 2FF；
 * `scan_session` 由 `test_mode & (scan_enable | scan_capture)` 置位，只在 `test_mode`
-  撤销时清除；`mode` 由 `mbist_start_sync | test_mode.mbist_busy` 优先选 `MBIST`，
-  否则由 `scan_session` 选 `SCAN`，否则 `LOADER/IDLE`；start 脉冲结束但 March busy 时
-  不会被 loader 抢走；
+  撤销且 owner drain 后清除；`mode` 由 `mbist_start_sync | test_mode.mbist_busy` 优先选
+  `MBIST`，否则由 `scan_session` 选 `SCAN`，否则 `LOADER/IDLE`；start 脉冲结束但 March
+  busy 时不会被 loader 抢走；
 * CPU reset 使用 `test_mode_cpu_hold`，`mbist_*_test_session` 使用
   `test_mode_mbist_session`，`mbist_*_external_start` 使用 `test_mode_mbist_start`；
 * `test_mode.conflict`、`scan_clock_enabled`、MBIST 状态写入 `TestStatus`；目前 status
@@ -2451,7 +2454,7 @@ The module is deliberately separate from `test_access.py`'s policy controller:
 The initial IR is 5 bits, with the map recorded in `asic_jtag.py`:
 `0x00 EXTEST`, `0x01 IDCODE`, `0x02 LITEX_STREAM`, `0x03 TEST_CONTROL`,
 `0x04 SAMPLE/PRELOAD`, `0x05 INTERNAL_SCAN`, `0x06 MBIST_CONTROL`,
-`0x07 MBIST_STATUS`, `0x08 ANALOG_TEST`, `0x09 SCAN_CONFIG`, `0x10 DTMCS`,
+`0x07 MBIST_STATUS`, `0x08 ANALOG_TEST`, `0x09 SCAN_CONFIG`, `0x13 TEST_CONTROL_STATUS`, `0x10 DTMCS`,
 `0x11 DMI`, `0x1f BYPASS`.  The RISC-V DTM codes are reserved for future use;
 this does **not** claim compliance with the RISC-V JTAG DTM specification.
 
@@ -2529,28 +2532,43 @@ prove CTS skew on the inverted node.
 the TCK domain.  Both use a request/acknowledge handshake with a stable
 payload, not a per-bit 2FF on a changing bus:
 
-* TCK Update-DR writes a held command word and toggles one request bit.
+* TCK Update-DR writes a held command word and toggles one request bit.  The
+  CDC samples the stable `shift_value`, not `update_value`: `update_value` is
+  registered on the same TCK edge as `update`, so sampling it would deliver
+  the previous command.
 * `sys` synchronises the request, captures the held word only after the
   synchroniser has settled, applies it, and toggles the acknowledge.
 * A second command while `busy` is high is rejected; the previous payload is
   not overwritten.
-* Status is the latest value held in `sys`, sent as one stable snapshot and
-  acknowledged before the next snapshot.  A value changed during a transfer
-  is retained for the next transfer.
+* Status uses `status_current`, `status_inflight` and `inflight_valid`: a new
+  snapshot starts only when the mailbox is idle, and a value changed during
+  the transfer remains current for the next snapshot instead of competing with
+  the pending bit.  The TCK-side `busy`, `rejected_sticky` and `link_ready`, plus
+  the accepted payload sequence, are mapped into the read-only
+  `TEST_CONTROL_STATUS` data register (opcode `0x13`).
+* Each side exports a link epoch (`link_ready` in TCK, `link_up` in SYS).  A
+  SYS link loss clears the entire request and re-baselines the acknowledge to
+  the current request toggle; a TCK reset drops `link_ready` and SYS clears the
+  link.  This prevents a reset-induced toggle from being consumed as a new
+  command, but the full cancel/commit query protocol is still open.
+
+The read-only `TEST_CONTROL_STATUS` word is `{busy, rejected_sticky,
+link_ready, 0, command_sequence_hold[3:0], 24'b0}` from bit 0 upward; it
+reports the transport epoch, not the system-domain status word.
 
 The command map in `test_access.py` is the project's first transport map:
 bit 0 test session, bit 1 release, bit 2 independent CPU hold, bit 3 scan
 session, bit 4 MBIST plus one start pulse, bit 5 analog, bit 6 loader, bit 7
-sticky clear, bit 13 one-cycle scan capture, bits 11:8 analog select, and
+sticky clear, bit 13 ATE-controlled scan capture level, bits 11:8 analog select, and
 bits 15, 14 and 12 reserved for scan target/bank.  With bit 3 set and bit 13
-set, SCE and the chain shift enable are low while the capture request is one
-cycle; the scan session remains selected.  This is not an IEEE-mandated
-register layout.
+set, SCE and the chain shift enable are low while the capture request is an
+ATE-controlled level; the tester supplies one complete scan clock pulse and
+then drops bit 13.  This is not an IEEE-mandated register layout.
 
 `TestModeController.cpu_hold_request` is separate from `test_mode`; bit 2 can
-hold the CPU without claiming a scan or MBIST owner.  In the SoC, the pad
-request remains the pre-JTAG fallback; JTAG request fields are combined with
-it, with the JTAG mode selected only while its test-session bit is set.
+hold the CPU without claiming a scan or MBIST owner.  In the SoC, the pad request and the JTAG request are not combined field by field.  A registered `test_transport_owner` selects one complete `TestRequest`
+(none, direct pad, or JTAG), holds it until the controller drains, and gives
+JTAG priority if both transports assert a session in the same cycle.
 
 The TAP router itself qualifies each endpoint's capture/shift/update with the
 endpoint's select.  `JTAGPHY` also checks `sel`, but relying on that alone would
@@ -2577,11 +2595,11 @@ domain.  MBIST abort/stop remains a `TEST_CONTROL`/policy action.
 * TDO/TDO_OE are gated by `trst_n`, but not every ordinary `sync.jtag_neg`
   register has an asynchronous reset.  A TRST-with-TCK-stopped test and a
   standard-cell netlist check for those registers are still required.
-* `TEST_CONTROL` and `MBIST_STATUS` now have working CDC paths.  The other
+* `TEST_CONTROL`, `TEST_CONTROL_STATUS` and `MBIST_STATUS` now have working CDC paths.  The other
   project opcodes (`MBIST_CONTROL`, `ANALOG_TEST`, `SCAN_CONFIG`,
   `INTERNAL_SCAN`, `DTMCS`, `DMI`) are not instantiated; they resolve to BYPASS
-  until a real protocol/policy exists.  The command map is a first internal
-  layout, not an IEEE or RISC-V register definition.
+  until a real protocol/policy exists.  The command map and the transport-status bit layout are first internal
+  layouts, not IEEE or RISC-V register definitions.
 * No multi-chain JTAG-to-parallel scan gearbox; the 4-chain plan remains a design
   target, not RTL.
 * No TCK-stop test, TAP-state random test, Pause/Resume test or boundary-scan test in

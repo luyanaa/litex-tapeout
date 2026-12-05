@@ -311,6 +311,7 @@ class TestModeController(Module):
         self.scan_clock_enable = Signal()
         self.capture_request = Signal()
         self.scan_session = Signal()
+        self.session_active = Signal()
         self.cpu_hold = Signal()
         self.cpu_hold_request = Signal()
         self.mbist_session = Signal()
@@ -352,7 +353,6 @@ class TestModeController(Module):
                 self.mbist_run | self.mbist_busy | self.loader_active
                 | (self.request.scan_session
                    & (self.request.mode == MODE_SCAN))),
-            self.policy_request.test_mode.eq(self.request.test_mode),
             self.policy_request.mode.eq(self.policy_mode),
             self.policy_request.scan_session.eq(self.request.scan_session),
             self.policy_request.scan_enable.eq(self.request.scan_enable),
@@ -368,17 +368,21 @@ class TestModeController(Module):
             self.policy_request.analog_select.eq(self.request.analog_select),
         ]
 
-        # Hold the owner until the running block is idle.  For MBIST this is
-        # the start edge plus busy/done; for loader it is loader_active; a
-        # scan session is held until test_mode drops.  A full quiesce/drain
-        # FSM is still the next step, but this closes the direct-pad hole
-        # where a start pulse ending silently reassigned the SoC to loader.
+        # A test session is held independently of the transport's test_mode
+        # level.  Dropping test_mode while a March engine or loader frame is
+        # still active must not release the CPU or hand ownership to the next
+        # request; the session ends only after the active block drains.
         self.sync += [
-            If(~self.request.test_mode,
-               self.owner_mode.eq(MODE_IDLE),
-               self.mbist_run.eq(0),
+            If(~self.session_active,
+               If(self.request.test_mode, self.session_active.eq(1)),
+               ).Else(
+                   If(~self.request.test_mode & ~self.owner_active,
+                      self.session_active.eq(0),
+                      self.owner_mode.eq(MODE_IDLE),
+                      self.mbist_run.eq(0),
+                      ),
                ),
-            If(self.request.test_mode,
+            If(self.test_mode,
                If(self.mbist_start, self.mbist_run.eq(1)),
                If(self.mbist_abort | self.mbist_done,
                   self.mbist_run.eq(0)),
@@ -388,7 +392,12 @@ class TestModeController(Module):
         ]
 
         self.comb += [
-            self.test_mode.eq(self.request.test_mode),
+            # The transport's assertion is visible immediately; the latch only
+            # extends the session after the transport drops test_mode while an
+            # owner is still draining.
+            self.test_mode.eq(self.request.test_mode | self.session_active),
+            # policy sees the held session, not the raw transport level.
+            self.policy_request.test_mode.eq(self.test_mode),
             # The controller passes the owner-qualified mode to the scan
             # block: it is a test-mode session for scan only when scan owns
             # the design.  ownership.scan_owner already includes the
@@ -420,7 +429,7 @@ class TestModeController(Module):
             self.mbist_start.eq(ownership.mbist_start),
             self.mbist_abort.eq(ownership.mbist_abort),
             self.conflict.eq(ownership.conflict),
-            analog.test_mode.eq(self.request.test_mode),
+            analog.test_mode.eq(self.test_mode),
             analog.enable.eq(ownership.analog_enable),
             analog.select.eq(self.request.analog_select),
             self.analog_enable.eq(analog.analog_enable),
@@ -566,34 +575,69 @@ class TestControlCDC(Module):
         self.request_valid = Signal()
         self.busy = Signal()
         self.rejected = Signal()
+        self.rejected_sticky = Signal()
         self.clear = Signal()
         self.cpu_hold_request = Signal()
+        self.link_ready = Signal()
+        self.link_reset = Signal()
+        self.command_sequence = Signal(4)
+        self.command_sequence_hold = Signal(4)
+        self.last_accepted_sequence = Signal(4)
 
-        # TCK-side request/acknowledge state.
+        # TCK-side request/acknowledge state.  A reset in either domain must not
+        # look like a command: the system side drives link_reset while the
+        # link is not established, and the TCK side clears both toggles,
+        # payload and busy before advertising link_ready again.
         req_toggle = Signal(name="test_control_req")
         ack_meta = Signal(name="test_control_ack_meta")
         ack_sync = Signal(name="test_control_ack_sync")
         ack_toggle = Signal(name="test_control_ack_toggle")
+        remote_reset_meta = Signal(name="test_control_link_reset_meta")
+        remote_reset_sync = Signal(name="test_control_link_reset_sync")
         command_hold = Signal(32, name="test_control_command_hold")
-        for signal in (ack_meta, ack_sync):
+        self.command_sequence_hold.attr.add("keep")
+        for signal in (ack_meta, ack_sync, remote_reset_meta,
+                       remote_reset_sync):
             signal.attr.add("async_reg")
             signal.attr.add("keep")
         command_hold.attr.add("keep")
         self.sync.jtag += [
             ack_meta.eq(ack_toggle),
             ack_sync.eq(ack_meta),
+            remote_reset_meta.eq(self.link_reset),
+            remote_reset_sync.eq(remote_reset_meta),
             self.rejected.eq(0),
-            If(self.strobe,
-               If(~self.busy,
-                  command_hold.eq(self.command),
-                  req_toggle.eq(~req_toggle),
-                  self.busy.eq(1),
-                  ).Else(
-                      self.rejected.eq(1),
-                  ),
+            If(remote_reset_sync,
+               # The other domain has reset or has not established the link.
+               # Clear the complete request half, do not let a toggle edge
+               # carry the old payload across as a fresh command.
+               command_hold.eq(0),
+               self.command_sequence_hold.eq(0),
+               self.command_sequence.eq(0),
+               req_toggle.eq(0),
+               self.busy.eq(0),
+               self.rejected_sticky.eq(0),
+               self.link_ready.eq(1),
                ).Else(
-                   If(ack_sync == req_toggle,
-                      self.busy.eq(0),
+                   self.link_ready.eq(1),
+                   If(self.strobe,
+                      If(~self.busy,
+                         command_hold.eq(self.command),
+                         self.command_sequence_hold.eq(
+                             self.command_sequence + 1),
+                         self.command_sequence.eq(
+                             self.command_sequence + 1),
+                         req_toggle.eq(~req_toggle),
+                         self.busy.eq(1),
+                         self.rejected_sticky.eq(0),
+                         ).Else(
+                             self.rejected.eq(1),
+                             self.rejected_sticky.eq(1),
+                         ),
+                      ).Else(
+                          If(ack_sync == req_toggle,
+                             self.busy.eq(0),
+                             ),
                       ),
                ),
         ]
@@ -601,66 +645,111 @@ class TestControlCDC(Module):
         # System-side synchronisers and command application.
         req_meta = Signal(name="test_control_req_meta")
         req_sync = Signal(name="test_control_req_sync")
-        for signal in (req_meta, req_sync):
+        tck_ready_meta = Signal(name="test_control_link_ready_meta")
+        tck_ready_sync = Signal(name="test_control_link_ready_sync")
+        for signal in (req_meta, req_sync, tck_ready_meta, tck_ready_sync):
             signal.attr.add("async_reg")
             signal.attr.add("keep")
+        link_up = Signal(reset=0, name="test_control_link_up")
         cmd = command_hold
+        self.comb += self.link_reset.eq(~link_up)
         self.sync.sys += [
             req_meta.eq(req_toggle),
             req_sync.eq(req_meta),
+            tck_ready_meta.eq(self.link_ready),
+            tck_ready_sync.eq(tck_ready_meta),
             self.request_valid.eq(0),
             self.clear.eq(0),
-            self.request.capture_request.eq(0),
             self.request.mbist_start.eq(0),
             self.request.mbist_abort.eq(0),
-            If(req_sync != ack_toggle,
-               ack_toggle.eq(req_sync),
-               self.request_valid.eq(1),
-               If(cmd[1],
-                  # Release wins over every request bit in the same word.
-                  self.request.test_mode.eq(0),
-                  self.request.mode.eq(MODE_IDLE),
-                  self.request.scan_session.eq(0),
-                  self.request.scan_enable.eq(0),
-                  self.request.scan_reset.eq(0),
-                  self.request.scan_clock_enable.eq(0),
-                  self.request.capture_request.eq(0),
-                  self.request.mbist_start.eq(0),
-                  self.request.mbist_abort.eq(0),
-                  self.request.loader_enable.eq(0),
-                  self.request.analog_enable.eq(0),
-                  self.request.analog_select.eq(0),
-                  self.cpu_hold_request.eq(0),
-                  ).Elif(cmd[0],
-                        self.request.test_mode.eq(1),
-                        self.request.mode.eq(Mux(cmd[3], MODE_SCAN,
-                                            Mux(cmd[4], MODE_MBIST,
-                                                Mux(cmd[5], MODE_ANALOG,
-                                                    Mux(cmd[6], MODE_LOADER,
-                                                        MODE_IDLE))))),
-                        # bit3 selects the scan session; bit13 asks for a
-                        # capture cycle.  During capture SCE and the chain
-                        # shift enable are low, but the session remains
-                        # selected so the clock gate can issue the capture
-                        # pulse through capture_request.
-                        self.request.scan_session.eq(cmd[3]),
-                        self.request.scan_enable.eq(cmd[3] & ~cmd[13]),
-                        self.request.scan_reset.eq(0),
-                        self.request.scan_clock_enable.eq(cmd[3] & ~cmd[13]),
-                        self.request.capture_request.eq(cmd[13]),
-                        self.request.mbist_start.eq(cmd[4]),
-                        self.request.mbist_abort.eq(0),
-                        self.request.loader_enable.eq(cmd[6]),
-                        self.request.analog_enable.eq(cmd[5]),
-                        self.request.analog_select.eq(cmd[8:12]),
-                        self.cpu_hold_request.eq(cmd[2]),
-                        ).Elif(cmd[2],
-                              self.cpu_hold_request.eq(1),
-                              ),
-               If(cmd[7],
-                  self.clear.eq(1),
+            If(~link_up,
+               # The link is not established.  Clear the entire request so a
+               # stale toggle or payload cannot leak into policy after a reset
+               # in either domain.  The TCK side is doing the same on its
+               # link_reset input.
+               self.request.test_mode.eq(0),
+               self.request.mode.eq(MODE_IDLE),
+               self.request.scan_session.eq(0),
+               self.request.scan_enable.eq(0),
+               self.request.scan_reset.eq(0),
+               self.request.scan_clock_enable.eq(0),
+               self.request.capture_request.eq(0),
+               self.request.mbist_start.eq(0),
+               self.request.mbist_abort.eq(0),
+               self.request.loader_enable.eq(0),
+               self.request.analog_enable.eq(0),
+               self.request.analog_select.eq(0),
+               self.cpu_hold_request.eq(0),
+               If(tck_ready_sync,
+                  link_up.eq(1),
+                  # Baseline the acknowledgement against the cleared TCK
+                  # toggle.  This also discards a toggle left over from a
+                  # system-only reset.
+                  ack_toggle.eq(req_sync),
                   ),
-               ),
+               ).Elif(~tck_ready_sync,
+                     # A TCK reset drops link_ready.  Tear the link down and
+                     # make the TCK side clear its half before accepting any
+                     # new command.
+                     link_up.eq(0),
+                     ).Else(
+                         If(req_sync != ack_toggle,
+                            ack_toggle.eq(req_sync),
+                            self.request_valid.eq(1),
+                            self.last_accepted_sequence.eq(
+                                self.command_sequence_hold),
+                            If(cmd[1],
+                               # Release wins over every request bit in the
+                               # same word.
+                               self.request.test_mode.eq(0),
+                               self.request.mode.eq(MODE_IDLE),
+                               self.request.scan_session.eq(0),
+                               self.request.scan_enable.eq(0),
+                               self.request.scan_reset.eq(0),
+                               self.request.scan_clock_enable.eq(0),
+                               self.request.capture_request.eq(0),
+                               self.request.mbist_start.eq(0),
+                               self.request.mbist_abort.eq(0),
+                               self.request.loader_enable.eq(0),
+                               self.request.analog_enable.eq(0),
+                               self.request.analog_select.eq(0),
+                               self.cpu_hold_request.eq(0),
+                               ).Elif(cmd[0],
+                                     self.request.test_mode.eq(1),
+                                     self.request.mode.eq(Mux(
+                                         cmd[3], MODE_SCAN,
+                                         Mux(cmd[4], MODE_MBIST,
+                                             Mux(cmd[5], MODE_ANALOG,
+                                                 Mux(cmd[6], MODE_LOADER,
+                                                     MODE_IDLE))))),
+                                     # bit3 selects the scan session; bit13
+                                     # asks for a capture cycle.  During
+                                     # capture SCE and the chain shift enable
+                                     # are low, but the session remains
+                                     # selected so the clock gate can issue
+                                     # the capture pulse through
+                                     # capture_request.
+                                     self.request.scan_session.eq(cmd[3]),
+                                     self.request.scan_enable.eq(
+                                         cmd[3] & ~cmd[13]),
+                                     self.request.scan_reset.eq(0),
+                                     self.request.scan_clock_enable.eq(
+                                         cmd[3] & ~cmd[13]),
+                                     self.request.capture_request.eq(cmd[13]),
+                                     self.request.mbist_start.eq(cmd[4]),
+                                     self.request.mbist_abort.eq(0),
+                                     self.request.loader_enable.eq(cmd[6]),
+                                     self.request.analog_enable.eq(cmd[5]),
+                                     self.request.analog_select.eq(cmd[8:12]),
+                                     self.cpu_hold_request.eq(cmd[2]),
+                                     ).Elif(cmd[2],
+                                           self.cpu_hold_request.eq(1),
+                                           ),
+                            If(cmd[7],
+                               self.clear.eq(1),
+                               ),
+                            ),
+                     ),
         ]
 
 
@@ -685,10 +774,16 @@ class TestStatusCDC(Module):
         self.comb += status_ext.eq(Cat(status,
                                        Constant(0, 32 - len(status))))
 
-        # System side: keep the latest value and one transfer at a time.
-        status_latest = Signal(32)
-        status_hold = Signal(32)
-        status_pending = Signal()
+        # System side: two explicit storage elements instead of a pending bit
+        # racing a snapshot register.  ``status_current`` always tracks the
+        # live word; ``status_inflight`` is the one stable word currently on
+        # the wire (or empty).  A change that arrives while a word is in flight
+        # stays in status_current and is sent only after the acknowledgement,
+        # so a BUSY->DONE transition cannot be erased by the same edge that
+        # launches the previous snapshot.
+        status_current = Signal(32)
+        status_inflight = Signal(32)
+        status_inflight_valid = Signal()
         req_toggle = Signal(name="test_status_req")
         ack_meta = Signal(name="test_status_ack_meta")
         ack_sync = Signal(name="test_status_ack_sync")
@@ -696,17 +791,22 @@ class TestStatusCDC(Module):
         for signal in (ack_meta, ack_sync):
             signal.attr.add("async_reg")
             signal.attr.add("keep")
-        status_hold.attr.add("keep")
+        status_inflight.attr.add("keep")
         self.sync.sys += [
-            If(status_ext != status_latest,
-               status_latest.eq(status_ext),
-               status_pending.eq(1),
-               ),
-            If(status_pending & (req_toggle == ack_sync),
-               status_hold.eq(status_latest),
-               req_toggle.eq(~req_toggle),
-               status_pending.eq(0),
-               ),
+            status_current.eq(status_ext),
+            If(~status_inflight_valid,
+               # Compare against the last snapshot that actually crossed, not
+               # against status_current.  A value that arrived while the link
+               # was busy must still be sent after the acknowledgement even
+               # though status_current has already moved to it.
+               If(status_inflight != status_current,
+                  status_inflight.eq(status_current),
+                  status_inflight_valid.eq(1),
+                  req_toggle.eq(~req_toggle),
+                  ),
+               ).Elif(req_toggle == ack_sync,
+                     status_inflight_valid.eq(0),
+                     ),
             ack_meta.eq(ack_toggle),
             ack_sync.eq(ack_meta),
         ]
@@ -721,7 +821,7 @@ class TestStatusCDC(Module):
             req_meta.eq(req_toggle),
             req_sync.eq(req_meta),
             If(req_sync != ack_toggle,
-               self.status_word.eq(status_hold),
+               self.status_word.eq(status_inflight),
                ack_toggle.eq(req_sync),
                ),
         ]

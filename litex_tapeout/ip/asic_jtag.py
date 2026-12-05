@@ -55,6 +55,7 @@ IR_MBIST_CONTROL = 0x06
 IR_MBIST_STATUS = 0x07
 IR_ANALOG_TEST = 0x08
 IR_SCAN_CONFIG = 0x09
+IR_TEST_CONTROL_STATUS = 0x13
 IR_DTMCS = 0x10
 IR_DMI = 0x11
 IR_BYPASS = 0x1f
@@ -67,7 +68,7 @@ IR_BYPASS = 0x1f
 TAP_OWNED_OPCODES = frozenset({
     IR_EXTEST, IR_IDCODE, IR_TEST_CONTROL, IR_SAMPLE_PRELOAD,
     IR_INTERNAL_SCAN, IR_MBIST_CONTROL, IR_MBIST_STATUS, IR_ANALOG_TEST,
-    IR_SCAN_CONFIG, IR_DTMCS, IR_DMI, IR_BYPASS,
+    IR_SCAN_CONFIG, IR_TEST_CONTROL_STATUS, IR_DTMCS, IR_DMI, IR_BYPASS,
 })
 
 # Opcodes that are intentionally left as placeholders in this revision.  They
@@ -89,6 +90,7 @@ INSTRUCTION_NAMES = {
     IR_MBIST_STATUS: "MBIST_STATUS",
     IR_ANALOG_TEST: "ANALOG_TEST",
     IR_SCAN_CONFIG: "SCAN_CONFIG",
+    IR_TEST_CONTROL_STATUS: "TEST_CONTROL_STATUS",
     IR_DTMCS: "DTMCS",
     IR_DMI: "DMI",
     IR_BYPASS: "BYPASS",
@@ -195,7 +197,8 @@ class ASICJTAGTAP(Module):
 
     def __init__(self, pads, ir_width=IR_WIDTH, idcode=DEFAULT_IDCODE,
                  boundary_register=None, test_control=None, mbist_status=None,
-                 scan_config=None, own_jtag_domain=True, status_word=None):
+                 scan_config=None, own_jtag_domain=True, status_word=None,
+                 transport_status=None):
         if idcode & 1 == 0:
             raise ValueError("IDCODE bit 0 must be 1 (IEEE 1149.1)")
         if ir_width < 5:
@@ -280,6 +283,7 @@ class ASICJTAGTAP(Module):
         self.submodules.bypass = dr(1, Constant(0))
         self.submodules.test_control = dr(32)
         self.submodules.mbist_status = dr(32)
+        self.submodules.test_control_status = dr(32)
         # MBIST_CONTROL, ANALOG_TEST and SCAN_CONFIG are not instantiated in
         # this revision.  Their opcodes resolve to BYPASS until a real policy
         # and protocol exist; an empty writable register would advertise a
@@ -296,6 +300,11 @@ class ASICJTAGTAP(Module):
             self.comb += self.mbist_status.capture_value.eq(0)
         else:
             self.comb += self.mbist_status.capture_value.eq(status_word)
+        if transport_status is None:
+            self.comb += self.test_control_status.capture_value.eq(0)
+        else:
+            self.comb += self.test_control_status.capture_value.eq(
+                transport_status)
 
         # One router owns all opcode claims.  The default data path is BYPASS;
         # every registered opcode clears the default and selects its one DR.
@@ -325,6 +334,9 @@ class ASICJTAGTAP(Module):
         self._register_dr(
             (IR_MBIST_STATUS,), self.mbist_status, width=32,
             name="MBIST_STATUS", internal=True)
+        self._register_dr(
+            (IR_TEST_CONTROL_STATUS,), self.test_control_status, width=32,
+            name="TEST_CONTROL_STATUS", internal=True)
         if boundary_register is not None:
             self._register_dr(
                 (IR_EXTEST, IR_SAMPLE_PRELOAD), boundary_register,

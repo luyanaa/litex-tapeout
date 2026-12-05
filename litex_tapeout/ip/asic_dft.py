@@ -209,7 +209,7 @@ class ASICDftEndpoint(Module):
         self.cpu_hold = Signal(name="dft_cpu_hold")
         #: the only reset DFT insertion may connect to the scan chain reset tree
         self.scan_reset = Signal(name="dft_scan_reset")
-        #: one-cycle capture request, synchronised from the scan_capture pad
+        #: ATE-controlled capture window synchronised from the scan_capture pad
         self.capture_request = Signal(name="dft_scan_capture")
         #: test mode after synchronisation, for the MBIST/test-session logic
         self.test_mode_sync = Signal(name="dft_test_mode_sync")
@@ -246,14 +246,13 @@ class ASICDftEndpoint(Module):
             self.cpu_hold.eq(meta["test_mode"]),
         ]
         self.scan_enable_sync = meta["scan_enable"]
-        # The capture pad is a request, not a second clock enable: turn its
-        # synchronised rising edge into one sys-domain cycle so a held tester
-        # input cannot leave the scan clock running through the capture phase.
-        scan_capture_d = Signal(name="dft_scan_capture_d")
-        scan_capture_d.attr.add("keep")
-        self.sync += scan_capture_d.eq(meta["scan_capture"])
-        self.comb += self.capture_request.eq(
-            meta["scan_capture"] & ~scan_capture_d)
+        # Capture is an ATE-controlled level, not a one-cycle sys pulse.
+        # The tester owns scan_clk; it asserts scan_capture while supplying
+        # exactly one complete scan-clock pulse and deasserts it before the
+        # next shift phase.  Generating a 20 ns request in sys and trying to
+        # cover a 40 ns scan clock half-cycle was not a valid physical
+        # contract (it could miss the edge or produce a runt pulse).
+        self.comb += self.capture_request.eq(meta["scan_capture"])
 
     def ports(self):
         """The signals the SoC top level has to expose."""

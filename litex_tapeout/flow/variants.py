@@ -53,7 +53,7 @@ DFT_KEYS = frozenset({
     "DFT_JSON_MAPPING",
     "DFT_MACRO_CUT_LIST",
     "DFT_MACRO_TEST_PORTS",
-    "DFT_MBIST",
+    "meta",
 })
 
 
@@ -123,7 +123,9 @@ def variants(base, contract=None, *, sram_words=1024, mapping_path=None):
         raise DftError(f"difetto_config produced keys this module does not own: {unknown}")
     enabled = dict(base)
     enabled.update(added)
-    enabled["DFT_MBIST"] = _mbist(sram_words, contract)
+    metadata = dict(enabled.get("meta", {}))
+    metadata["mbist"] = _mbist(sram_words, contract)
+    enabled["meta"] = metadata
     on = FlowVariant("dft", True, enabled, DFT_NAME)
 
     # the only difference between the two variants is structural test

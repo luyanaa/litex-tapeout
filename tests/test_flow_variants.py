@@ -106,7 +106,7 @@ def test_analog_pins_can_never_reach_boundary_scan():
 def test_mbist_entry_matches_the_implemented_march_sequence():
     _, on = variants.variants({"DESIGN_NAME": "vexriscv"}, contract((SRAM, SECOND)),
                               mapping_path=Path("m.json"))
-    mbist = on.config["DFT_MBIST"]
+    mbist = on.config["meta"]["mbist"]
     assert mbist["algorithm"] == "march-c-minus"
     assert mbist["words"] == 1024
     assert mbist["operations_per_macro"] == 10_240

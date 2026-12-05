@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from migen import ClockDomain, Constant, Mux, Signal
+from migen import Cat, ClockDomain, Constant, If, Mux, Signal
 from migen.genlib.resetsync import AsyncResetSynchronizer
 from litex import get_data_mod
 from litex.build.generic_platform import Pins, Subsignal
@@ -209,51 +209,84 @@ class VexRiscvSoC(SoCCore):
             ]
             test_session = self.test_mode_sync
         if with_dft:
-            # A JTAG command owns the session while it is active; the pad
-            # request remains the fallback for a die whose firmware never
-            # booted.  The two transports cannot silently overwrite each
-            # other: JTAG mode is selected only when its test_session bit is
-            # set, and the pad request otherwise remains in control.
-            self.comb += [
-                self.test_request.test_mode.eq(
-                    self.pad_test_request.test_mode
-                    | self.jtag_request.test_mode),
-                self.test_request.mode.eq(Mux(
-                    self.jtag_request.test_mode,
-                    self.jtag_request.mode,
-                    self.pad_test_request.mode)),
-                self.test_request.scan_session.eq(
-                    self.pad_test_request.scan_session
-                    | self.jtag_request.scan_session),
-                self.test_request.scan_enable.eq(
-                    self.pad_test_request.scan_enable
-                    | self.jtag_request.scan_enable),
-                self.test_request.scan_reset.eq(
-                    self.pad_test_request.scan_reset
-                    | self.jtag_request.scan_reset),
-                self.test_request.scan_clock_enable.eq(
-                    self.pad_test_request.scan_clock_enable
-                    | self.jtag_request.scan_clock_enable),
-                self.test_request.capture_request.eq(
-                    self.pad_test_request.capture_request
-                    | self.jtag_request.capture_request),
-                self.test_request.mbist_start.eq(
-                    self.pad_test_request.mbist_start
-                    | self.jtag_request.mbist_start),
-                self.test_request.mbist_abort.eq(
-                    self.pad_test_request.mbist_abort
-                    | self.jtag_request.mbist_abort),
-                self.test_request.loader_enable.eq(
-                    self.pad_test_request.loader_enable
-                    | self.jtag_request.loader_enable),
-                self.test_request.analog_enable.eq(
-                    self.pad_test_request.analog_enable
-                    | self.jtag_request.analog_enable),
-                self.test_request.analog_select.eq(Mux(
-                    self.jtag_request.test_mode,
-                    self.jtag_request.analog_select,
-                    self.pad_test_request.analog_select)),
+            # Select one complete transport record at a time.  Field-wise OR
+            # could combine the JTAG mode with a direct-pad SCE or scan
+            # session, which is not a request any real host made.  The owner
+            # is held until the controller has drained its current session;
+            # JTAG wins only when both transports assert at the same time.
+            self.transport_owner = Signal(2, name="test_transport_owner")
+            self.sync += [
+                If(self.transport_owner == 0,
+                   If(self.jtag_request.test_mode,
+                      self.transport_owner.eq(2),
+                      ).Elif(self.pad_test_request.test_mode,
+                            self.transport_owner.eq(1),
+                            ),
+                   ).Else(
+                       If(~self.test_request.test_mode
+                          & ~self.test_mode.owner_active,
+                          self.transport_owner.eq(0),
+                          ),
+                   ),
             ]
+            selected_pad = [
+                self.test_request.test_mode.eq(
+                    self.pad_test_request.test_mode),
+                self.test_request.mode.eq(self.pad_test_request.mode),
+                self.test_request.scan_session.eq(
+                    self.pad_test_request.scan_session),
+                self.test_request.scan_enable.eq(
+                    self.pad_test_request.scan_enable),
+                self.test_request.scan_reset.eq(
+                    self.pad_test_request.scan_reset),
+                self.test_request.scan_clock_enable.eq(
+                    self.pad_test_request.scan_clock_enable),
+                self.test_request.capture_request.eq(
+                    self.pad_test_request.capture_request),
+                self.test_request.mbist_start.eq(
+                    self.pad_test_request.mbist_start),
+                self.test_request.mbist_abort.eq(
+                    self.pad_test_request.mbist_abort),
+                self.test_request.loader_enable.eq(
+                    self.pad_test_request.loader_enable),
+                self.test_request.analog_enable.eq(
+                    self.pad_test_request.analog_enable),
+                self.test_request.analog_select.eq(
+                    self.pad_test_request.analog_select),
+            ]
+            selected_jtag = [
+                self.test_request.test_mode.eq(
+                    self.jtag_request.test_mode),
+                self.test_request.mode.eq(self.jtag_request.mode),
+                self.test_request.scan_session.eq(
+                    self.jtag_request.scan_session),
+                self.test_request.scan_enable.eq(
+                    self.jtag_request.scan_enable),
+                self.test_request.scan_reset.eq(
+                    self.jtag_request.scan_reset),
+                self.test_request.scan_clock_enable.eq(
+                    self.jtag_request.scan_clock_enable),
+                self.test_request.capture_request.eq(
+                    self.jtag_request.capture_request),
+                self.test_request.mbist_start.eq(
+                    self.jtag_request.mbist_start),
+                self.test_request.mbist_abort.eq(
+                    self.jtag_request.mbist_abort),
+                self.test_request.loader_enable.eq(
+                    self.jtag_request.loader_enable),
+                self.test_request.analog_enable.eq(
+                    self.jtag_request.analog_enable),
+                self.test_request.analog_select.eq(
+                    self.jtag_request.analog_select),
+            ]
+            self.comb += If(self.transport_owner == 2,
+                            *selected_jtag,
+                            ).Elif(self.transport_owner == 1,
+                                  *selected_pad,
+                                  ).Else(
+                                      self.test_request.test_mode.eq(0),
+                                      self.test_request.mode.eq(MODE_IDLE),
+                                  )
 
         # Optional ASIC JTAG access.  This is a separate transport from the
         # loader UART: the loader is a pre-boot byte path, while JTAGBone gives
@@ -265,21 +298,40 @@ class VexRiscvSoC(SoCCore):
         # create_jtag_domain=False, so the TAP owns the rising-edge TCK domain
         # and its TRST reset; the PHY keeps its system-side CDC reset.
         if jtag_pads is not None:
+            # Transport status is sampled in the TCK domain: busy and the
+            # rejected sticky bit are TCK state, link_ready is the TCK half of
+            # the reset epoch, and command_sequence_hold is the last accepted
+            # payload sequence.  The system-domain last_accepted_sequence is a
+            # separate acknowledgement record, not a TCK-readable signal.
+            transport_status = Signal(32, name="jtag_transport_status")
             status_cdc = (
                 TestStatusCDC(self.jtag_status_source) if with_dft else None)
             tap = ASICJTAGTAP(
                 jtag_pads, own_jtag_domain=True,
-                status_word=(status_cdc.status_word if with_dft else None))
+                status_word=(status_cdc.status_word if with_dft else None),
+                transport_status=(transport_status if with_dft else None))
             if with_dft:
                 # TEST_CONTROL and MBIST_STATUS are transport registers, not
                 # policy.  Keep the command in the TCK domain and cross one
                 # stable word at a time into the system-domain request record.
                 control_cdc = TestControlCDC(
-                    command=tap.test_control.update_value,
+                    # Update-DR is a synchronous register strobe: update_value
+                    # itself is only updated on the same TCK edge, so sampling
+                    # it in the CDC would see the previous command.  The shift
+                    # register is the stable payload at that edge.
+                    command=tap.test_control.shift_value,
                     strobe=tap.test_control.update,
                     request=self.jtag_request)
                 tap.submodules.test_control_cdc = control_cdc
                 tap.submodules.test_status_cdc = status_cdc
+                self.comb += transport_status.eq(Cat(
+                    control_cdc.busy,
+                    control_cdc.rejected_sticky,
+                    control_cdc.link_ready,
+                    Constant(0, 1),
+                    control_cdc.command_sequence_hold,
+                    Constant(0, 24),
+                ))
                 self.comb += self.test_mode.cpu_hold_request.eq(
                     control_cdc.cpu_hold_request)
             jtag_phy, jtagbone = add_asic_jtagbone(
@@ -326,7 +378,8 @@ class VexRiscvSoC(SoCCore):
                     (self.mbist_ram.busy | self.mbist_rom.busy)
                     if with_mbist else 0),
                 self.test_mode.mbist_done.eq(
-                    (self.mbist_ram.done | self.mbist_rom.done)
+                    (self.mbist_ram.done_sticky
+                     & self.mbist_rom.done_sticky)
                     if with_mbist else 0),
                 self.test_mode.mbist_failed.eq(
                     (self.mbist_ram.failed | self.mbist_rom.failed)

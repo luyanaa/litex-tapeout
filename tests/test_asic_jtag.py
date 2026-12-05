@@ -41,6 +41,7 @@ from litex_tapeout.ip.asic_jtag import (  # noqa: E402
     IR_SAMPLE_PRELOAD,
     IR_SCAN_CONFIG,
     IR_TEST_CONTROL,
+    IR_TEST_CONTROL_STATUS,
     TapInstructionRegister,
     make_idcode,
 )
@@ -137,6 +138,24 @@ def test_tap_elaborates_with_a_real_tck_and_falling_edge_domain():
     assert IR_IDCODE == 1
 
 
+def test_transport_status_is_a_read_only_dr():
+    pads = Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("trst_n", 1),
+        ("tdo", 1), ("tdo_oe", 1),
+    ])
+    status = Signal(32)
+    tap = ASICJTAGTAP(pads, transport_status=status)
+    entry = tap.dr_registry[IR_TEST_CONTROL_STATUS]
+    assert entry["width"] == 32
+    assert entry["endpoint"] is tap.test_control_status
+    out = verilog.convert(
+        tap,
+        ios={pads.tck, pads.tms, pads.tdi, pads.trst_n, pads.tdo, pads.tdo_oe},
+        special_overrides=asic_special_overrides,
+        name="tap_status_probe",
+    )
+    assert "test_control_status_jtagdataregister" in out.main_source
+
 def test_a_nested_tap_shares_the_parent_tck_domain():
     """The TAP must not create a second rising-edge TCK domain when nested.
 
@@ -223,10 +242,10 @@ def test_dr_router_rejects_builtin_and_reserved_opcodes():
     ])
     tap = ASICJTAGTAP(pads)
 
-    for opcode in (IR_IDCODE, IR_TEST_CONTROL, IR_MBIST_STATUS, IR_EXTEST,
-                   IR_SAMPLE_PRELOAD, IR_BYPASS, IR_MBIST_CONTROL,
-                   IR_ANALOG_TEST, IR_SCAN_CONFIG, IR_INTERNAL_SCAN,
-                   IR_DTMCS, IR_DMI):
+    for opcode in (IR_IDCODE, IR_TEST_CONTROL, IR_TEST_CONTROL_STATUS,
+                   IR_MBIST_STATUS, IR_EXTEST, IR_SAMPLE_PRELOAD, IR_BYPASS,
+                   IR_MBIST_CONTROL, IR_ANALOG_TEST, IR_SCAN_CONFIG,
+                   IR_INTERNAL_SCAN, IR_DTMCS, IR_DMI):
         with pytest.raises(ValueError):
             tap.add_endpoint(opcode)
     for opcode in (-1, 0x20, 1 << 8):
@@ -319,7 +338,7 @@ def test_external_endpoints_are_gated_and_dr_select_is_one_hot():
     assert endpoint_a.capture is not None
     assert endpoint_b.capture is not None
     assert tap.dr_selects[0x0a] is not tap.dr_selects[0x0b]
-    assert len(tap.dr_registry) == 5  # IDCODE, TEST_CONTROL, MBIST_STATUS + two
+    assert len(tap.dr_registry) == 6  # IDCODE, TEST_CONTROL, MBIST_STATUS, TEST_CONTROL_STATUS + two
 
     source = _convert_tap(tap, pads, "endpoint_probe")
     # The router itself qualifies the endpoint strobes; a caller cannot forget
