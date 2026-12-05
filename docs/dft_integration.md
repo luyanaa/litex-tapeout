@@ -2545,12 +2545,13 @@ payload, not a per-bit 2FF on a changing bus:
 * `sys` synchronises the request, captures the held word only after the
   synchroniser has settled, applies it, and toggles the acknowledge.
 * A second command while `busy` is high is rejected; the previous payload is
-  not overwritten.
+  not overwritten.  The exception is the bit-16 cancel word, which is allowed
+  to replace the busy payload and then tears down the accepted request.
 * Status uses `status_current`, `status_inflight` and `inflight_valid`: a new
   snapshot starts only when the mailbox is idle, and a value changed during
   the transfer remains current for the next snapshot instead of competing with
-  the pending bit.  The TCK-side `busy`, `rejected_sticky` and `link_ready`, plus
-  the accepted payload sequence, are mapped into the read-only
+  the pending bit.  The TCK-side `busy`, `rejected_sticky`, `link_ready`,
+  `cancel_sticky` and the accepted payload sequence are mapped into the read-only
   `TEST_CONTROL_STATUS` data register (opcode `0x13`).
 * Each side exports a link epoch (`link_ready` in TCK, `link_up` in SYS).  A
   SYS link loss clears the entire request and re-baselines the acknowledge to
@@ -2570,8 +2571,9 @@ session, bit 4 MBIST plus one start pulse, bit 5 analog, bit 6 loader, bit 7
 sticky clear, bit 13 ATE-controlled scan capture level, bit 16 cancel, bits 11:8
 analog select, and bits 15, 14 and 12 reserved for scan target/bank.  With bit 3 set and bit 13
 set, SCE and the chain shift enable are low while the capture request is an
-ATE-controlled level; the tester supplies one complete scan clock pulse and
-then drops bit 13.  This is not an IEEE-mandated register layout.
+ATE-controlled level; with the SoC capture sequencer enabled, the tester only
+holds that level and the SYS sequencer emits one gated scan rising edge.  This
+is not an IEEE-mandated register layout.
 
 `TestModeController.cpu_hold_request` is separate from `test_mode`; bit 2 can
 hold the CPU without claiming a scan or MBIST owner.  In the SoC, the pad request and the JTAG request are not combined field by field.  A registered `test_transport_owner` selects one complete `TestRequest`
