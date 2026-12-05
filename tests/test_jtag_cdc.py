@@ -301,7 +301,9 @@ def test_status_is_a_held_snapshot_in_the_tck_domain():
         yield from _settle(30)
         assert (yield dut.stat.status_word) == 0xabcd
 
-    run_simulation(dut, bench(), clocks={"sys": 10, "jtag": 10})
+    # The status mailbox has to work when the two clocks are unrelated, not
+    # only when sys and jtag happen to have the same period.
+    run_simulation(dut, bench(), clocks={"sys": 10, "jtag": 21})
 
 
 def test_a_status_change_during_a_transfer_is_sent_after_the_ack():
