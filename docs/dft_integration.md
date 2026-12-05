@@ -2330,35 +2330,25 @@ does not prove the cell is mapped.  Even with the ICG, the tester must change
 `scan_clock_enable` while `CLK` is low — the cell removes the combinational glitch, not
 the enable's setup requirement.
 
-### 23.5 Soft TAP: reuse `JTAGTAPFSM`, do not write a second TAP
+### 23.5 ASIC TAP: reuse `JTAGTAPFSM`, add `ASICJTAGTAP`
 
-The right shape is:
+The TAP is not a second state machine.  `litex_tapeout.ip.asic_jtag.ASICJTAGTAP`
+wraps LiteX's `JTAGTAPFSM` in a real TCK domain and adds the register behaviour the
+state machine does not provide:
 
-```
-tck/tms/tdi/trst pads
-        |
-  cd_jtag + AsyncResetSynchronizer
-        |
-  LiteX JTAGTAPFSM  (CAPTURE/SHIFT/UPDATE_IR/DR)
-        |
-  JtagInstructionRegister (4-bit, reset=IDCODE)
-        |
-  JtagDRRouter -> control DR / status DR / bypass
-        |
-  request/status CDC (async FIFO or toggle+ack)
-        |
-  TestModeController (sys domain)
-```
+* Capture-IR loads the required `...01` pattern; the IR shift register and the
+  active instruction are separate, so a Shift-IR value cannot select a DR or test
+  mode before Update-IR.
+* Update-IR commits the active instruction on the falling TCK edge.
+* IDCODE, BYPASS and the project's DR placeholders are selected by the active
+  instruction; unknown or unimplemented instructions fall back to BYPASS.
+* TDO and TDO output-enable are registered on the falling TCK edge.  TRST is an
+  asynchronous reset synchronised into both the rising and falling TCK domains.
 
-`JTAGTAPFSM` already provides the 16-state TAP and the capture/shift/update strokes; what
-is missing is a thin `SoftTAP` wrapper that supplies the TCK domain, TRST reset, the TDO
-mux (`SHIFT_IR` selects IR TDO, `SHIFT_DR` selects the router) and the pads.  Do not
-instantiate `JTAGPHY`: it expects a vendor BSCAN primitive, while this ASIC has only
-plain pins.
-
-The TAP must reset asynchronous to TCK (`AsyncResetSynchronizer` on `~trst`), and all
-IR/DR registers must be renamed into `cd_jtag`.  The controller remains in `sys`; JTAG
-must not drive its request record directly.
+`ASICJTAGEndpoint` presents the same `tck/tdi/tdo/reset/capture/shift/update` view
+that `JTAGPHY` receives from an FPGA BSCAN primitive.  `add_asic_jtagbone()` is
+the SoC-side opt-in adapter; it does not guess an FPGA device or inspect
+`platform.jtag_support`.
 
 ### 23.6 Multi-bit request CDC: hold, handshake, then apply
 
@@ -2400,3 +2390,67 @@ host shifts.
 * The soft TAP and request CDC are specified here, not instantiated in the SoC.  They
   need their own pad list, TCK-domain reset test and a host-side protocol test before they
   can be called manufacturing test access.
+
+## 24. ASIC JTAG TAP implementation status
+
+This round adds `litex_tapeout/ip/asic_jtag.py` and `tests/test_asic_jtag.py`.
+The module is deliberately separate from `test_access.py`'s policy controller:
+
+| Layer | Owner | Status |
+|---|---|---|
+| Pad PHY | IHP/PDK adapter | not implemented; TDO/TDO_OE are explicit pads |
+| TAP | `ASICJTAGTAP` + `JTAGTAPFSM` | implemented in RTL |
+| IR/DR router | active IR + `dr_tdo` mux | implemented; DR placeholders not yet connected to policy |
+| Stream PHY | LiteX `JTAGPHY` | endpoint adapter exists; no SoC pads yet |
+| Wishbone bridge | LiteX `UARTBone` | `add_asic_jtagbone()` API exists; not instantiated |
+| DFT policy | `TestModeController` | already implemented; TAP not yet driving it |
+
+### 24.1 Instruction map and register behaviour
+
+The initial IR is 5 bits, with the map recorded in `asic_jtag.py`:
+`0x00 EXTEST`, `0x01 IDCODE`, `0x02 LITEX_STREAM`, `0x03 TEST_CONTROL`,
+`0x04 SAMPLE/PRELOAD`, `0x05 INTERNAL_SCAN`, `0x06 MBIST_CONTROL`,
+`0x07 MBIST_STATUS`, `0x08 ANALOG_TEST`, `0x09 SCAN_CONFIG`, `0x10 DTMCS`,
+`0x11 DMI`, `0x1f BYPASS`.  The RISC-V DTM codes are reserved for future use;
+this does **not** claim compliance with the RISC-V JTAG DTM specification.
+
+IDCODE is parameterised with `make_idcode()`; the default is the test value `1`,
+not an IHP or other vendor JEDEC ID.  EXTEST/SAMPLE currently select BYPASS because
+there is no pad-level boundary-scan register; a real boundary path needs boundary
+cells, direction/safe-state control and a BSDL file.
+
+### 24.2 Shift orientation and a real bug
+
+The TAP exposed a bug in the existing `JtagDataRegister`: it shifted TDI into bit 0,
+so a captured value left TDO as only its first bit followed by the newly entered
+TDI (an IDCODE read returned `0x00000001`, not the captured IDCODE).  The register
+now shifts TDI into the most-significant end (`shift_reg[1:] + tdi`), so the captured
+LSB leaves first and a 32-bit IDCODE scan is correct.  `JtagInstructionRegister` and
+`TapInstructionRegister` use the same orientation.  Existing JTAG router tests were
+updated to the corrected values (`0xA5` shifted with TDI=1 becomes `0xD2`).
+
+### 24.3 Clock domains and physical-design caveats
+
+`ASICJTAGTAP` creates `cd_jtag` (rising TCK) and `cd_jtag_neg` (falling TCK); both
+have independent `AsyncResetSynchronizer` instances.  The negative domain is a real
+clock, not a combinational inverter, and must enter CTS/STA.  A manual Icarus
+testbench read the 32-bit IDCODE correctly and checked TDO_OE during Shift-DR.
+
+`ASICJTAGEndpoint` is the intended `JTAGPHY` interface.  However, LiteX `JTAGPHY`
+currently creates its own `cd_jtag` even when given a custom endpoint.  That means
+`add_asic_jtagbone()` would create two same-source TCK domains; this is functionally
+workable but not acceptable as a final clock-tree/STA structure.  The next change
+must either share the TAP's TCK domain with `JTAGPHY` (small local adapter) or
+explicitly constrain and merge the two nets before PnR.  Do not describe the current
+adapter as fully wired until that is resolved.
+
+### 24.4 Still open
+
+* No SoC JTAG pads or `add_asic_jtagbone()` call in `examples/gen_vexriscv_soc.py`;
+  the TCK/sys/BIST clock relationship is not yet constrained in the generated SDC.
+* `TEST_CONTROL`/`MBIST_STATUS`/`SCAN_CONFIG` DR placeholders are not connected to
+  `TestModeController`; the request/acknowledge CDC from §23.6 is not implemented.
+* No multi-chain JTAG-to-parallel scan gearbox; the 4-chain plan remains a design
+  target, not RTL.
+* No TCK-stop test, TAP-state random test, Pause/Resume test or boundary-scan test in
+  the repository.  The manual IDCODE bench is not a substitute for those.

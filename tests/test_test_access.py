@@ -286,13 +286,13 @@ def test_jtag_router_captures_shifts_and_updates_the_selected_dr():
         yield
         yield dut.router.shift.eq(0)
         yield
-        assert (yield dut.reg.shift_value) == 0x4B  # (0xA5 << 1 | 1) & 0xff
+        assert (yield dut.reg.shift_value) == 0xD2  # 0xA5 >> 1 with TDI at bit 7
 
         yield dut.router.update.eq(1)
         yield
         yield dut.router.update.eq(0)
         yield
-        assert (yield dut.reg.update_value) == 0x4B
+        assert (yield dut.reg.update_value) == 0xD2
 
         # An unknown instruction falls back to bypass: TDI on TDO and no
         # update pulse to the selected DR.
@@ -318,8 +318,8 @@ def test_instruction_register_shifts_lsb_first_and_only_updates_on_update():
         yield
         yield
         # The IR reset value is 1 (IDCODE), so the first bit sent after reset
-        # is the reset LSB; the sequence 1,0,1,0 becomes 0b1010.
-        assert (yield dut.instruction) == 0b1010
+        # is the reset LSB; the LSB-first sequence 1,0,1,0 becomes 0b0101.
+        assert (yield dut.instruction) == 0b0101
         yield dut.update.eq(0)
         yield
 
@@ -329,7 +329,7 @@ def test_instruction_register_shifts_lsb_first_and_only_updates_on_update():
         yield
         yield dut.shift.eq(0)
         yield
-        assert (yield dut.instruction) == 0b1010
+        assert (yield dut.instruction) == 0b0101
         yield dut.reset.eq(1)
         yield
         yield

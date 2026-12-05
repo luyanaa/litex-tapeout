@@ -22,6 +22,27 @@ the scan path look like functional logic to synthesis.
 
 from migen import Module, Signal
 
+from litex_tapeout.ip.asic_jtag import (
+    ASICJTAGEndpoint,
+    ASICJTAGTAP,
+    IR_ANALOG_TEST,
+    IR_BYPASS,
+    IR_DMI,
+    IR_DTMCS,
+    IR_EXTEST,
+    IR_IDCODE,
+    IR_INTERNAL_SCAN,
+    IR_LITEX_STREAM,
+    IR_MBIST_CONTROL,
+    IR_MBIST_STATUS,
+    IR_SAMPLE_PRELOAD,
+    IR_SCAN_CONFIG,
+    IR_TEST_CONTROL,
+    IR_WIDTH,
+    TapInstructionRegister,
+    add_asic_jtagbone,
+    make_idcode,
+)
 from litex_tapeout.ip.test_access import (
     JtagDRRouter,
     JtagDataRegister,
@@ -41,6 +62,22 @@ from litex_tapeout.ip.test_access import (
 
 __all__ = [
     "ASICDftEndpoint",
+    "ASICJTAGEndpoint",
+    "ASICJTAGTAP",
+    "IR_ANALOG_TEST",
+    "IR_BYPASS",
+    "IR_DMI",
+    "IR_DTMCS",
+    "IR_EXTEST",
+    "IR_IDCODE",
+    "IR_INTERNAL_SCAN",
+    "IR_LITEX_STREAM",
+    "IR_MBIST_CONTROL",
+    "IR_MBIST_STATUS",
+    "IR_SAMPLE_PRELOAD",
+    "IR_SCAN_CONFIG",
+    "IR_TEST_CONTROL",
+    "IR_WIDTH",
     "BudgetError",
     "JtagDRRouter",
     "JtagDataRegister",

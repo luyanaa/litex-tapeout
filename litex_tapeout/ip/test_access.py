@@ -433,7 +433,8 @@ class JtagDataRegister(Module):
 
     The TAP state machine owns those three strokes; this module only implements
     the register protocol.  ``capture_value`` is sampled on ``capture``,
-    ``tdi`` enters at the LSB on ``shift`` and ``update_value`` is latched on
+    ``tdi`` enters at the most-significant end on ``shift`` so the captured
+    LSB leaves TDO first; ``update_value`` is latched on
     ``update``.  TDO is the current LSB, which is the value the TAP presents on
     the falling edge after the shift.
     """
@@ -455,11 +456,17 @@ class JtagDataRegister(Module):
             self.tdo.eq(shift_reg[0]),
             self.shift_value.eq(shift_reg),
         ]
+        shift_next = (self.tdi if width == 1
+                      else Cat(shift_reg[1:], self.tdi))
         self.sync += [
             If(self.capture,
                shift_reg.eq(self.capture_value),
                ).Elif(self.shift,
-                     shift_reg.eq(Cat(self.tdi, shift_reg)[:width]),
+                     # TDI enters at the most-significant end so the LSB
+                     # captured first leaves TDO first (IEEE 1149.1 scan
+                     # order).  Putting TDI at bit 0 would make TDO repeat
+                     # only the newly shifted bit.
+                     shift_reg.eq(shift_next),
                      ).Elif(self.update,
                            self.update_value.eq(shift_reg),
                            ),
@@ -490,7 +497,11 @@ class JtagInstructionRegister(Module):
                shift_reg.eq(reset_value),
                self.instruction.eq(reset_value),
                ).Elif(self.shift,
-                     shift_reg.eq(Cat(self.tdi, shift_reg)[:width]),
+                     # TDI enters at the most-significant end so the LSB
+                     # captured first leaves TDO first (IEEE 1149.1 scan
+                     # order).  Putting TDI at bit 0 would make TDO repeat
+                     # only the newly shifted bit.
+                     shift_reg.eq(Cat(shift_reg[1:], self.tdi)),
                      ).Elif(self.update,
                            self.instruction.eq(shift_reg),
                            ),
