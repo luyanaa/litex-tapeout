@@ -2622,3 +2622,107 @@ domain.  MBIST abort/stop remains a `TEST_CONTROL`/policy action.
   target, not RTL.
 * No TCK-stop test, TAP-state random test, Pause/Resume test or boundary-scan test in
   the repository.  The manual IDCODE bench is not a substitute for those.
+
+## 25. Pad ring、chip wrapper 与 DFT 参数：一份 contract 生成三份产物
+
+上一轮 `chip_top.v` / `pad_ring` / `chip_top.sdc` 是三份手写文件，描述同一批
+pad cell，于是漂移：placement 里有 wrapper 没例化的 supply pad，SDC 把所有端口
+都参考 SYS clock。现在三者都由 `flow/ihp130/vexriscv_chip/pad_contract.yaml`
+生成（`litex_tapeout/flow/chip_contract.py` + `scripts/gen_chip_wrapper.py`），
+`tests/test_chip_wrapper.py` 证明 checked-in 文件可复现。
+
+### 25.1 `/tmp` 预检发现的三个硬 blocker
+
+`scripts/check_pad_ring.py` 用真实 IO LEF（`sg13cmos5l_ioSite` = 1.0 × 180 µm、
+所有 `IOPad*` = 80 × 180 µm、`PAD_EDGE_SPACING` = 140）复现 LibreLane
+`pad_cfg.tcl` 的放置算术，并检查每个 IO cell 的四个 supply 引脚：
+
+1. **几何**：`PAD_SOUTH` 原来 6 个 pad，corner spacing 97.5 µm 不是 1.0 µm site
+   的整数倍，`pad_cfg.tcl` 会 `exit 1`。把 `mbist_start_pad` 从 south 移到
+   north 后，south/north 各 5 个 pad，corner = 128.000 µm，四条边全部通过。
+2. **supply 引脚**：`sg13cmos5l_IOPad{In,Out4mA,TriOut4mA}` 与
+   `IOPad{Vdd,Vss,IOVdd,IOVss}` 都带 `vdd/vss/iovdd/iovss` 四个 inout 引脚，
+   原来一个都没绑。`pad_cfg.tcl` 末尾用 `connect_by_abutment` 连 ring 信号，
+   supply 引脚在网表里没有 net 就无从连接。现在 wrapper 显式绑定
+   `VDD/VSS/IOVDD/IOVSS`。
+3. **TDO 三态极性**：对 LEF + Verilog 核实
+   `assign pad = (c2p_en) ? c2p : 1'bz`，`c2p_en` 高有效，现有
+   `.c2p_en(sig_jtag_tdo_oe)` 正确。
+
+`IOVDD/IOVSS` 故意不进 `VDD_NETS`/`GND_NETS`：core ring 不能短到 3.3 V IO 轨。
+IO 轨怎么供电、怎么隔离、ESD clamp 怎么接，仍然没有经过真实 PnR + LVS。
+
+### 25.2 `attr_translate` 让所有 `keep` / `async_reg` 静默消失
+
+LiteX 的 Verilog writer 用 `attr_translate.get(name)` 解析字符串属性，**取不到
+就静默丢弃**；`GenericToolchain` 声明了表却从不传给 `get_verilog`。结果是仓库里
+每一处 `signal.attr.add("keep")` 和 `attr.add("async_reg")` 都没有进生成的
+RTL。修法是在 `ASICPlatform.get_verilog()` 里 `kwargs.setdefault(
+"attr_translate", ASIC_ATTR_TRANSLATE)`。修复前 `vexriscv.v` 里只有 2 处
+`keep`（来自手写的 `litex_tapeout_reset_sync` 字符串），修复后 77 处。
+
+这不是装饰性问题：它直接导致下面 25.3 和 25.4 两个约束失效。
+
+### 25.3 `DFT_SCAN_ENABLE_PATTERN` 现在绑定 owner-qualified SCE
+
+pad 上的 `scan_enable` 经 2-FF 同步后由 `TestModeController` 的 ownership FSM
+门控，owner-qualified 网名是 `test_mode_scan_enable`。把它绑到 pad 信号等于允许
+chain 在没有 scan owner 时移位。
+
+实测：修复 25.2 之前，`test_mode_scan_enable` 在 yosys 综合 + `opt_clean -purge`
+之后**完全消失**（`assign` 别名被删），`DFT_SCAN_ENABLE_PATTERN` 解析不到任何
+东西；修复之后它在 mapped netlist 里存在。`dft_run.netlist_bindings()` 会对着
+真正交给 Difetto 的网表复查这一点，`dft_run.contract()` 默认
+`scan_enable_wire=OWNER_QUALIFIED_SCAN_ENABLE`，规则 DFT-015 记录绑的是哪一个。
+
+`DFT_TOP_MODULE` 也进了 contract（规则 DFT-016），但**默认不发射**：chip flow
+保持 `meta.flow: Chip`，scan insertion 只在 core 级（DifettoPNR）做，chip 消费
+scan-inserted 的 core 网表，pad cell 上不做 scan——它们没有逻辑可扫。
+`harden.py` 在拿不到 scan-inserted core 时直接拒绝运行 chip flow。
+
+### 25.4 inverted-TCK generated clock 之前绑到了空网
+
+`vexriscv.sdc` 里的
+`create_generated_clock -name jtag_neg ... [get_nets {jtag_neg_clk}]`：综合把
+反相器输出网改名后，这条约束解析不到对象，STA 只报 warning，TDO 输出路径等于
+没有约束。给 `cd_jtag_neg.clk`（和 `cd_jtag.clk`）加 `keep` 之后网名活下来了。
+
+新增 `litex_tapeout/flow/sdc_bindings.py`：把 SDC 里每个 `get_ports/nets/pins/
+clocks/cells` 引用对着网表解析，绑不到东西就报出来。
+`tests/test_sdc_bindings.py` 里有一个用旧网表（`synth2`）和修好的网表
+（`synth3`）对照的用例，前者报出问题、后者不报。
+
+### 25.5 本轮 `/tmp` 实验实际跑到了哪一步
+
+本机没有 `nix` / `nix-shell` / `openroad` / `librelane`，所以**真实 LibreLane PnR
+没有运行**。能做并且做了的：
+
+* yosys 0.52 把 DFT SoC 综合到 IHP stdcell（typ_1p20V_25C）：15 975 cells、
+  3 465 个 `dfrbpq_1`、2 个 SRAM macro，chip area 297 703 µm²。
+* `chip_top.v` + 真实 IO 库 + 真实 stdcell liberty + mapped core 一起
+  `hierarchy -top chip_top -check`：零错误零警告；四个 supply pad cell
+  （`IOPadVdd/Vss/IOVdd/IOVss`）在 elaborated netlist 里确实带着四个 supply 连接。
+* 生成的 `chip_top.sdc` 对着这份 chip 网表：`get_pins {clk_pad/p2c}` 等四个时钟
+  引脚、16 个端口、4 个 clock 全部解析成功。
+
+**没有做、也做不了的**：OpenSTA 2.0.17（本机版本）不认
+`set_max_delay -datapath_only` 和 `set_bus_skew`，也不认带 escaped identifier
+位选的 `assign` 语句，所以 mapped-netlist 多模式 STA 这一轮**没有产出可信数字**。
+用可解析的约束子集跑出来的 WNS −50.4 ns / TNS −5692 ns 不是 signoff 数字，
+它只是把 `sys`↔`bist` 的 CDC 路径当同步路径时序的产物。真实多模式 STA 仍需
+LibreLane 自带的 OpenSTA。
+
+### 25.6 仍然 open
+
+* 真实 LibreLane PnR、CTS、mapped-netlist 多模式 STA、LEC/formal、ATPG/PPA、
+  at-speed capture 全都没跑。
+* pad ring 供电架构（core ring 连哪些 pad、IO 轨隔离、ESD clamp、bond map、
+  package、pad LVS）没有经过验证。
+* `ScanClockControl(use_icg=True)` 没有启用，`sg13cmos5l_slgcp_1` 的
+  `dont_touch` 保留也没有证明。
+* 真实 TDI/TMS 端到端 TAP fixture 仍缺；status epoch 的 "TRST 后强制重发" 仍缺
+  时钟停止 / 任意相位 / 任意事务阶段独立 reset 的测试。
+* session owner 与 operation owner 的分离仍未建模（现在靠 `request.mode` 变化
+  触发 DRAIN）。
+* `MBIST_CONTROL` / `ANALOG_TEST` / `SCAN_CONFIG` / `INTERNAL_SCAN` / `DTMCS` /
+  `DMI` 仍未实例化，resolve 到 BYPASS。

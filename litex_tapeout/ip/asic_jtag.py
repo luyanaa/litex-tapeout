@@ -240,9 +240,16 @@ class ASICJTAGTAP(Module):
         self.own_jtag_domain = own_jtag_domain
         self.clock_domains.cd_jtag_neg = ClockDomain("jtag_neg")
         self.comb += ClockSignal("jtag_neg").eq(~self.tck)
+        # The SDC constrains the falling-edge domain with an inverted generated
+        # clock against ``[get_nets {jtag_neg_clk}]``.  Synthesis is free to
+        # rename the inverter's output net, and it does: without ``keep`` the
+        # constraint resolved to nothing and the TDO output path was silently
+        # unconstrained.  The same applies to the rising-edge alias.
+        self.cd_jtag_neg.clk.attr.add("keep")
         if own_jtag_domain:
             self.clock_domains.cd_jtag = ClockDomain("jtag")
             self.comb += ClockSignal("jtag").eq(self.tck)
+            self.cd_jtag.clk.attr.add("keep")
             self.specials += AsyncResetSynchronizer(
                 self.cd_jtag, ~self.trst_n)
         self.specials += AsyncResetSynchronizer(

@@ -95,6 +95,8 @@ DEFAULT_RULES = {
     "DFT-012": "every fault exclusion has a stated reason",
     "DFT-013": "test-mode switching power",
     "DFT-014": "debug and test access lifecycle permissions",
+    "DFT-015": "scan enable is bound to the owner-qualified net, not the pad signal",
+    "DFT-016": "scan insertion is confined to the DFT top module",
 }
 
 
@@ -148,9 +150,16 @@ class DftContract:
     #: Whether the pinned LibreLane plugin hands ``DFT_MACRO_CUT_LIST`` on to
     #: ``sdff_cut -macro``.  ``None`` means the checkout was not inspected.
     macro_cut_supported: bool | None = None
+    #: The net the scan chain's shift enable must actually be.  ``None`` falls
+    #: back to the top-level ``scan_enable`` port, which is only correct when
+    #: nothing gates it -- see :func:`dft_contract`.
+    scan_enable_wire: str | None = None
+    #: The module scan insertion is confined to.  ``None`` means the whole
+    #: design, which at chip level would put boundary scan registers on pads.
+    top_module: str | None = None
 
-    def to_config(self):
-        return difetto_config(self)
+    def to_config(self, mapping_path=None):
+        return difetto_config(self, mapping_path)
 
     def report(self):
         return {
@@ -161,6 +170,8 @@ class DftContract:
             "macro_cut_list": list(self.macro_cut_list),
             "blockers": list(self.blockers),
             "macro_cut_supported": self.macro_cut_supported,
+            "scan_enable_wire": self.scan_enable_wire or self.scan_pins.get("enable"),
+            "top_module": self.top_module,
             "rules": {rule.id: {"status": rule.status, "detail": rule.detail}
                       for rule in self.rules.values()},
         }
@@ -246,8 +257,18 @@ def _pin_name(pin):
 def dft_contract(instances, library_cells, library, *, test_mode_pin="test_mode",
                  scan_in="scan_in", scan_out="scan_out", scan_enable="scan_enable",
                  scan_clock="scan_clk", control_pins=(), reset_pins=(), clock_pins=(),
-                 macro_cut_supported=_AUTO_DETECT):
-    """Derive the DFT contract from the macro instances the flow already has."""
+                 macro_cut_supported=_AUTO_DETECT, scan_enable_wire=None,
+                 top_module=None):
+    """Derive the DFT contract from the macro instances the flow already has.
+
+    ``scan_enable_wire`` is the net the scan cells' shift enable must be bound
+    to.  It defaults to the ``scan_enable`` port, and that default is only right
+    when the port *is* the enable -- in this design it is not: the pad signal is
+    synchronised and then gated by ``TestModeController`` so that a scan session
+    can only shift while scan ownership is held.  Binding Difetto to the pad
+    signal would let the chain shift with no owner, so a caller that has an
+    owner-qualified net must pass it and the contract records which one was used.
+    """
     mapping = scan_mapping(library_cells, library)
     excluded = []
     cut_list = []
@@ -301,6 +322,23 @@ def dft_contract(instances, library_cells, library, *, test_mode_pin="test_mode"
                 rule, "unproven",
                 f"{len(excluded)} port(s) are excluded from boundary scan: "
                 f"{excluded}")
+        elif rule == "DFT-015":
+            bound = scan_enable_wire or scan_enable
+            if scan_enable_wire and scan_enable_wire != scan_enable:
+                detail = (f"scan enable is bound to {scan_enable_wire!r}, which is "
+                          f"owner-qualified; the pad signal {scan_enable!r} is not "
+                          f"used as the shift enable")
+            else:
+                detail = (f"scan enable is bound to the pad signal {scan_enable!r}; "
+                          f"no owner-qualified net was supplied, so a scan session "
+                          f"cannot be gated by the test-mode controller")
+            rules[rule] = RuleResult(rule, "unproven", detail)
+        elif rule == "DFT-016":
+            detail = (f"scan insertion is confined to {top_module!r}"
+                      if top_module else
+                      f"scan insertion runs on the whole design; at chip level that "
+                      f"would put boundary scan registers on the pad ring")
+            rules[rule] = RuleResult(rule, "unproven", detail)
         else:
             rules[rule] = RuleResult(rule, "unproven", description)
 
@@ -318,7 +356,9 @@ def dft_contract(instances, library_cells, library, *, test_mode_pin="test_mode"
                        test_mode_pin=test_mode_pin,
                        scan_pins={"in": scan_in, "out": scan_out, "enable": scan_enable, "clock": scan_clock},
                        rules=rules, blockers=blockers,
-                       macro_cut_supported=supported)
+                       macro_cut_supported=supported,
+                       scan_enable_wire=scan_enable_wire,
+                       top_module=top_module)
 
 
 def macro_cut_arguments(contract):
@@ -360,15 +400,25 @@ def difetto_config(contract, mapping_path=None):
     written out and referenced.  Without a path the key is omitted rather than
     fabricated -- LibreLane rejects configuration keys the plugin does not
     declare, and a made-up key would fail the flow instead of this contract.
+
+    ``DFT_SCAN_ENABLE_PATTERN`` comes from ``contract.scan_enable_wire`` when the
+    caller supplied an owner-qualified net, so the chain cannot be made to shift
+    by wiggling a pad while the test-mode controller has granted nothing.
+    ``DFT_TOP_MODULE`` confines scan insertion to one module; without it the
+    chip-level flow would try to scan the pad cells.
     """
     # ``DFT_MACRO_CUT_LIST`` is a plain list of instance names because that is
     # what ``sdff_cut -macro`` consumes and what a LibreLane ``Variable`` list
     # can validate; the richer per-macro view travels in DFT_MACRO_TEST_PORTS.
     config = {
         "DFT_BSCAN_EXCLUDE_IO": list(contract.excluded_io),
-        "DFT_SCAN_ENABLE_PATTERN": contract.scan_pins.get("enable"),
+        "DFT_SCAN_ENABLE_PATTERN": (contract.scan_enable_wire
+                                    or contract.scan_pins.get("enable")),
         "DFT_SCAN_IN_PATTERN": contract.scan_pins.get("in"),
         "DFT_SCAN_OUT_PATTERN": contract.scan_pins.get("out"),
+        "DFT_TEST_MODE_WIRE": contract.test_mode_pin,
+        "DFT_TEST_CLOCK_WIRE": contract.scan_pins.get("clock"),
+        "DFT_TOP_MODULE": contract.top_module,
         "DFT_JSON_MAPPING": (str(mapping_path) if mapping_path is not None else None),
         "DFT_MACRO_CUT_LIST": [entry.get("instance") if isinstance(entry, dict)
                                else entry

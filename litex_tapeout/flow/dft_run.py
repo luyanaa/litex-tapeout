@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -41,6 +42,7 @@ __all__ = [
     "sram_instances",
     "library_cells",
     "contract",
+    "netlist_bindings",
     "prepare",
     "capabilities",
     "shell_command",
@@ -77,6 +79,19 @@ POWER_PINS = {"VDD!": "supply", "VDDARRAY!": "supply", "VSS!": "ground"}
 
 #: The macro's own test access port, as named by IHP.
 TEST_PIN_PREFIX = "A_BIST_"
+
+#: The net ``TestModeController`` drives once a scan session is owned.  Difetto
+#: needs a *net* name, and the pad signal is not the right one: ``scan_enable``
+#: reaches the core through a 2-FF synchroniser and is then gated by the
+#: ownership FSM, so binding the chain to the pad would let it shift with no
+#: owner.  The name is verified against the generated netlist by
+#: :func:`netlist_bindings` rather than trusted.
+OWNER_QUALIFIED_SCAN_ENABLE = "test_mode_scan_enable"
+
+#: The module scan insertion is confined to at chip level.  Without
+#: ``DFT_TOP_MODULE`` the chip flow would try to put boundary scan registers on
+#: the pad cells, which have no logic to scan.
+CHIP_DFT_TOP_MODULE = "vexriscv"
 
 
 @dataclass(frozen=True)
@@ -151,6 +166,14 @@ def library_cells(process=DEFAULT_PROCESS, root=None):
 
 
 def contract(instances=None, process=DEFAULT_PROCESS, root=None, **kwargs):
+    """The DFT contract, with the scan enable bound to the owner-qualified net.
+
+    ``scan_enable_wire`` defaults to :data:`OWNER_QUALIFIED_SCAN_ENABLE`; pass
+    ``scan_enable_wire=None`` explicitly (via ``scan_enable_wire="scan_enable"``)
+    only for a design where the pad signal really is the shift enable.
+    """
+
+    kwargs.setdefault("scan_enable_wire", OWNER_QUALIFIED_SCAN_ENABLE)
     return dft.dft_contract(
         sram_instances() if instances is None else instances,
         library_cells(process, root), STDCELL_LIBRARY,
@@ -162,6 +185,60 @@ def contract(instances=None, process=DEFAULT_PROCESS, root=None, **kwargs):
             "scan_capture", "mbist_start", "jtag_tms", "jtag_tdi", "jtag_tdo",
             "serial_loader_rx", "serial_loader_tx")),
         **kwargs)
+
+
+def netlist_bindings(netlist, module="vexriscv",
+                     scan_enable_wire=OWNER_QUALIFIED_SCAN_ENABLE,
+                     pad_signal="scan_enable"):
+    """Check that the net Difetto will bind to really is the owner-qualified one.
+
+    Returns ``{"problems": [...], "nets": {...}}``.  An empty ``problems`` list
+    means the net exists in ``module``, is driven by something other than the
+    pad port, and the pad port is not shorted to it.  A synthesised netlist can
+    rename or merge the net, so this is re-run against whatever netlist the flow
+    actually hands to Difetto rather than against the RTL alone.
+    """
+
+    text = Path(netlist).read_text(encoding="utf-8", errors="replace")
+    body = _module_body(text, module)
+    problems = []
+    if body is None:
+        return {"problems": [f"module {module!r} is not in {netlist}"], "nets": {}}
+
+    declared = set(re.findall(r"^\s*(?:wire|reg)\s+(?:\[[^\]]*\]\s*)?"
+                              r"([A-Za-z_]\w*)\s*;", body, re.M))
+    ports = set(re.findall(r"^\s*(?:input|output|inout)\s+(?:wire\s+)?"
+                           r"(?:\[[^\]]*\]\s*)?([A-Za-z_]\w*)", body, re.M))
+    if scan_enable_wire not in declared and scan_enable_wire not in ports:
+        problems.append(
+            f"{scan_enable_wire!r} is not a net in {module}; synthesis renamed "
+            f"or removed it, so DFT_SCAN_ENABLE_PATTERN would not resolve")
+    if pad_signal not in ports:
+        problems.append(f"{pad_signal!r} is not a port of {module}")
+
+    # the owner-qualified net must be a *separate* net from the pad signal
+    direct = re.search(
+        rf"assign\s+{re.escape(scan_enable_wire)}\s*=\s*"
+        rf"(?:\{{[^}}]*\}}\s*)?{re.escape(pad_signal)}\s*;", body)
+    if direct:
+        problems.append(
+            f"{scan_enable_wire!r} is a direct alias of the pad signal "
+            f"{pad_signal!r}; the ownership gate is not in the path")
+    return {
+        "problems": problems,
+        "nets": {
+            "scan_enable_wire": scan_enable_wire,
+            "declared": scan_enable_wire in declared,
+            "port": scan_enable_wire in ports,
+            "pad_signal": pad_signal,
+        },
+    }
+
+
+def _module_body(text, module):
+    match = re.search(rf"^\s*module\s+{re.escape(module)}\b(.*?)^\s*endmodule\b",
+                      text, re.M | re.S)
+    return match.group(1) if match else None
 
 
 def prepare(out_dir, profile="vexriscv", root=None, contract_obj=None):
@@ -236,7 +313,7 @@ def capabilities(root=None):
     }
 
 
-def evidence(out_dir, profile="vexriscv", caps=None, root=None):
+def evidence(out_dir, profile="vexriscv", caps=None, root=None, netlist=None):
     """A record of what was produced and what is still unproven."""
 
     prepared = prepare(out_dir, profile, root=root)
@@ -252,6 +329,10 @@ def evidence(out_dir, profile="vexriscv", caps=None, root=None):
     # distinguishable from "this ran and found nothing".
     measured = scan_chain.measure(out_dir)
     cut_netlist = Path(out_dir) / scan_chain.ARTIFACTS["cutaway"]
+    # The scan-enable binding is only worth anything if the net survives into
+    # the netlist Difetto reads, so it is checked against a netlist when one is
+    # available and left `None` (not "fine") when it is not.
+    bindings = (netlist_bindings(netlist) if netlist is not None else None)
     return {
         "profile": profile,
         "status": "blocked" if caps["missing"] else "ready",
@@ -261,6 +342,7 @@ def evidence(out_dir, profile="vexriscv", caps=None, root=None):
         "blockers": list(prepared["contract"].blockers),
         "rules": rules,
         "rules_proven": proven,
+        "scan_enable_bindings": bindings,
         "measurements": {
             # the keys a real DFT run has to fill in
             "atpg_fault_coverage": measured["atpg_fault_coverage"],
@@ -301,9 +383,11 @@ def main(argv=None):
     parser.add_argument("--out", default="build/ihp130/vexriscv/dft")
     parser.add_argument("--json", action="store_true",
                         help="print the evidence record instead of a summary")
+    parser.add_argument("--netlist", default=None,
+                        help="netlist to check the scan-enable binding against")
     args = parser.parse_args(argv)
 
-    record = evidence(args.out, args.profile)
+    record = evidence(args.out, args.profile, netlist=args.netlist)
     if args.json:
         print(json.dumps(record, indent=2))
     else:
@@ -314,6 +398,15 @@ def main(argv=None):
             print(f"  {state}: {artifact['path']} ({artifact['bytes']} bytes)")
         if record["missing"]:
             print("missing: " + ", ".join(record["missing"]))
+        bindings = record["scan_enable_bindings"]
+        if bindings is None:
+            print("  scan-enable binding: UNCHECKED (no --netlist given)")
+        elif bindings["problems"]:
+            for problem in bindings["problems"]:
+                print(f"  scan-enable binding: PROBLEM {problem}")
+        else:
+            print(f"  scan-enable binding: {bindings['nets']['scan_enable_wire']} "
+                  f"is a distinct net from {bindings['nets']['pad_signal']}")
         for key, value in record["measurements"].items():
             if value is not None:
                 print(f"  measured {key}: {value}")

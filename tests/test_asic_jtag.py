@@ -11,6 +11,7 @@ The TAP-level falling-edge and TCK-domain behaviour is checked at elaboration
 time; a full pad-level testbench belongs with the silicon test plan.
 """
 
+import re
 import sys
 from pathlib import Path
 
@@ -24,7 +25,10 @@ from migen import (ClockDomain, ClockDomainsRenamer, ClockSignal, Module,  # noq
 from migen.sim import run_simulation  # noqa: E402
 from litex.gen.fhdl import verilog  # noqa: E402
 
-from litex_tapeout.build.asic import asic_special_overrides  # noqa: E402
+from litex_tapeout.build.asic import (  # noqa: E402
+    ASIC_ATTR_TRANSLATE,
+    asic_special_overrides,
+)
 from litex_tapeout.ip.asic_jtag import (  # noqa: E402
     ASICJTAGTAP,
     DEFAULT_IDCODE,
@@ -399,3 +403,28 @@ def test_five_tms_high_reaches_test_logic_reset():
         assert (yield dut.TEST_LOGIC_RESET) == 1
 
     run_simulation(dut, bench(), clocks={"sys": 10})
+
+
+def test_the_negedge_tck_net_is_kept_for_the_generated_clock():
+    """The SDC constrains the falling-edge domain with
+    ``create_generated_clock ... [get_nets {jtag_neg_clk}]``.  Synthesis renames
+    the inverter output, and when it did, that constraint bound to nothing and
+    the TDO output path was silently unconstrained."""
+
+    pads = Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("trst_n", 1),
+        ("tdo", 1), ("tdo_oe", 1),
+    ])
+    tap = ASICJTAGTAP(pads, idcode=make_idcode(part_number=0x42,
+                                               manufacturer=0x7ff,
+                                               version=0x1))
+    out = verilog.convert(
+        tap,
+        ios={pads.tck, pads.tms, pads.tdi, pads.trst_n, pads.tdo, pads.tdo_oe},
+        special_overrides=asic_special_overrides,
+        attr_translate=ASIC_ATTR_TRANSLATE,
+        name="tap_probe",
+    )
+    source = out.main_source
+    assert re.search(r'\(\*[^)]*keep[^)]*\)[\s\n]*wire\s+jtag_neg_clk;', source), \
+        "jtag_neg_clk must carry keep, or the generated clock binds to nothing"

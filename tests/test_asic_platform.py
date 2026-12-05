@@ -38,6 +38,30 @@ class _InitializedMemory(Module):
         ]
 
 
+class _KeptSignals(Module):
+    """Signals with no consumer, which is exactly the case ``keep`` exists for."""
+
+    def __init__(self, extra=None):
+        self.clock_domains.cd_sys = ClockDomain()
+        self.clk = Signal(name="clk")
+        self.i = Signal(name="i")
+        self.o = Signal(name="o")
+        self.dangling = Signal(name="dangling")
+        self.dangling.attr.add("keep")
+        meta = Signal(name="meta")
+        meta.attr.add("async_reg")
+        meta.attr.add("keep")
+        if extra is not None:
+            meta.attr.add(extra)
+        self.comb += [
+            self.cd_sys.clk.eq(self.clk),
+            self.cd_sys.rst.eq(0),
+            self.o.eq(self.i),
+            self.dangling.eq(self.i),
+        ]
+        self.sync += meta.eq(self.i)
+
+
 class ASICPlatformTest(unittest.TestCase):
     def test_register_reset_is_explicit_and_has_no_initializer(self):
         platform = ASICPlatform()
@@ -168,6 +192,31 @@ class ASICPlatformTest(unittest.TestCase):
                 "yosys", "-p", "read_verilog -sv reset_reg.v; synth -top reset_reg; stat",
             ], cwd=build_dir, stdout=subprocess.DEVNULL)
             self.assertTrue(os.path.exists(verilog))
+
+    def test_synthesis_attributes_reach_the_verilog(self):
+        """``attr_translate`` defaults to an empty table, and LiteX's writer
+        drops any attribute it cannot resolve.  Every ``attr.add("keep")`` and
+        ``attr.add("async_reg")`` in this repository used to vanish, which let
+        ``opt_clean`` delete the nets DFT insertion binds to."""
+
+        platform = ASICPlatform()
+        dut = _KeptSignals()
+        verilog = platform.get_verilog(dut, name="kept").main_source
+
+        self.assertIn('(* keep = "true" *)', verilog)
+        self.assertRegex(
+            verilog,
+            r'\(\*[^)]*async_reg\s*=\s*"true"[^)]*\)[\s\n]*reg\s+meta;')
+        self.assertRegex(verilog, r'\(\*[^)]*keep[^)]*\)[\s\n]*wire\s+dangling;')
+
+    def test_an_unlisted_attribute_is_not_invented(self):
+        """The table is a whitelist: an unknown name stays invisible rather than
+        being emitted as a Verilog attribute no tool understands."""
+
+        platform = ASICPlatform()
+        dut = _KeptSignals(extra="not_a_real_directive")
+        verilog = platform.get_verilog(dut, name="kept").main_source
+        self.assertNotIn("not_a_real_directive", verilog)
 
 
 from litex.build.generic_platform import Pins  # noqa: E402

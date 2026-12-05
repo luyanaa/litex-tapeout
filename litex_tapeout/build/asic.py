@@ -68,6 +68,24 @@ asic_special_overrides = {
 }
 
 
+#: How migen attribute names become Verilog attributes.
+#:
+#: LiteX's Verilog writer resolves a string attribute through
+#: ``attr_translate.get(name)`` and *drops it silently* when the key is absent.
+#: ``GenericToolchain`` declares a table but never hands it to ``get_verilog``,
+#: so every ``signal.attr.add("keep")`` and ``attr.add("async_reg")`` in this
+#: repository used to disappear from the generated RTL.  That is not cosmetic:
+#: it removed the only thing stopping ``opt_clean`` from deleting the nets DFT
+#: insertion binds to, and it left the 2-FF synchronisers unmarked for STA.
+#: Anything added here is emitted; anything omitted stays invisible, so the
+#: table is deliberately small and each entry is a synthesis directive.
+ASIC_ATTR_TRANSLATE = {
+    "keep": ("keep", "true"),
+    "async_reg": ("async_reg", "true"),
+    "dont_touch": ("dont_touch", "true"),
+}
+
+
 class ASICToolchain(GenericToolchain):
     """Generate ASIC Verilog and SDC without invoking an FPGA vendor flow.
 
@@ -267,6 +285,7 @@ class ASICPlatform(GenericPlatform):
     def get_verilog(self, fragment, **kwargs):
         litex_verilog = _load_litex_verilog()
         kwargs.setdefault("regs_init", self.regs_init)
+        kwargs.setdefault("attr_translate", ASIC_ATTR_TRANSLATE)
         overrides = dict(asic_special_overrides)
         overrides.update(kwargs.pop("special_overrides", {}))
         output = litex_verilog.convert(fragment, platform=self,

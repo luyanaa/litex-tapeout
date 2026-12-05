@@ -1,5 +1,6 @@
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -58,3 +59,36 @@ class HardenFlowTest(unittest.TestCase):
         self.assertNotIn("LitexAnalog", result.stdout)
         self.assertNotIn("analog-config.json", result.stdout)
 
+
+    def test_the_chip_config_does_not_name_the_core_netlist(self):
+        """The chip must not be able to place and route the RTL core by
+        accident: the core comes from the scan-inserted DFT run, supplied as a
+        separate configuration fragment."""
+
+        import yaml
+
+        config = yaml.safe_load(
+            (ROOT / "flow/ihp130/vexriscv_chip/config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(config["VERILOG_FILES"], ["dir::chip_top.v"])
+        self.assertNotIn("vexriscv.v", " ".join(config["VERILOG_FILES"]))
+
+    def test_the_chip_run_refuses_without_a_scan_inserted_core(self):
+        from litex_tapeout.flow import harden
+
+        self.assertIsNone(harden._dft_core_netlist())
+
+    def test_the_chip_fragments_override_the_core_netlist(self):
+        from litex_tapeout.flow import harden
+
+        with tempfile.TemporaryDirectory() as tmp:
+            core = Path(tmp) / "vexriscv.nl.v"
+            core.write_text("module vexriscv(); endmodule\n", encoding="utf-8")
+            fragments = harden._write_chip_fragments(core)
+            self.assertEqual(len(fragments), 2)
+            self.assertEqual(fragments[1].name, "pad_ring.yaml")
+            import yaml
+
+            written = yaml.safe_load(fragments[0].read_text(encoding="utf-8"))
+            self.assertIn(str(core), written["VERILOG_FILES"])
+            self.assertTrue(any(path.endswith("chip_top.v")
+                                for path in written["VERILOG_FILES"]))

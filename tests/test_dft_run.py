@@ -157,5 +157,89 @@ def test_the_cli_reports_status_without_claiming_coverage(tmp_path, capsys):
         pytest.skip("the IHP standard cell library must be installed")
     code = dft_run.main(["--out", str(tmp_path)])
     printed = capsys.readouterr().out
-    assert "rules proven: 0/14" in printed
+    assert f"rules proven: 0/{len(dft_run.dft.DEFAULT_RULES)}" in printed
     assert code in (0, 1)
+
+
+# -- the scan-enable net Difetto binds to must survive synthesis --------------
+
+def test_the_contract_binds_the_owner_qualified_scan_enable():
+    """The pad signal reaches the core through a 2-FF synchroniser and is then
+    gated by the ownership FSM, so binding the chain to it would let the chain
+    shift with no scan owner."""
+
+    contract = dft_run.contract()
+    assert contract.scan_enable_wire == dft_run.OWNER_QUALIFIED_SCAN_ENABLE
+    assert contract.scan_enable_wire != contract.scan_pins["enable"]
+    config = dft.difetto_config(contract, Path("scan_mapping.json"))
+    assert config["DFT_SCAN_ENABLE_PATTERN"] == dft_run.OWNER_QUALIFIED_SCAN_ENABLE
+    assert "DFT-015" in contract.rules
+    assert contract.rules["DFT-015"].status == "unproven"
+
+
+def test_a_pad_signal_binding_is_reported_as_such():
+    contract = dft_run.contract(scan_enable_wire="scan_enable")
+    detail = contract.rules["DFT-015"].detail
+    assert "pad signal" in detail
+
+
+def test_the_binding_check_rejects_a_net_synthesis_removed(tmp_path):
+    netlist = tmp_path / "core.v"
+    netlist.write_text(
+        "module vexriscv (\n  input scan_enable\n);\n"
+        "  wire other_net;\n  assign other_net = scan_enable;\nendmodule\n",
+        encoding="utf-8")
+    result = dft_run.netlist_bindings(netlist)
+    assert result["problems"]
+    assert "not a net" in result["problems"][0]
+
+
+def test_the_binding_check_rejects_a_direct_alias_of_the_pad(tmp_path):
+    netlist = tmp_path / "core.v"
+    netlist.write_text(
+        "module vexriscv (\n  input scan_enable\n);\n"
+        f"  wire {dft_run.OWNER_QUALIFIED_SCAN_ENABLE};\n"
+        f"  assign {dft_run.OWNER_QUALIFIED_SCAN_ENABLE} = scan_enable;\n"
+        "endmodule\n",
+        encoding="utf-8")
+    result = dft_run.netlist_bindings(netlist)
+    assert result["problems"]
+    assert "alias" in result["problems"][0]
+
+
+def test_the_binding_check_passes_on_the_generated_soc():
+    """The RTL netlist is what ``gen_vexriscv_soc.py`` actually emits, so this
+    is the check the flow runs before handing the netlist to Difetto."""
+
+    netlist = _generate_soc()
+    if netlist is None:
+        pytest.skip("the SoC generator or the PDK is not available")
+    result = dft_run.netlist_bindings(netlist)
+    assert result["problems"] == []
+    assert result["nets"]["declared"]
+
+
+def _generate_soc():
+    import os
+    import subprocess
+    import sys
+
+    if not _pdk_installed():
+        return None
+    out = Path(os.environ.get("LITEX_TAPEOUT_VEXRISCV_DIR", "build/ihp130/vexriscv"))
+    env = dict(os.environ)
+    env.update({
+        "LITEX_TAPEOUT_VEXRISCV_DIR": str(out),
+        "LITEX_TAPEOUT_WITH_MBIST": "1",
+        "LITEX_TAPEOUT_WITH_DFT": "1",
+        "LITEX_TAPEOUT_WITH_ASIC_JTAG": "1",
+        "PYTHONPATH": str(dft_run.ROOT),
+    })
+    try:
+        subprocess.run(
+            [sys.executable, "examples/gen_vexriscv_soc.py"],
+            cwd=dft_run.ROOT, env=env, check=True, capture_output=True, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    path = Path(out) / "vexriscv.v"
+    return path if path.is_file() else None

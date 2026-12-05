@@ -343,6 +343,14 @@ class TestModeController(Module):
         self.transport_id = (
             transport_id if transport_id is not None
             else Signal(2, reset=1, name="test_local_transport"))
+        # These three are consumed by DFT insertion, not by RTL: the scan cells'
+        # shift enable, the scan reset tree and the shift clock are bound to
+        # them after synthesis.  Without ``keep`` an unused net is removed by
+        # ``opt_clean`` and the pattern in DFT_SCAN_ENABLE_PATTERN no longer
+        # resolves, so the flow would silently fall back to the raw pad signal
+        # and let the chain shift with no scan owner.
+        for signal in (self.scan_clk, self.scan_reset, self.scan_enable):
+            signal.attr.add("keep")
         # The registered owner FSM.  It never derives a grant from a live
         # transport field: the mode and transport are latched at acquire time
         # and released only after the active block has drained.

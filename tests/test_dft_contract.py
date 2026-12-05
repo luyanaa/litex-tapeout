@@ -175,3 +175,32 @@ def test_install_mapping_copies_into_a_difetto_checkout(tmp_path):
     assert target == tmp_path / "tech" / "sg13cmos5l_stdcell_mapping.json"
     assert json.loads(target.read_text())["mapping"]["sg13cmos5l_dfrbp_1"] == \
         "sg13cmos5l_sdfrbp_1"
+
+
+def test_the_owner_qualified_scan_enable_reaches_the_config():
+    contract = dft.dft_contract([SRAM], CELLS, LIBRARY,
+                                scan_enable_wire="test_mode_scan_enable")
+    config = contract.to_config()
+    assert config["DFT_SCAN_ENABLE_PATTERN"] == "test_mode_scan_enable"
+    assert contract.scan_pins["enable"] == "scan_enable"
+    assert "is not used as the shift enable" in contract.rules["DFT-015"].detail
+
+
+def test_a_dft_top_module_is_emitted_only_when_asked_for():
+    """At chip level, scan insertion on ``chip_top`` would try to scan the pad
+    cells, which have no logic.  The key is therefore opt-in."""
+
+    without = dft.dft_contract([SRAM], CELLS, LIBRARY)
+    assert "DFT_TOP_MODULE" not in without.to_config()
+    assert "whole design" in without.rules["DFT-016"].detail
+
+    with_top = dft.dft_contract([SRAM], CELLS, LIBRARY, top_module="vexriscv")
+    assert with_top.to_config()["DFT_TOP_MODULE"] == "vexriscv"
+    assert "confined to 'vexriscv'" in with_top.rules["DFT-016"].detail
+
+
+def test_the_test_mode_and_clock_wires_come_from_the_contract():
+    contract = dft.dft_contract([SRAM], CELLS, LIBRARY)
+    config = contract.to_config()
+    assert config["DFT_TEST_MODE_WIRE"] == "test_mode"
+    assert config["DFT_TEST_CLOCK_WIRE"] == "scan_clk"

@@ -6,11 +6,12 @@ meta:
     Checker.IllegalOverlap: null
 
 DESIGN_NAME: chip_top
+# Only the wrapper.  The core netlist is supplied by core_netlist.yaml, which
+# harden.py writes from the scan-inserted output of the `vexriscv` DFT run.  A
+# chip that reads the core RTL directly would place and route a design with no
+# scan chains in it, which is exactly the failure this split prevents.
 VERILOG_FILES:
   - dir::chip_top.v
-  - dir::../../../build/ihp130/vexriscv/vexriscv.v
-  - dir::../../../build/ihp130/vexriscv/VexRiscv_Min.v
-  - dir::../../../build/ihp130/vexriscv/sram_bb.v
 
 
 CLOCK_PORT: clk_PAD
@@ -25,6 +26,10 @@ VDD_NETS:
   - VDD
 GND_NETS:
   - VSS
+# The IO cells also carry iovdd/iovss.  The wrapper binds them to the IOVDD and
+# IOVSS nets, but they are deliberately absent from VDD_NETS/GND_NETS: the core
+# ring must not be shorted to the 3.3 V IO rail.  How the IO rail is fed and
+# isolated is still unproven and needs a real PnR + LVS run.
 
 FP_SIZING: absolute
 DIE_AREA: [0, 0, 1800, 1600]
@@ -36,11 +41,8 @@ RUN_HEURISTIC_DIODE_INSERTION: false
 MAX_FANOUT_CONSTRAINT: 16
 
 # Pad ring
-PAD_SOUTH: [clk_pad, rst_n_pad, test_mode_pad, test_reset_pad, mbist_start_pad, bist_clk_pad]
-PAD_EAST:  [uart_rx_pad, uart_tx_pad, loader_rx_pad, loader_tx_pad, scan_clk_pad, scan_enable_pad, scan_capture_pad]
-PAD_NORTH: [jtag_trst_n_pad, jtag_tdo_pad, iovdd_pad, iovss_pad]
-PAD_WEST:  [scan_in_pad, scan_out_pad, jtag_tck_pad, jtag_tms_pad, jtag_tdi_pad, vdd_pad, vss_pad]
-
+# PAD_SOUTH/EAST/NORTH/WEST live in pad_ring.yaml, generated from
+# pad_contract.yaml; pass it after this file.  See scripts/gen_chip_wrapper.py.
 PAD_BONDPAD_NAME: bondpad_70x70_novias
 EXTRA_GDS:
   - dir::../../../ip/bondpad_70x70_novias/gds/bondpad_70x70_novias.gds
