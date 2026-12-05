@@ -2170,9 +2170,11 @@ owner 是否有效”给出不同答案。`conflict` 同时进入 `TestStatus`�
 * `scan_session` 是独立的锁存会话位：先由 `scan_enable` 或 `capture_request` 打开，
   只在 `test_mode` 撤销且当前 owner 已 drain 后关闭。 capture 时可以把 SCE 和链 shift
   enable 拉低，同时拉高 `capture_request`，仍保持 `MODE_SCAN`；不能用 SCE 去切换 mode。
-* `capture_request` 来自 pad 或 `TEST_CONTROL` 时是 **ATE 控制的电平窗口**，不是 SYS 域
-  单拍脉冲，也不是第二个常开 clock enable。 tester 必须在拉高该窗口时提供恰好一个完整
-  的 `scan_clk` 脉冲，再拉低；RTL 不尝试用 20 ns 的 SYS 脉冲去覆盖 40 ns 的 scan 周期。
+* `capture_request` 默认仍是 ATE 控制的电平窗口。 SoC 在 `scan_capture_sequencer=True`
+  时改用 `ScanCaptureSequencer`：它在 SYS 域等待 `capture_request`、等 `scan_clk_in` 低，
+  在第一个上升沿打开 gate，在随后的下降沿关闭 gate 并给出 `capture_ack`；因此被门控的
+  `scan_clk` 只有一个上升沿，不会把下一个 scan 上升沿当成第二个 capture。 该 sequencer
+  要求 SYS 至少是 scan clock 的两倍；更慢的 SYS 仍应使用 tester 提供的 ATE 窗口。
 * 这个门是**组合 AND**，不是库级 ICG。 它要求 tester 在 `scan_clk` 为低时改变
   `scan_clock_enable` / `capture_request`；RTL 不声称 glitch-free。 真正的 clock mux/ICG
   和“两路时钟都停”的切换协议仍要在库单元和 PnR 层完成。
@@ -2191,15 +2193,17 @@ owner 是否有效”给出不同答案。`conflict` 同时进入 `TestStatus`�
 避免一块先完成就把整个测试报告成 PASS；`failed/timeout` 仍是 OR。 公开的 `done` 一周期
 strobe 不能跨时钟域直接 AND。
 
-`TestModeController` 不再把 transport 的 `request.mode` 直接交给 ownership decoder：它把
-owner mode 锁存到 `policy_mode`，并由 `owner_active = mbist_run | mbist_busy |
-loader_active | scan_session` 保持。 `mbist_run` 在 start 脉冲时置位，在 abort/done 时清除；
+`TestModeController` 不再把 transport 的 `request.mode` 直接交给 ownership decoder：它在
+IDLE 接受请求时锁存 `owner_mode`/`owner_transport`，然后经过
+`IDLE -> QUIESCE -> ACQUIRE -> ACTIVE -> DRAIN -> RESTORE -> IDLE`。  `test_mode` 和
+`cpu_hold` 在 QUIESCE/ACQUIRE/ACTIVE/DRAIN/RESTORE 全程保持；`policy_request` 的
+scan/MBIST/loader/analog 字段只在 ACTIVE 曝光，RESTORE 结束才清 owner。  MBIST 完成且
+host 已切换到另一个 mode 时，ACTIVE 进入 DRAIN；DRAIN 等 `mbist_busy`/`mbist_abort`
+消失，RESTORE 期间 loader 若仍是 owner 会继续 enable 以排空 in-flight frame，否则 flush。
 所以 start 脉冲结束而 March engine 仍在 `busy` 时，direct-pad 的 `mode` 仍保持 MBIST，
-loader 请求被挡在 `loader_enable`/`conflict` 之外。 scan session 则一直持有到
-`test_mode` 撤销。 这是 P0 的 owner-hold；完整的
-`IDLE -> QUIESCE -> GRANT -> ACTIVE -> DRAIN/COMPLETE -> RESTORE -> IDLE` 状态机仍需下一轮
-实现，尤其是 loader 的 in-flight frame 和 analog/scan 的 drain/restore 时序；本轮只完成
-了 test_mode 会话锁存、MBIST/loader busy owner-hold 和 transport 整包选择。
+loader 请求被挡在 `loader_enable`/`conflict` 之外。  `transport_id` 由 SoC 的
+`test_transport_owner` 驱动：0=none、1=direct pad、2=JTAG；没有 owner 时控制器不接受
+新的 test_mode 请求。
 
 ### 22.4 loader：未授权时 flush 常高
 
@@ -2267,6 +2271,8 @@ manufacturing test controller：
 * §23.2 已把 `TestStatus` 接成 CSR；§24.4 已实现 JTAG status DR 的 CDC 路径。
 * `ScanClockControl` 默认仍是组合门；`IhpClockGate`（`sg13cmos5l_slgcp_1`）只是可选，
   未启用、未做 Liberty 映射和 `dont_touch` 保留证明；clock mux 的 glitch-free 切换仍未证明。
+  `ScanCaptureSequencer` 是 SYS 域采样方案，要求 SYS >= 2x scan；它不是 scan-clock 域
+  异步 FSM，也没有覆盖所有 scan 频率/相位。
 
 ## 23. Test access expansion: loader, status CSR, scan clock and the next transport
 
@@ -2550,17 +2556,19 @@ payload, not a per-bit 2FF on a changing bus:
   SYS link loss clears the entire request and re-baselines the acknowledge to
   the current request toggle; a TCK reset drops `link_ready` and SYS clears the
   link.  This prevents a reset-induced toggle from being consumed as a new
-  command, but the full cancel/commit query protocol is still open.
+  command.  A cancel is a command word with bit 16 set; it tears down the
+  accepted request exactly like release and is allowed to replace a busy
+  payload.  The full commit/query-only protocol is still open.
 
 The read-only `TEST_CONTROL_STATUS` word is `{busy, rejected_sticky,
-link_ready, 0, command_sequence_hold[3:0], 24'b0}` from bit 0 upward; it
-reports the transport epoch, not the system-domain status word.
+link_ready, cancel_sticky, command_sequence_hold[3:0], 24'b0}` from bit 0
+upward; it reports the transport epoch, not the system-domain status word.
 
 The command map in `test_access.py` is the project's first transport map:
 bit 0 test session, bit 1 release, bit 2 independent CPU hold, bit 3 scan
 session, bit 4 MBIST plus one start pulse, bit 5 analog, bit 6 loader, bit 7
-sticky clear, bit 13 ATE-controlled scan capture level, bits 11:8 analog select, and
-bits 15, 14 and 12 reserved for scan target/bank.  With bit 3 set and bit 13
+sticky clear, bit 13 ATE-controlled scan capture level, bit 16 cancel, bits 11:8
+analog select, and bits 15, 14 and 12 reserved for scan target/bank.  With bit 3 set and bit 13
 set, SCE and the chain shift enable are low while the capture request is an
 ATE-controlled level; the tester supplies one complete scan clock pulse and
 then drops bit 13.  This is not an IEEE-mandated register layout.

@@ -59,6 +59,7 @@ class VexRiscvDftSoCTest(unittest.TestCase):
 
     def test_transport_requests_are_selected_whole(self):
         self.assertIn("test_transport_owner", self.verilog)
+        self.assertIn("test_mode_owner_transport <= test_transport_owner", self.verilog)
         # A field-wise OR could combine JTAG mode with a direct-pad SCE.
         self.assertNotIn("pad_test_request_test_mode | "
                          "jtag_request_test_mode", self.verilog)
@@ -113,9 +114,8 @@ class VexRiscvDftSoCTest(unittest.TestCase):
             r"assign mbist_rom_external_start = test_mode_mbist_start;")
 
     def test_the_controller_scan_clock_is_owned_and_gated(self):
-        self.assertIn("assign test_mode_scan_test_mode = "
-                      "(test_mode_test_mode & test_mode_ownership_scan_owner);",
-                      self.verilog)
+        self.assertIn("test_mode_fsm_state == 2'd3", self.verilog)
+        self.assertIn("test_mode_ownership_scan_owner", self.verilog)
         self.assertIn("assign test_mode_scan_clock_enable = ", self.verilog)
         self.assertIn("test_mode_scan_scan_clock_enable", self.verilog)
         self.assertIn("assign test_mode_scan_clk_in = scan_clk;", self.verilog)

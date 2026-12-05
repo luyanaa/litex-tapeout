@@ -38,6 +38,35 @@ class _ControlTop(Module):
         self.submodules.ctrl = TestControlCDC(self.command, self.strobe)
 
 
+def test_a_cancel_command_tears_down_the_request():
+    dut = _ControlTop()
+
+    def bench():
+        yield from _settle(10)
+        yield dut.command.eq((1 << 0) | (1 << 3))
+        yield dut.strobe.eq(1)
+        yield
+        yield dut.strobe.eq(0)
+        yield from _settle()
+        assert (yield dut.ctrl.request.test_mode) == 1
+        assert (yield dut.ctrl.request.mode) == MODE_SCAN
+
+        # bit 16 is a cancel and takes precedence over every request bit.
+        yield dut.command.eq((1 << 16) | (1 << 0) | (1 << 3))
+        yield dut.strobe.eq(1)
+        yield
+        yield dut.strobe.eq(0)
+        yield from _settle()
+        assert (yield dut.ctrl.request.test_mode) == 0
+        assert (yield dut.ctrl.request.mode) == MODE_IDLE
+        assert (yield dut.ctrl.request.scan_session) == 0
+        assert (yield dut.ctrl.request.scan_enable) == 0
+        assert (yield dut.ctrl.cpu_hold_request) == 0
+        assert (yield dut.ctrl.cancel_sticky) == 1
+
+    run_simulation(dut, bench(), clocks={"sys": 10, "jtag": 10})
+
+
 def test_a_control_word_crosses_as_one_stable_word():
     dut = _ControlTop()
 

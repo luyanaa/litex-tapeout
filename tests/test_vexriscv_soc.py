@@ -76,6 +76,8 @@ class VexRiscvFlowTest(unittest.TestCase):
         self.assertIn("no SiGe HBT", result.stdout)
         self.assertIn("two 1024x32 SRAM macros", result.stdout)
         self.assertIn("no BIOS or Linux image", result.stdout)
+        self.assertIn("config.dft.yaml", result.stdout)
+        self.assertIn("JTAG TAP", result.stdout)
         self.assertIn("status: implemented", result.stdout)
 
     def test_chip_plan_includes_padring(self):
@@ -86,6 +88,8 @@ class VexRiscvFlowTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("pad ring", result.stdout)
         self.assertIn("IO cells", result.stdout)
+        self.assertIn("signal pads: 20", result.stdout)
+        self.assertIn("pad_contract.yaml", result.stdout)
         self.assertIn("status: implemented", result.stdout)
 
 

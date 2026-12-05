@@ -100,10 +100,12 @@ def plan_for(profile, process=None, scl=None, run_tag=None):
             f"devices: {hbt}",
             "target: VexRiscv minimal core with UART, timer, CSR bridge, and two 1024x32 SRAM macros",
             "software: no BIOS or Linux image; RTL2GDS only",
+            "dft: enabled variant generated as flow/ihp130/vexriscv/config.dft.yaml",
+            "test access: JTAG TAP, MBIST, scan clock/capture, and loader pads are bound in the netlist",
             "signoff: KLayout DRC and timing; LVS is not part of this phase",
             (
                 "command: nix-shell deps/librelane --run "
-                f"librelane flow/ihp130/vexriscv/config.yaml --pdk {chosen.process} --scl {chosen.scl}"
+                f"librelane flow/ihp130/vexriscv/config.dft.yaml --pdk {chosen.process} --scl {chosen.scl}"
             ),
             "status: implemented",
         ],
@@ -114,6 +116,8 @@ def plan_for(profile, process=None, scl=None, run_tag=None):
             f"process: {chosen.label}",
             f"devices: {hbt}",
             "target: VexRiscv core inside an SG13CMOS5L pad ring with IO cells and bondpads",
+            "signal pads: 20 (clk, reset, test control, MBIST, scan, UART, loader, JTAG)",
+            "pad contract: flow/ihp130/vexriscv_chip/pad_contract.yaml; wrapper is generated",
             "software: no BIOS or Linux image; RTL2GDS only",
             "signoff: KLayout DRC and timing; LVS uses KLayout extraction + Netgen",
             (
@@ -167,17 +171,24 @@ def _run_vexriscv(process=None, scl=None):
     chosen = resolve(DEFAULT_PROCESS if process is None else process, scl=scl)
     env = os.environ.copy()
     env["PDK_ROOT"] = str(chosen.root)
-    subprocess.check_call([sys.executable, "examples/gen_vexriscv_soc.py"], cwd=ROOT)
+    env["LITEX_TAPEOUT_WITH_MBIST"] = "1"
+    env["LITEX_TAPEOUT_WITH_DFT"] = "1"
+    env["LITEX_TAPEOUT_WITH_ASIC_JTAG"] = "1"
+    subprocess.check_call([sys.executable, "examples/gen_vexriscv_soc.py"], cwd=ROOT, env=env)
+    from litex_tapeout.flow.dft_run import prepare
+    prepared = prepare(ROOT / "flow/ihp130/vexriscv", profile="vexriscv", root=chosen.root)
+    if not prepared["dft"].is_file():
+        raise SystemExit(f"DFT variant was not generated: {prepared['dft']}")
     command = (
-        "librelane flow/ihp130/vexriscv/config.yaml "
+        "librelane flow/ihp130/vexriscv/config.dft.yaml "
         "--manual-pdk "
         f"--pdk-root {chosen.root} "
         f"--pdk {chosen.process} --scl {chosen.scl} "
-        "--design-dir flow/ihp130/vexriscv --run-tag vexriscv --overwrite "
+        "--design-dir flow/ihp130/vexriscv --run-tag vexriscv_dft --overwrite "
         "--skip Odb.CheckDesignAntennaProperties --skip KLayout.XOR "
         "--skip Magic.SpiceExtraction --skip Netgen.LVS "
         "--skip Checker.LVS --skip Checker.IllegalOverlap "
-        "--save-views-to results/ihp130/vexriscv"
+        "--save-views-to results/ihp130/vexriscv_dft"
     )
     subprocess.check_call(["nix-shell", "deps/librelane", "--run", command], cwd=ROOT, env=env)
 
@@ -186,7 +197,11 @@ def _run_vexriscv_chip(process=None, scl=None):
     chosen = resolve(DEFAULT_PROCESS if process is None else process, scl=scl)
     env = os.environ.copy()
     env["PDK_ROOT"] = str(chosen.root)
-    subprocess.check_call([sys.executable, "examples/gen_vexriscv_soc.py"], cwd=ROOT)
+    env["LITEX_TAPEOUT_WITH_MBIST"] = "1"
+    env["LITEX_TAPEOUT_WITH_DFT"] = "1"
+    env["LITEX_TAPEOUT_WITH_ASIC_JTAG"] = "1"
+    subprocess.check_call([sys.executable, "examples/gen_vexriscv_soc.py"], cwd=ROOT, env=env)
+    subprocess.check_call([sys.executable, "scripts/gen_chip_wrapper.py"], cwd=ROOT)
     command = (
         "librelane flow/ihp130/vexriscv_chip/config.yaml "
         "--manual-pdk "

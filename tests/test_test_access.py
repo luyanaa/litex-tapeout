@@ -41,6 +41,11 @@ def _step(dut, cycles=2):
         yield
 
 
+def _enter_active(dut):
+    # IDLE -> QUIESCE -> ACQUIRE -> ACTIVE
+    yield from _step(dut, 4)
+
+
 def test_the_cpu_hold_does_not_include_scan_reset():
     dut = TestModeController(with_loader=False)
 
@@ -52,7 +57,7 @@ def test_the_cpu_hold_does_not_include_scan_reset():
         yield dut.request.scan_clock_enable.eq(1)
         yield dut.request.scan_reset.eq(1)
         yield dut.scan_clk_in.eq(1)
-        yield
+        yield from _enter_active(dut)
         assert (yield dut.cpu_hold) == 1
         assert (yield dut.scan_reset) == 1
         assert (yield dut.scan_enable) == 1
@@ -76,8 +81,7 @@ def test_the_cpu_hold_does_not_include_scan_reset():
         yield dut.request.scan_session.eq(0)
         yield dut.request.scan_enable.eq(0)
         yield dut.request.scan_clock_enable.eq(0)
-        yield
-        yield
+        yield from _step(dut, 4)
         assert (yield dut.cpu_hold) == 0
         assert (yield dut.scan_reset) == 0
         assert (yield dut.scan_enable) == 0
@@ -115,7 +119,7 @@ def test_a_conflicting_request_enables_nobody():
         yield dut.request.scan_session.eq(1)
         yield dut.request.scan_enable.eq(1)
         yield dut.request.mbist_start.eq(1)
-        yield
+        yield from _enter_active(dut)
         assert (yield dut.conflict) == 1
         assert (yield dut.mbist_start) == 0
         assert (yield dut.loader.flush) == 1
@@ -145,7 +149,7 @@ def test_mbist_session_and_start_are_separate():
         yield dut.request.test_mode.eq(1)
         yield dut.request.mode.eq(MODE_MBIST)
         yield dut.request.mbist_start.eq(1)
-        yield
+        yield from _enter_active(dut)
         assert (yield dut.cpu_hold) == 1
         assert (yield dut.mbist_session) == 1
         assert (yield dut.mbist_start) == 1
@@ -178,7 +182,7 @@ def test_a_scan_capture_pulse_survives_sce_low_but_a_loader_does_not():
         yield dut.request.scan_enable.eq(1)
         yield dut.request.scan_clock_enable.eq(1)
         yield dut.scan_clk_in.eq(1)
-        yield
+        yield from _enter_active(dut)
         assert (yield dut.scan_clk) == 1
         assert (yield dut.scan_session) == 1
 
@@ -210,6 +214,41 @@ def test_a_scan_capture_pulse_survives_sce_low_but_a_loader_does_not():
     run_simulation(dut, bench())
 
 
+def test_capture_sequencer_emits_exactly_one_scan_period():
+    dut = ScanClockControl(use_capture_sequencer=True)
+
+    def bench():
+        yield dut.test_mode.eq(1)
+        yield dut.scan_clock_enable.eq(0)
+        yield dut.scan_clk_in.eq(0)
+        yield from _step(dut, 2)
+        yield dut.capture_request.eq(1)
+        rising = 0
+        high = 0
+        ack_seen = 0
+        previous = 0
+        for i in range(32):
+            yield dut.scan_clk_in.eq(1 if (i % 4) < 2 else 0)
+            yield
+            value = (yield dut.scan_clk)
+            if value and not previous:
+                rising += 1
+            if value:
+                high += 1
+            if (yield dut.capture_ack):
+                ack_seen = 1
+            previous = value
+        assert rising == 1, f"expected one capture rising edge, got {rising}"
+        assert high >= 1, f"expected a scan high phase, got {high} samples"
+        assert (yield dut.capture_busy) == 1
+        assert ack_seen == 1
+        yield dut.capture_request.eq(0)
+        yield from _step(dut, 4)
+        assert (yield dut.capture_busy) == 0
+
+    run_simulation(dut, bench(), clocks={"sys": 10})
+
+
 def test_a_conflicting_scan_request_cannot_run_the_scan_clock():
     dut = TestModeController(with_loader=True)
 
@@ -221,7 +260,7 @@ def test_a_conflicting_scan_request_cannot_run_the_scan_clock():
         yield dut.request.scan_clock_enable.eq(1)
         yield dut.request.loader_enable.eq(1)
         yield dut.scan_clk_in.eq(1)
-        yield
+        yield from _enter_active(dut)
         assert (yield dut.conflict) == 1
         assert (yield dut.scan_session) == 0
         assert (yield dut.scan_enable) == 0
@@ -240,7 +279,7 @@ def test_a_mbist_run_holds_ownership_after_the_start_pulse():
         yield dut.request.mode.eq(MODE_MBIST)
         yield dut.request.mbist_start.eq(1)
         yield dut.mbist_busy.eq(0)
-        yield
+        yield from _enter_active(dut)
         assert (yield dut.status.mode) == MODE_MBIST
 
         # The direct-pad start pulse is gone, but the March engine is still
@@ -257,8 +296,7 @@ def test_a_mbist_run_holds_ownership_after_the_start_pulse():
         yield dut.mbist_busy.eq(0)
         yield dut.mbist_done.eq(1)
         yield dut.request.loader_enable.eq(1)
-        yield
-        yield
+        yield from _step(dut, 7)
         assert (yield dut.status.mode) == MODE_LOADER
         assert (yield dut.loader.flush) == 0
 
@@ -272,7 +310,7 @@ def test_a_test_session_is_held_until_the_owner_drains():
         yield dut.request.test_mode.eq(1)
         yield dut.request.mode.eq(MODE_MBIST)
         yield dut.request.mbist_start.eq(1)
-        yield
+        yield from _enter_active(dut)
         assert (yield dut.test_mode) == 1
         assert (yield dut.mbist_session) == 1
 
@@ -294,7 +332,7 @@ def test_a_test_session_is_held_until_the_owner_drains():
         yield
         yield
         assert (yield dut.mbist_done) == 1
-        yield
+        yield from _step(dut, 4)
         assert (yield dut.test_mode) == 0
         assert (yield dut.cpu_hold) == 0
 
@@ -312,7 +350,7 @@ def test_scan_clock_reset_and_enable_are_off_when_mbist_owns_the_design():
         yield dut.request.scan_reset.eq(1)
         yield dut.request.scan_enable.eq(1)
         yield dut.scan_clk_in.eq(1)
-        yield
+        yield from _enter_active(dut)
         assert (yield dut.conflict) == 1, \
             "scan enables in MBIST mode must be rejected"
         assert (yield dut.scan_clk) == 0

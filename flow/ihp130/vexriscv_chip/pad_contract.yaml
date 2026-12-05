@@ -1,0 +1,25 @@
+# Signal-pad contract for the VexRiscv chip wrapper.  Power/ground/IO-power
+# pads are abutment cells and are not part of this count.
+version: 1
+core: vexriscv
+pads:
+  - {name: clk_pad, port: sys_clk, direction: input, cell: sg13cmos5l_IOPadIn, side: south}
+  - {name: rst_n_pad, port: sys_rst, direction: input, cell: sg13cmos5l_IOPadIn, side: south, invert: true}
+  - {name: test_mode_pad, port: test_mode, direction: input, cell: sg13cmos5l_IOPadIn, side: south}
+  - {name: test_reset_pad, port: test_reset, direction: input, cell: sg13cmos5l_IOPadIn, side: south}
+  - {name: mbist_start_pad, port: mbist_start, direction: input, cell: sg13cmos5l_IOPadIn, side: south}
+  - {name: bist_clk_pad, port: bist_clk, direction: input, cell: sg13cmos5l_IOPadIn, side: south}
+  - {name: uart_rx_pad, port: serial_rx, direction: input, cell: sg13cmos5l_IOPadIn, side: east}
+  - {name: uart_tx_pad, port: serial_tx, direction: output, cell: sg13cmos5l_IOPadOut4mA, side: east}
+  - {name: loader_rx_pad, port: serial_loader_rx, direction: input, cell: sg13cmos5l_IOPadIn, side: east}
+  - {name: loader_tx_pad, port: serial_loader_tx, direction: output, cell: sg13cmos5l_IOPadOut4mA, side: east}
+  - {name: scan_clk_pad, port: scan_clk, direction: input, cell: sg13cmos5l_IOPadIn, side: east}
+  - {name: scan_enable_pad, port: scan_enable, direction: input, cell: sg13cmos5l_IOPadIn, side: east}
+  - {name: scan_capture_pad, port: scan_capture, direction: input, cell: sg13cmos5l_IOPadIn, side: east}
+  - {name: scan_in_pad, port: scan_in, direction: input, cell: sg13cmos5l_IOPadIn, side: west}
+  - {name: scan_out_pad, port: scan_out, direction: output, cell: sg13cmos5l_IOPadOut4mA, side: west}
+  - {name: jtag_tck_pad, port: jtag_tck, direction: input, cell: sg13cmos5l_IOPadIn, side: west}
+  - {name: jtag_tms_pad, port: jtag_tms, direction: input, cell: sg13cmos5l_IOPadIn, side: west}
+  - {name: jtag_tdi_pad, port: jtag_tdi, direction: input, cell: sg13cmos5l_IOPadIn, side: west}
+  - {name: jtag_trst_n_pad, port: jtag_trst_n, direction: input, cell: sg13cmos5l_IOPadIn, side: north}
+  - {name: jtag_tdo_pad, port: jtag_tdo, direction: tri, cell: sg13cmos5l_IOPadTriOut4mA, side: north, enable: jtag_tdo_oe}

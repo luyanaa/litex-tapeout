@@ -147,10 +147,13 @@ class VexRiscvSoC(SoCCore):
             sram_origin = self.cpu.mem_map["sram"]
             loader_base = sram_origin >> 2
             loader_limit = loader_base + (4096 // 4) - 1
+            self.transport_owner = Signal(2, name="test_transport_owner")
             self.submodules.test_mode = TestModeController(
                 request=self.test_request, with_loader=True,
                 loader_base=loader_base, loader_limit=loader_limit,
-                scan_clock_icg=scan_clock_icg)
+                scan_clock_icg=scan_clock_icg,
+                scan_capture_sequencer=True,
+                transport_id=self.transport_owner)
             self.comb += [
                 self.pad_test_request.test_mode.eq(self.dft.test_mode_sync),
                 # A running March engine keeps MBIST ownership even after the
@@ -214,7 +217,6 @@ class VexRiscvSoC(SoCCore):
             # session, which is not a request any real host made.  The owner
             # is held until the controller has drained its current session;
             # JTAG wins only when both transports assert at the same time.
-            self.transport_owner = Signal(2, name="test_transport_owner")
             self.sync += [
                 If(self.transport_owner == 0,
                    If(self.jtag_request.test_mode,
@@ -328,7 +330,7 @@ class VexRiscvSoC(SoCCore):
                     control_cdc.busy,
                     control_cdc.rejected_sticky,
                     control_cdc.link_ready,
-                    Constant(0, 1),
+                    control_cdc.cancel_sticky,
                     control_cdc.command_sequence_hold,
                     Constant(0, 24),
                 ))
