@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 import os
+import re
 import subprocess
 
 from migen import Instance, Module, Signal
@@ -43,6 +44,48 @@ module litex_tapeout_reset_sync (
     assign rst = sync;
 endmodule
 """
+
+
+# Test-access registers run on TCK, the inverted TCK, or the BIST clock.  They
+# are the mechanism that drives scan, not functional state that ATPG should
+# scan; leaving them in the chain splits it by clock edge and, with a single
+# scan_in/scan_out pair, makes the chain planner refuse to stitch.  Marking the
+# names here covers the direct, one-bit registers; Difetto also excludes whole
+# clock domains by net (DFT_SCAN_EXCLUDE_CLOCKS), which is what survives
+# synthesis renaming and ``splitnets`` for vectors and nested test logic.
+_TEST_LOGIC_PREFIXES = (
+    "tap_",
+    "asicjtagtap_",
+    "control_cdc_",
+    "teststatuscdc_",
+    "testmodecontroller_",
+    "mbist_ram_",
+    "mbist_rom_",
+    "phy_",
+    "test_mode_",
+)
+
+_NO_SCAN_REG = re.compile(
+    r"^(?P<indent>[ \t]*)(?P<attrs>(?:\(\*[^*]*\*\)\s*)*)reg"
+    r"(?P<rest>\s+(?:\[[^\]]+\]\s+)?(?P<name>[A-Za-z_]\w*)\s*;)",
+    re.MULTILINE,
+)
+
+
+def mark_test_logic_no_scan(source):
+    """Add ``no_scan`` to test-access registers in generated Verilog."""
+
+    def replace(match):
+        if not match.group("name").startswith(_TEST_LOGIC_PREFIXES):
+            return match.group(0)
+        attrs = match.group("attrs")
+        if "no_scan" in attrs:
+            return match.group(0)
+        return (f'{match.group("indent")}{attrs}'
+                f'(* no_scan = 1, dft_exclude_reason = "test_logic" *)'
+                f' reg{match.group("rest")}')
+
+    return _NO_SCAN_REG.sub(replace, source)
 
 
 class ASICAsyncResetSynchronizerImpl(Module):
@@ -386,6 +429,7 @@ class ASICPlatform(GenericPlatform):
             output.memory_init = externalized
             self.toolchain.memory_manifest = externalized
             self.toolchain.lowered_memories = lowered
+        output.set_main_source(mark_test_logic_no_scan(output.main_source))
         self.toolchain.generated_source = output.main_source
         return output
 

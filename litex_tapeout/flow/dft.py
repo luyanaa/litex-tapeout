@@ -157,6 +157,10 @@ class DftContract:
     #: The module scan insertion is confined to.  ``None`` means the whole
     #: design, which at chip level would put boundary scan registers on pads.
     top_module: str | None = None
+    #: Clock nets whose flops are test-access logic, not functional state.
+    #: They are clocked by the tester (TCK/BIST) and cannot share a scan chain
+    #: with the system clock, so ``scan_replace`` must leave them alone.
+    scan_exclude_clocks: tuple = ()
 
     def to_config(self, mapping_path=None):
         return difetto_config(self, mapping_path)
@@ -258,7 +262,7 @@ def dft_contract(instances, library_cells, library, *, test_mode_pin="test_mode"
                  scan_in="scan_in", scan_out="scan_out", scan_enable="scan_enable",
                  scan_clock="scan_clk", control_pins=(), reset_pins=(), clock_pins=(),
                  macro_cut_supported=_AUTO_DETECT, scan_enable_wire=None,
-                 top_module=None):
+                 top_module=None, scan_exclude_clocks=()):
     """Derive the DFT contract from the macro instances the flow already has.
 
     ``scan_enable_wire`` is the net the scan cells' shift enable must be bound
@@ -358,7 +362,8 @@ def dft_contract(instances, library_cells, library, *, test_mode_pin="test_mode"
                        rules=rules, blockers=blockers,
                        macro_cut_supported=supported,
                        scan_enable_wire=scan_enable_wire,
-                       top_module=top_module)
+                       top_module=top_module,
+                       scan_exclude_clocks=tuple(scan_exclude_clocks))
 
 
 def macro_cut_arguments(contract):
@@ -424,6 +429,7 @@ def difetto_config(contract, mapping_path=None):
                                else entry
                                for entry in contract.macro_cut_list],
         "DFT_MACRO_TEST_PORTS": dict(contract.macro_test_ports),
+        "DFT_SCAN_EXCLUDE_CLOCKS": list(contract.scan_exclude_clocks),
     }
     if contract.test_mode_pin and contract.test_mode_pin not in config["DFT_BSCAN_EXCLUDE_IO"]:
         raise DftError(

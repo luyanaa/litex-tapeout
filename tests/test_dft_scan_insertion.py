@@ -50,6 +50,31 @@ def test_scan_replace_loads_libraries_before_netlist(tmp_path, monkeypatch):
     assert calls[-1] == ("write_verilog", "scan.v")
 
 
+def test_scan_replace_marks_excluded_clock_domains(tmp_path, monkeypatch):
+    calls = []
+
+    class Design:
+        def run_pass(self, *args):
+            calls.append(args)
+
+    monkeypatch.setitem(sys.modules, "ys_common",
+                        SimpleNamespace(ys=SimpleNamespace(Design=Design)))
+    monkeypatch.setenv("DIFETTO_PLUGIN", "/tools/custom-difetto.so")
+    monkeypatch.setenv("_libs_synth", "/pdk/standard cells.lib")
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({
+        "DESIGN_NAME": "top", "DFT_TOP_MODULE": None,
+        "DFT_JSON_MAPPING": "mapping.json",
+        "DFT_SCAN_EXCLUDE_CLOCKS": ["bist_clk", "jtag_tck"],
+    }))
+    script = runpy.run_path(str(SCAN_SCRIPT))
+    script["scan_replace"].callback("scan.v", str(config), "mapped.v")
+    assert ("select", "-set", "exclude_clock0", "top/w:bist_clk") in calls
+    assert ("select", "-set", "exclude_clock1", "top/w:jtag_tck") in calls
+    assert ("setattr", "-set", "no_scan", "1", "@exclude_cells0") in calls
+    assert ("setattr", "-set", "no_scan", "1", "@exclude_cells1") in calls
+
+
 @pytest.fixture(scope="module")
 def eda():
     """Use installed tools, or the known LibreLane shell; never install tools."""

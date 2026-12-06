@@ -38,9 +38,9 @@ than pretending a boundary test exists.
 
 from migen import (Case, Cat, ClockDomain, ClockDomainsRenamer, ClockSignal,
                    Constant, If, Module, Mux, Signal)
+from migen.genlib.fsm import FSM, NextState
 from migen.genlib.resetsync import AsyncResetSynchronizer
 
-from litex.soc.cores.jtag import JTAGTAPFSM
 from litex_tapeout.ip.clocking import ClockInverter
 from litex_tapeout.ip.test_access import JtagDataRegister
 
@@ -202,6 +202,60 @@ class ASICJTAGEndpoint(Module):
         self.sel = sel
 
 
+class ASICJTAGTAPFSM(Module):
+    """IEEE 1149.1 TAP state machine with true combinational decoders.
+
+    LiteX's ``JTAGTAPFSM`` creates its ``ongoing`` signals as plain
+    ``Signal()`` objects and assigns them with ``eq(1)`` inside ``fsm.act``.
+    Migen then infers a hold for those signals in every other state, so
+    ``TEST_LOGIC_RESET`` stays high after reset and keeps the IR (and the
+    PHY) in reset forever.  ``fsm.ongoing`` adds the missing default-0
+    assignment; the transition table is identical to the IEEE TAP.
+    """
+
+    def __init__(self, tms):
+        self.submodules.fsm = fsm = FSM(reset_state="TEST_LOGIC_RESET")
+
+        transitions = [
+            ("TEST_LOGIC_RESET", "RUN_TEST_IDLE", "TEST_LOGIC_RESET"),
+            ("RUN_TEST_IDLE", "RUN_TEST_IDLE", "SELECT_DR_SCAN"),
+            ("SELECT_DR_SCAN", "CAPTURE_DR", "SELECT_IR_SCAN"),
+            ("CAPTURE_DR", "SHIFT_DR", "EXIT1_DR"),
+            ("SHIFT_DR", "SHIFT_DR", "EXIT1_DR"),
+            ("EXIT1_DR", "PAUSE_DR", "UPDATE_DR"),
+            ("PAUSE_DR", "PAUSE_DR", "EXIT2_DR"),
+            ("EXIT2_DR", "SHIFT_DR", "UPDATE_DR"),
+            ("UPDATE_DR", "RUN_TEST_IDLE", "SELECT_DR_SCAN"),
+            ("SELECT_IR_SCAN", "CAPTURE_IR", "TEST_LOGIC_RESET"),
+            ("CAPTURE_IR", "SHIFT_IR", "EXIT1_IR"),
+            ("SHIFT_IR", "SHIFT_IR", "EXIT1_IR"),
+            ("EXIT1_IR", "PAUSE_IR", "UPDATE_IR"),
+            ("PAUSE_IR", "PAUSE_IR", "EXIT2_IR"),
+            ("EXIT2_IR", "SHIFT_IR", "UPDATE_IR"),
+            ("UPDATE_IR", "RUN_TEST_IDLE", "SELECT_DR_SCAN"),
+        ]
+
+        # fsm.ongoing() adds the state==name assignment.  Migen's Case
+        # lowering adds a hold for a decoder that is not assigned in every
+        # branch, so each state also clears all the other decoders.  Without
+        # this, TEST_LOGIC_RESET stays high after the first reset and holds
+        # the IR in reset.
+        decoders = {}
+        for name, _, _ in transitions:
+            decoders[name] = fsm.ongoing(name)
+            setattr(self, name, decoders[name])
+        for name, on_zero, on_one in transitions:
+            fsm.act(name,
+                    If(tms,
+                       NextState(on_one),
+                       ).Else(
+                           NextState(on_zero),
+                       ),
+                    *[decoder.eq(0) for other, decoder in decoders.items()
+                      if other != name],
+                    )
+
+
 class ASICJTAGTAP(Module):
     """A 5-bit IEEE 1149.1 TAP on plain ASIC pins.
 
@@ -282,7 +336,8 @@ class ASICJTAGTAP(Module):
             self.cd_jtag_neg, ~self.trst_n)
 
         # TAP state machine.  It is reused, not reimplemented.
-        self.submodules.tap = ClockDomainsRenamer("jtag")(JTAGTAPFSM(self.tms))
+        self.submodules.tap = ClockDomainsRenamer("jtag")(
+            ASICJTAGTAPFSM(self.tms))
 
         # IR shift/capture on the rising edge; active instruction is latched
         # on the falling edge in Update-IR so a Shift-IR value never selects a

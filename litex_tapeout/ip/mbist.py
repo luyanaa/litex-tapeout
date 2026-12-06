@@ -133,7 +133,8 @@ class MarchCController(Module):
     is what makes the cycle budget below independent of the system frequency.
     """
 
-    def __init__(self, words=1024, fault_inject=True, clock_domain="sys"):
+    def __init__(self, words=1024, fault_inject=True, clock_domain="sys",
+                 grant=None):
         if not 1 < words <= (1 << ADDR_WIDTH):
             raise ValueError(f"words must be in 2..{1 << ADDR_WIDTH}, got {words}")
         self.words = words
@@ -143,6 +144,14 @@ class MarchCController(Module):
         sync = getattr(self.sync, clock_domain)
 
         self.bist = BistPorts()
+        # Grant after synchronisation into this engine's clock domain.  With a
+        # separate test clock the caller passes the second synchroniser stage;
+        # a single-domain design leaves this None and uses the raw ownership
+        # level, which is already local.
+        self.grant = (Signal(name="mbist_engine_grant")
+                      if grant is None else grant)
+        if grant is None:
+            self.comb += self.grant.eq(self.bist.grant)
         self.dout = Signal(WIDTH, name="mbist_dout")  # A_DOUT, one cycle after a read
         self.start = Signal(name="mbist_start")
         self.abort = Signal(name="mbist_abort")
@@ -223,7 +232,7 @@ class MarchCController(Module):
             # the functional bridge has no pending transaction, so the macro's
             # clock mux switches with MEN/WEN/REN deasserted.
             self.bist.en.eq((~fsm.ongoing("IDLE") & ~fsm.ongoing("DONE"))
-                            & self.bist.grant),
+                            & self.grant),
             self.abort_ack.eq(self.abort & fsm.ongoing("IDLE")),
             self.bist.adr.eq(addr),
             self.bist.bm.eq(FULL),
@@ -273,7 +282,7 @@ class MarchCController(Module):
         ]
 
         fsm.act("IDLE",
-                If(self.start & self.bist.grant,
+                If(self.start & self.grant,
                    If(has_read,
                       NextState("READ"),
                       ).Else(
@@ -350,10 +359,19 @@ class MbistCSR(Module, AutoCSR):
                  bist_clock_domain=None):
         self.bist_clock_domain = bist_clock_domain
         domain = "sys" if bist_clock_domain is None else bist_clock_domain
+        # The engine must not use the raw ownership level in a functional
+        # decision: with a separate test clock that level is asynchronous.
+        # Create its second synchroniser stage first so MarchCController can
+        # use it for `bist.en` and the IDLE->READ/WRITE transition.
+        grant_sync = grant_sync_prev = None
+        if bist_clock_domain is not None:
+            grant_sync = Signal(name="mbist_grant_sync")
+            grant_sync_prev = Signal(name="mbist_grant_sync_prev")
         # submodule, not a plain attribute: the controller's combinational
         # drives of the BIST port only reach the netlist when migen collects it
         self.submodules.ctrl = MarchCController(
-            words=words, fault_inject=with_fault_inject, clock_domain=domain)
+            words=words, fault_inject=with_fault_inject, clock_domain=domain,
+            grant=grant_sync_prev)
         self.bist = self.ctrl.bist
         self.dout = self.ctrl.dout
         # a BIRA analyzer sits beside the CSR bank, not inside it: the stream is
@@ -497,11 +515,8 @@ class MbistCSR(Module, AutoCSR):
         start_ack_prev = Signal(name="mbist_start_ack_prev")
         start_reject_sync = Signal(name="mbist_start_reject_sync")
         start_reject_prev = Signal(name="mbist_start_reject_prev")
-        grant_sync = Signal(name="mbist_grant_sync")
-        grant_sync_prev = Signal(name="mbist_grant_sync_prev")
-        for signal in (start_sync, start_sync_prev, start_ack_sync,
-                       start_ack_prev, start_reject_sync, start_reject_prev,
-                       grant_sync, grant_sync_prev):
+        for signal in (start_sync, start_sync_prev, grant_sync,
+                       grant_sync_prev):
             signal.attr.add("async_reg")
             signal.attr.add("keep")
         sync_bist += [
@@ -534,14 +549,17 @@ class MbistCSR(Module, AutoCSR):
         # Completion still uses a toggle: it is one bit, and the multi-bit result
         # is copied into sys only after that event has crossed.
         done_toggle = Signal(name="mbist_done_toggle")
+        done_meta = Signal(name="mbist_done_meta")
         done_sync = Signal(name="mbist_done_sync")
         done_sync_prev = Signal(name="mbist_done_sync_prev")
-        for signal in (done_sync, done_sync_prev):
+        for signal in (done_meta, done_sync):
             signal.attr.add("async_reg")
             signal.attr.add("keep")
+        done_sync_prev.attr.add("keep")
         sync_bist += If(self.ctrl.done, done_toggle.eq(~done_toggle))
         self.sync += [
-            done_sync.eq(done_toggle),
+            done_meta.eq(done_toggle),
+            done_sync.eq(done_meta),
             done_sync_prev.eq(done_sync),
         ]
         run_done = Signal(name="mbist_run_done")
@@ -562,11 +580,18 @@ class MbistCSR(Module, AutoCSR):
         abort_sync = Signal(name="mbist_abort_sync")
         abort_sync_prev = Signal(name="mbist_abort_sync_prev")
         abort_request = Signal(name="mbist_abort_request")
+        abort_ack_meta = Signal(name="mbist_abort_ack_meta")
         abort_ack_sync = Signal(name="mbist_abort_ack_sync")
         abort_ack_prev = Signal(name="mbist_abort_ack_prev")
-        for signal in (abort_sync, abort_sync_prev, abort_ack_sync,
-                       abort_ack_prev):
+        start_ack_meta = Signal(name="mbist_start_ack_meta")
+        start_reject_meta = Signal(name="mbist_start_reject_meta")
+        for signal in (abort_sync, abort_sync_prev,
+                       abort_ack_meta, abort_ack_sync,
+                       start_ack_meta, start_ack_sync,
+                       start_reject_meta, start_reject_sync):
             signal.attr.add("async_reg")
+            signal.attr.add("keep")
+        for signal in (abort_ack_prev, start_ack_prev, start_reject_prev):
             signal.attr.add("keep")
         self.comb += abort_request.eq(start_timeout | self.external_abort)
         sync_bist += [
@@ -574,11 +599,14 @@ class MbistCSR(Module, AutoCSR):
             abort_sync_prev.eq(abort_sync),
         ]
         self.sync += [
-            abort_ack_sync.eq(self.ctrl.abort_ack),
+            abort_ack_meta.eq(self.ctrl.abort_ack),
+            abort_ack_sync.eq(abort_ack_meta),
             abort_ack_prev.eq(abort_ack_sync),
-            start_ack_sync.eq(start_ack_bist),
+            start_ack_meta.eq(start_ack_bist),
+            start_ack_sync.eq(start_ack_meta),
             start_ack_prev.eq(start_ack_sync),
-            start_reject_sync.eq(start_reject_bist),
+            start_reject_meta.eq(start_reject_bist),
+            start_reject_sync.eq(start_reject_meta),
             start_reject_prev.eq(start_reject_sync),
         ]
 

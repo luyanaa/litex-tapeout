@@ -397,7 +397,7 @@ def _check_dft_dependencies(env):
         "from librelane.flows import Flow; from pyosys import libyosys as ys; "
         "assert Flow.factory.get('DifettoPNR'), 'DifettoPNR is not registered'; "
         "assert all(shutil.which(t) for t in ('librelane', 'openroad')), 'missing LibreLane/OpenROAD'; "
-        "ys.Design().run_pass('plugin', '-i', os.environ['DIFETTO_PLUGIN'])"
+        "ys.Design().run_pass(ys.StringVector(['plugin', '-i', os.environ['DIFETTO_PLUGIN']]))"
     )
     try:
         _run_librelane(["python3", "-c", probe], env)

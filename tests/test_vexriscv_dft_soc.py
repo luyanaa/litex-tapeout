@@ -56,10 +56,10 @@ class VexRiscvDftSoCTest(unittest.TestCase):
         # still one command behind.
         self.assertIn(
             "control_cdc_test_control_command_hold <= "
-            "test_control_jtagdataregister_shift_value;", self.verilog)
+            "tap_test_control_jtagdataregister_shift_value;", self.verilog)
         self.assertNotIn(
             "control_cdc_test_control_command_hold <= "
-            "test_control_jtagdataregister_update_value;", self.verilog)
+            "tap_test_control_jtagdataregister_update_value;", self.verilog)
 
     def test_transport_requests_are_selected_whole(self):
         self.assertIn("test_transport_owner", self.verilog)

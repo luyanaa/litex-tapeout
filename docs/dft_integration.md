@@ -2871,3 +2871,35 @@ LVS/Magic DRC 未跑：与 `core_fp1` 相同，flow gating 跳过了
 tapeout 前必须用 `results/core_eco/gds/vexriscv.gds` +
 `results/core_eco/nl/vexriscv.nl.v` 补跑 LVS，并把
 `design__lvs_error__count=0` 写回签核记录。
+
+### 25.10 Difetto.Chain 已跑通（2026-12-06）
+
+在 `build/ihp130/dft_pnr_vsmshc5v` 的 fresh run（`vsmshc5v_chain3`）里，
+`Difetto.Chain` 在 detailed placement 之后真正完成，输出网表与 chain 契约一致：
+
+| 项 | 结果 |
+|---|---|
+| chain 数 | **1**（`no_mix`） |
+| scan cell | **3405**，全部 `CLK=sys_clk` |
+| chain 端点 | 首级 `SCD=scan_in`，末级 `Q=storage_dat1[2]` → `assign scan_out` |
+| SCE | 3405/3405 为 `test_mode_scan_enable` |
+| chain YAML | 3405 项，顺序与网表逐项 `Q → 下一级 SCD` 完全一致 |
+| BSR / TCK / BIST cell | 0 个进入内部链 |
+
+过程中修掉的两个结构性错误：
+
+1. **per-wire `no_scan` 不够**。`splitnets` 和多比特/嵌套 test logic 会在综合
+   后重命名，`(* no_scan *)` 只对直接的一比特寄存器可靠。新增
+   `DFT_SCAN_EXCLUDE_CLOCKS`，由 `scan_replace` 按 cell 的 `CLK` 连接标记
+   `no_scan`；当前排除 `bist_clk`、`jtag_tck`、`jtag_neg_clk`、`scan_clk`。
+   这样功能链固定只含 `sys_clk` 域，测试通路仍由 JTAG/BIST 自己控制。
+2. **boundary-scan 排除表用了不存在的端口名**。`DFT_BSCAN_EXCLUDE_IO` 只写了
+   `serial_loader_rx/tx`，漏了 `serial_rx/tx` 和 `jtag_tdo_oe`，BoundaryScan
+   因此生成 3 个 `scan_clk` 域的 BSR，Chain 把它们规划成第二条链。端口名与
+   `vexriscv.v` 对齐后 BSR 数为 0，链数收敛为 1。
+
+本轮**保留 2.0 ns**（`CLOCK_PERIOD: 20`，`sys` 20 ns / `bist`、`scan` 40 ns /
+`tck` 100 ns），没有批准 2.5 ns。`Difetto.Chain` 之后的 CTS、route、全角 STA
+尚未跑；完整 chip PnR 后仍需重新检查 scan chain 是否被 resynthesis 改变、
+`keep`/`no_scan`/时钟控制 net 是否保留、CTS 与物理 reorder 是否改变测试结构，
+以及 ATPG pattern 是否仍对应最终 netlist，不能继承 core-level 的 signoff 结论。

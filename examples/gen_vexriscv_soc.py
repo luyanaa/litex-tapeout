@@ -238,6 +238,31 @@ class VexRiscvSoC(SoCCore):
                           ),
                    ),
             ]
+            # The owner register is updated on the same edge that accepts a
+            # new transport, but the selected record is still the old one in
+            # that cycle.  A one-cycle JTAG start command would therefore be
+            # dropped before TestModeController could see it.  Hold it at the
+            # arbitration boundary until the JTAG record is the selected one;
+            # the controller's own pending bit still covers QUIESCE/ACQUIRE.
+            self.jtag_mbist_start_prev = Signal(
+                name="jtag_mbist_start_prev")
+            self.jtag_mbist_start_pending = Signal(
+                name="jtag_mbist_start_pending")
+            self.sync += [
+                self.jtag_mbist_start_prev.eq(
+                    self.jtag_request.mbist_start),
+                If(~self.jtag_request.test_mode
+                   | (self.jtag_request.mode != MODE_MBIST),
+                   self.jtag_mbist_start_pending.eq(0),
+                   ).Elif(self.jtag_request.mbist_start
+                          & ~self.jtag_mbist_start_prev
+                          & (self.transport_owner != 2),
+                          self.jtag_mbist_start_pending.eq(1),
+                          ).Elif((self.transport_owner == 2)
+                                 & self.jtag_mbist_start_pending,
+                                 self.jtag_mbist_start_pending.eq(0),
+                                 ),
+            ]
             selected_pad = [
                 self.test_request.test_mode.eq(
                     self.pad_test_request.test_mode),
@@ -278,7 +303,8 @@ class VexRiscvSoC(SoCCore):
                 self.test_request.capture_request.eq(
                     self.jtag_request.capture_request),
                 self.test_request.mbist_start.eq(
-                    self.jtag_request.mbist_start),
+                    self.jtag_request.mbist_start
+                    | self.jtag_mbist_start_pending),
                 self.test_request.mbist_abort.eq(
                     self.jtag_request.mbist_abort),
                 self.test_request.loader_enable.eq(

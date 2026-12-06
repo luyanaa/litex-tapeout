@@ -155,12 +155,16 @@ class VexRiscvMbistSoCTest(unittest.TestCase):
     # named `mbist_*` inside `MbistCSR`, so the instance adds a second prefix.
     # The sending side of each direction sits with the domain that owns the event.
     SYSTEM_HANDSHAKE = ("mbist_run_active", "mbist_done_sticky",
-                        "mbist_start_level", "mbist_start_ack_sync",
-                        "mbist_start_ack_prev", "mbist_start_reject_sync",
-                        "mbist_start_reject_prev", "mbist_start_rejected",
+                        "mbist_start_level", "mbist_start_ack_meta",
+                        "mbist_start_ack_sync", "mbist_start_ack_prev",
+                        "mbist_start_reject_meta",
+                        "mbist_start_reject_sync", "mbist_start_reject_prev",
+                        "mbist_start_rejected",
                         "mbist_start_timeout", "mbist_timeout_count",
-                        "mbist_abort_ack_sync", "mbist_abort_ack_prev",
-                        "mbist_done_sync", "mbist_done_sync_prev",
+                        "mbist_abort_ack_meta", "mbist_abort_ack_sync",
+                        "mbist_abort_ack_prev",
+                        "mbist_done_meta", "mbist_done_sync",
+                        "mbist_done_sync_prev",
                         "mbist_errors_csr", "mbist_fail_csr",
                         "mbist_fail_bits_csr", "mbist_failed_csr")
     BIST_HANDSHAKE = ("mbist_start_sync", "mbist_start_sync_prev",
