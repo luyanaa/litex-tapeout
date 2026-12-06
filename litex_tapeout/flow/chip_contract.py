@@ -194,12 +194,16 @@ def sdc(contract):
         lines.append("")
         lines.append(f"# Bundled-data CDC budget between {cdc['anchor']} and the "
                      "test clocks.")
+        lines.append("# -ignore_clock_latency is OpenSTA's data-path-only form; "
+                     "-datapath_only is not a")
+        lines.append("# keyword OpenSTA accepts, and an unknown flag aborts the "
+                     "whole PnR run.")
         for target in cdc["domains"]:
             lines.append(
-                f"set_max_delay -datapath_only {cdc['max_delay']} "
+                f"set_max_delay -ignore_clock_latency {cdc['max_delay']} "
                 f"-from [get_clocks {cdc['anchor']}] -to [get_clocks {target}]")
             lines.append(
-                f"set_max_delay -datapath_only {cdc['max_delay']} "
+                f"set_max_delay -ignore_clock_latency {cdc['max_delay']} "
                 f"-from [get_clocks {target}] -to [get_clocks {cdc['anchor']}]")
 
     lines += [

@@ -10,7 +10,11 @@ holds the three things that can silently break the arrangement:
 * the contract reporting the truth about the checkout it is paired with.
 """
 
+import json
+import runpy
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -66,6 +70,37 @@ def test_the_patched_plugin_passes_the_cut_list_on():
     assert '"-macro"' in source
     assert "DFT_MACRO_CUT_LIST" in source
     assert source.index("DFT_MACRO_CUT_LIST") < source.index('"-macro"')
+
+
+def test_cut_loads_macro_definitions_before_cutting(tmp_path, monkeypatch):
+    calls = []
+
+    class Design:
+        def run_pass(self, *args):
+            calls.append(args)
+
+        def add_blackbox_models(self, models, **kwargs):
+            calls.append(("blackboxes", models, kwargs))
+
+    monkeypatch.setitem(sys.modules, "ys_common",
+                        SimpleNamespace(ys=SimpleNamespace(Design=Design)))
+    monkeypatch.setenv("DIFETTO_PLUGIN", "/tools/difetto.so")
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({
+        "DESIGN_NAME": "top", "DFT_TOP_MODULE": None,
+        "DFT_BSCAN_EXCLUDE_IO": [], "DFT_MACRO_CUT_LIST": ["u_sram"],
+        "DFT_JSON_MAPPING": "mapping.json", "DFT_TEST_MODE_WIRE": "test_mode",
+        "DFT_TEST_CLOCK_WIRE": "scan_clk",
+        "MACROS": {"sram": {"vh": ["sram_bb.v"]}},
+    }))
+    script = runpy.run_path(str(dft.DIFETTO_ROOT / dft.CUT_SCRIPT))
+    script["cut"].callback("cut.v", str(config), "input.v")
+    assert calls[0] == ("plugin", "-i", "/tools/difetto.so")
+    models = calls.index(("blackboxes", ["sram_bb.v"],
+                          {"includes": [], "defines": []}))
+    cut = next(i for i, call in enumerate(calls) if call[0] == "sdff_cut")
+    assert models < calls.index(("read_verilog", "input.v")) < cut
+    assert calls[cut][-2:] == ("-macro", "u_sram")
 
 
 def test_the_contract_reports_the_checkout_it_is_paired_with():

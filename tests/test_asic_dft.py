@@ -33,6 +33,45 @@ def test_the_scan_ports_are_kept_from_synthesis():
         assert "keep" in signal.attr, signal
 
 
+def test_scan_out_is_driven_before_scan_insertion():
+    """``scan_out`` is a scan-insertion point, not an undriven pad.
+
+    The stitched chain's last Q is what really drives it, and that connection
+    only exists after DFT insertion.  Until then the net must still have a
+    driver: an undriven net makes the pad float on a bare die, and LibreLane's
+    ``Checker.YosysSynthChecks`` refuses the netlist outright.
+
+    The driver has to be a register, not a constant.  ``opt_clean`` folds a
+    constant through the ``scan_out = dft_scan_out_N`` alias before insertion
+    runs, so the pad would be hard-wired to zero and Difetto's
+    ``module.connect(sink, last)`` would end up driving a wire nothing reads.
+    """
+    endpoint = ASICDftEndpoint(chains=2)
+    source = str(verilog.convert(endpoint, ios={signal for signal in endpoint.ports()}))
+    for index in range(2):
+        name = f"scan_out_{index}"
+        assert f"{name} <=" in source, (
+            f"{name} has no driver; scan insertion would leave the pad floating")
+    # and it is not a constant tie-off
+    assert "assign scan_out_0 = 1'b0" not in source
+
+
+def test_scan_out_parking_register_reads_zero():
+    endpoint = ASICDftEndpoint(chains=1)
+    seen = []
+
+    def generator():
+        yield
+        yield endpoint.scan_in[0].eq(1)
+        yield
+        seen.append((yield endpoint.scan_out[0]))
+        yield
+        seen.append((yield endpoint.scan_out[0]))
+
+    run_simulation(endpoint, generator())
+    assert seen == [0, 0]
+
+
 def test_the_cpu_is_held_while_the_design_is_in_test_mode():
     endpoint = ASICDftEndpoint(chains=1)
     seen = []

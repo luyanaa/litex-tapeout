@@ -10,12 +10,21 @@ reproducible.
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
-from litex_tapeout.flow import chip_contract
-
-
 ROOT = Path(__file__).resolve().parents[1]
+# The script is the only writer of the three chip artefacts and is meant to be
+# run directly, so it must not depend on the caller having put the repository
+# on PYTHONPATH.  Without this, ``tests/test_chip_wrapper.py`` -- the test that
+# proves the checked-in files are reproducible -- only passes in a shell where
+# PYTHONPATH happens to be set.
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from litex_tapeout.flow import chip_contract  # noqa: E402
+
+
 DEFAULT_CONTRACT = ROOT / "flow/ihp130/vexriscv_chip/pad_contract.yaml"
 
 

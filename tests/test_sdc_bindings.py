@@ -1,3 +1,6 @@
+import shutil
+import subprocess
+import tempfile
 import textwrap
 from pathlib import Path
 
@@ -37,7 +40,7 @@ def test_a_resolvable_sdc_reports_no_problems(tmp_path):
         create_clock -name tck -period 100 [get_ports {jtag_tck}]
         create_generated_clock -name jtag_neg -source [get_ports {jtag_tck}] \\
             -invert -divide_by 1 [get_nets {jtag_neg_clk}]
-        set_max_delay -datapath_only 2 -from [get_clocks {sys}] -to [get_clocks {tck}]
+        set_max_delay -ignore_clock_latency 2 -from [get_clocks {sys}] -to [get_clocks {tck}]
     """)
     result = sdc_bindings.sdc_object_bindings(sdc, netlist, module="core")
     assert result["problems"] == []
@@ -72,7 +75,7 @@ def test_a_clock_the_sdc_never_creates_is_reported(tmp_path):
     netlist = _write(tmp_path, "core.v", NETLIST)
     sdc = _write(tmp_path, "core.sdc", """
         create_clock -name sys -period 20 [get_ports {sys_clk}]
-        set_max_delay -datapath_only 2 -from [get_clocks {sys}] -to [get_clocks {ghost}]
+        set_max_delay -ignore_clock_latency 2 -from [get_clocks {sys}] -to [get_clocks {ghost}]
     """)
     result = sdc_bindings.sdc_object_bindings(sdc, netlist, module="core")
     assert any("ghost" in problem for problem in result["problems"])
@@ -152,3 +155,46 @@ def test_the_checked_in_core_and_chip_sdc_bind_to_their_own_netlists():
         bindings = sdc_bindings.sdc_object_bindings(
             chip / "chip_top.sdc", out, module="chip_top")
     assert bindings["problems"] == []
+
+
+#: Constructs that ``read_sdc`` rejects outright.  An unknown keyword or command
+#: is not a warning in OpenSTA: it aborts the read, the step fails with an
+#: "unexpected error", and LibreLane quits the whole run.
+UNSUPPORTED_BY_OPENSTA = ("-datapath_only", "set_bus_skew")
+
+
+def _generated_sdc_files():
+    root = Path(__file__).resolve().parents[1]
+    return [root / "flow/ihp130/vexriscv_chip/chip_top.sdc"]
+
+
+def test_the_checked_in_sdc_uses_no_construct_opensta_rejects():
+    for path in _generated_sdc_files():
+        # Comments may name the rejected construct to explain why it is absent;
+        # only what ``read_sdc`` would actually execute matters.
+        code = "\n".join(line for line in path.read_text(encoding="utf-8").splitlines()
+                         if not line.lstrip().startswith("#"))
+        for construct in UNSUPPORTED_BY_OPENSTA:
+            assert construct not in code, (
+                f"{path.name} emits {construct!r}, which OpenSTA rejects; "
+                "use -ignore_clock_latency or record the budget as a comment")
+
+
+def test_opensta_really_lacks_the_constructs_the_sdc_avoids():
+    """Guard the guard: the reason those constructs are banned is a tool fact.
+
+    ``help`` needs no design, so this checks the tool's own command table.  If a
+    future OpenSTA grows ``set_bus_skew``, the bus-skew budget in
+    ``ASICToolchain`` can become a real constraint again instead of a comment.
+    """
+    sta = shutil.which("sta")
+    if sta is None:
+        pytest.skip("OpenSTA is not installed")
+    result = subprocess.run(
+        [sta, "-no_init", "-exit"],
+        input="help set_max_delay\nhelp set_bus_skew\n",
+        text=True, capture_output=True, check=False)
+    output = result.stdout + result.stderr
+    assert "-ignore_clock_latency" in output, output
+    assert "-datapath_only" not in output, output
+    assert "no commands match 'set_bus_skew'" in output, output

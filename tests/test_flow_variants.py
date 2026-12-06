@@ -1,5 +1,7 @@
 """One flow family, two variants: structural DFT off and on."""
 
+import copy
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -103,10 +105,14 @@ def test_analog_pins_can_never_reach_boundary_scan():
     assert set(on.config["DFT_MACRO_CUT_LIST"]) == {"u_sram", "u_bandgap"}
 
 
-def test_mbist_entry_matches_the_implemented_march_sequence():
-    _, on = variants.variants({"DESIGN_NAME": "vexriscv"}, contract((SRAM, SECOND)),
-                              mapping_path=Path("m.json"))
-    mbist = on.config["meta"]["mbist"]
+def test_mbist_sidecar_matches_the_implemented_march_sequence(tmp_path):
+    paths = variants.write_variants({"DESIGN_NAME": "vexriscv"}, tmp_path,
+                                    contract((SRAM, SECOND)))
+    assert paths["mbist"].name == "mbist_plan.json"
+    mbist = json.loads(paths["mbist"].read_text())
+    on = yaml.safe_load(paths["dft"].read_text())
+    assert on["meta"] == {"flow": "DifettoPNR"}
+    assert "mbist" not in on
     assert mbist["algorithm"] == "march-c-minus"
     assert mbist["words"] == 1024
     assert mbist["operations_per_macro"] == 10_240
@@ -126,7 +132,10 @@ def test_base_with_dft_keys_is_refused():
 
 
 def test_variants_differ_only_in_dft(tmp_path):
-    base = {"DESIGN_NAME": "vexriscv", "CLOCK_PERIOD": 20, "VDD_NETS": ["VDD"]}
+    base = {"DESIGN_NAME": "vexriscv", "CLOCK_PERIOD": 20, "VDD_NETS": ["VDD"],
+            "SYNTH_WRITE_NOATTR": True,
+            "meta": {"version": 3, "flow": "Classic", "substituting_steps": {"A": "B"}}}
+    original = copy.deepcopy(base)
     paths = variants.write_variants(base, tmp_path, contract((SRAM, SECOND)))
     off = yaml.safe_load(paths["base"].read_text())
     on = yaml.safe_load(paths["dft"].read_text())
@@ -135,8 +144,35 @@ def test_variants_differ_only_in_dft(tmp_path):
     assert off == base
     added = set(on) - set(off)
     assert added <= variants.DFT_KEYS
-    assert {key: on[key] for key in off} == off
+    assert base == original
+    assert {key: on[key] for key in off if key not in ("meta", "SYNTH_WRITE_NOATTR")} == {
+        key: value for key, value in off.items() if key not in ("meta", "SYNTH_WRITE_NOATTR")}
+    assert on["SYNTH_WRITE_NOATTR"] is False
+    assert on["meta"] == {**off["meta"], "flow": "DifettoPNR"}
     assert on["DESIGN_NAME"] == off["DESIGN_NAME"]
+
+
+@pytest.mark.parametrize("noattr", [None, True, False])
+def test_dft_always_preserves_attributes_without_changing_off(noattr):
+    base = {"DESIGN_NAME": "vexriscv"}
+    if noattr is not None:
+        base["SYNTH_WRITE_NOATTR"] = noattr
+    off, on = variants.variants(base, contract(), mapping_path=Path("m.json"))
+    assert off.config == base
+    assert on.config["SYNTH_WRITE_NOATTR"] is False
+    assert on.config["DFT_SCAN_IN_PATTERN"] == "scan_in"
+    assert on.config["DFT_SCAN_OUT_PATTERN"] == "scan_out"
+
+
+def test_unrelated_difetto_config_additions_are_rejected(monkeypatch):
+    monkeypatch.setattr(variants, "difetto_config", lambda *args: {"CLOCK_PERIOD": 100})
+    with pytest.raises(dft.DftError, match="does not own"):
+        variants.variants({"CLOCK_PERIOD": 20}, contract(), mapping_path=Path("m.json"))
+
+
+def test_mbist_sidecar_honours_word_count(tmp_path):
+    paths = variants.write_variants({}, tmp_path, contract(), sram_words=16)
+    assert json.loads(paths["mbist"].read_text())["operations_total"] == 160
 
 
 def test_the_enabled_variant_needs_a_mapping_path():

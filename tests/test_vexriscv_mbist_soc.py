@@ -253,14 +253,29 @@ class VexRiscvMbistSoCTest(unittest.TestCase):
         sdc = (self.build_dir / "vexriscv.sdc").read_text(encoding="utf-8")
         self.assertIn("create_clock -name bist -period 40.000", sdc)
         # A blanket bidirectional false path is not CDC evidence.  The SoC
-        # constrains the crossing as a data path with a skew budget for the
-        # bundled result bus.
-        self.assertIn("set_max_delay -datapath_only 2.000 "
+        # constrains the crossing as a data path.
+        #
+        # The flag has to be one OpenSTA accepts: ``-datapath_only`` is not a
+        # keyword there, and an unknown flag aborts ``read_sdc`` and the whole
+        # PnR run rather than being ignored.  ``-ignore_clock_latency`` is
+        # OpenSTA's data-path-only form.
+        self.assertIn("set_max_delay -ignore_clock_latency 2.000 "
                       "-from [get_clocks {sys}] -to [get_clocks {bist}]", sdc)
-        self.assertIn("set_max_delay -datapath_only 2.000 "
+        # The result snapshot is quasi-static: it is copied after run_done has
+        # crossed the 2-FF synchroniser, so the bus has a whole sys period.
+        self.assertIn("set_max_delay -ignore_clock_latency 15.000 "
                       "-from [get_clocks {bist}] -to [get_clocks {sys}]", sdc)
-        self.assertIn("set_bus_skew 2.000 "
-                      "-from [get_clocks {bist}] -to [get_clocks {sys}]", sdc)
+        self.assertIn(
+            "set_false_path -from [get_pins {u_ram/A_CLK u_rom/A_CLK}] "
+            "-to [get_clocks {bist}]", sdc)
+        self.assertNotIn("-datapath_only", sdc)
+        # OpenSTA has no ``set_bus_skew`` at all, so the bundled-data skew
+        # budget cannot be a constraint here.  It must still be recorded, and
+        # the record must say that it is not checked.
+        self.assertIn("# bus-skew budget 2.000 bist -> sys: NOT CHECKED", sdc)
+        executed = "\n".join(line for line in sdc.splitlines()
+                             if not line.lstrip().startswith("#"))
+        self.assertNotIn("set_bus_skew", executed)
 
     def test_synthesis_maps_the_soc_without_undriven_bist_nets(self):
         result = subprocess.run(

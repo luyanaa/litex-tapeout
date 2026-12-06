@@ -16,6 +16,8 @@ from litex_tapeout.build.rom_lowering import (
     externalize_memory_init,
     lower_memory_init,
 )
+from litex_tapeout.ip.clocking import ClockInverter
+from litex_tapeout.pdk import DEFAULT_PROCESS, clock_inverter_cell
 
 
 _RESET_SYNC_MODULE = """
@@ -27,8 +29,8 @@ module litex_tapeout_reset_sync (
     input  wire arst,
     output wire rst
 );
-    (* async_reg = "true", keep = "true" *) reg meta;
-    (* async_reg = "true", keep = "true" *) reg sync;
+    (* async_reg = "true", keep = "true", no_scan = "true", dft_exclude_reason = "reset_synchronizer" *) reg meta;
+    (* async_reg = "true", keep = "true", no_scan = "true", dft_exclude_reason = "reset_synchronizer" *) reg sync;
     always @(posedge clk or posedge arst) begin
         if (arst) begin
             meta <= 1'b1;
@@ -63,6 +65,38 @@ class ASICAsyncResetSynchronizer:
         return ASICAsyncResetSynchronizerImpl(dr.cd, dr.async_reset)
 
 
+class ASICClockInverterImpl(Module):
+    """One hard library inverter driving the inverted clock net.
+
+    ABC cannot clone a liberty cell instance, so the net keeps a single driver
+    and every sink stays on it.  That is what makes
+    ``create_generated_clock ... [get_nets {<net>}]`` bind to something real,
+    and it is also what keeps TritonCTS from walking into a loadless net.
+    """
+
+    def __init__(self, clk_in, clk_out, cell):
+        master, in_pin, out_pin = cell
+        self.specials += Instance(
+            master,
+            **{f"i_{in_pin}": clk_in, f"o_{out_pin}": clk_out},
+        )
+
+
+class ASICClockInverter:
+    """ASIC lowering for :class:`litex_tapeout.ip.clocking.ClockInverter`.
+
+    ``lower`` is a plain function of the instance, so the PDK cell has to come
+    from somewhere else; :class:`ASICToolchain` carries it and
+    :meth:`ASICPlatform.get_verilog` installs the bound override.
+    """
+
+    def __init__(self, cell):
+        self.cell = cell
+
+    def lower(self, dr):
+        return ASICClockInverterImpl(dr.clk_in, dr.clk_out, self.cell)
+
+
 asic_special_overrides = {
     AsyncResetSynchronizer: ASICAsyncResetSynchronizer,
 }
@@ -83,6 +117,7 @@ ASIC_ATTR_TRANSLATE = {
     "keep": ("keep", "true"),
     "async_reg": ("async_reg", "true"),
     "dont_touch": ("dont_touch", "true"),
+    "no_scan": ("no_scan", "true"),
 }
 
 
@@ -101,16 +136,19 @@ class ASICToolchain(GenericToolchain):
 
     supported_build_backend = ["litex"]
 
-    def __init__(self, memory_init="external"):
+    def __init__(self, memory_init="external", process=DEFAULT_PROCESS):
         super().__init__()
         if memory_init not in ("external", "readmemh", "lower"):
             raise ValueError("memory_init must be 'external', 'readmemh' or 'lower'.")
         self.memory_init = memory_init
+        self.process = process
+        self.clock_inverter = clock_inverter_cell(process)
         self.generated_clocks = []
         self.memory_manifest = []
         self.lowered_memories = []
         self.max_delays = []
         self.bus_skews = []
+        self.pin_false_paths = []
         self.generated_source = None
 
     def build_io_constraints(self):
@@ -155,10 +193,21 @@ class ASICToolchain(GenericToolchain):
                 f"-from [get_clocks {{{constraint_name(source)}}}] "
                 f"-to [get_clocks {{{constraint_name(destination)}}}]"
             )
+        for source, destination in sorted(self.pin_false_paths,
+                                          key=lambda item: (item[0], constraint_name(item[1]))):
+            pins = " ".join(source)
+            lines.append(
+                "set_false_path "
+                f"-from [get_pins {{{pins}}}] "
+                f"-to [get_clocks {{{constraint_name(destination)}}}]"
+            )
         for source, destination, delay, datapath_only in sorted(
                 self.max_delays,
                 key=lambda item: tuple(map(constraint_name, item[:2]))):
-            option = "-datapath_only " if datapath_only else ""
+            # OpenSTA has no ``-datapath_only``; ``-ignore_clock_latency`` is
+            # its data-path-only form.  An unknown flag is not a warning, it
+            # aborts the PnR run, so the flag has to be one OpenSTA accepts.
+            option = "-ignore_clock_latency " if datapath_only else ""
             lines.append(
                 f"set_max_delay {option}{delay:.3f} "
                 f"-from [get_clocks {{{constraint_name(source)}}}] "
@@ -167,10 +216,16 @@ class ASICToolchain(GenericToolchain):
         for source, destination, skew in sorted(
                 self.bus_skews,
                 key=lambda item: tuple(map(constraint_name, item[:2]))):
+            # OpenSTA has no ``set_bus_skew`` at all: emitting it makes
+            # ``read_sdc`` fail with "invalid command name" and the flow dies.
+            # The budget is recorded as a comment instead of being dropped
+            # silently, and it stays a real gap: nothing in this flow checks
+            # the skew of a bundled-data bus.
             lines.append(
-                f"set_bus_skew {skew:.3f} "
-                f"-from [get_clocks {{{constraint_name(source)}}}] "
-                f"-to [get_clocks {{{constraint_name(destination)}}}]"
+                f"# bus-skew budget {skew:.3f} "
+                f"{constraint_name(source)} -> {constraint_name(destination)}: "
+                "NOT CHECKED. OpenSTA has no set_bus_skew; a signoff tool that "
+                "does must consume this budget."
             )
         for name, source, target, divide_by, invert in self.generated_clocks:
             # A generated clock's -source should name the physical source
@@ -212,14 +267,22 @@ class ASICToolchain(GenericToolchain):
     def add_max_delay_constraint(self, from_, to, delay, datapath_only=True):
         """A CDC data-path constraint, stronger than a blanket false path.
 
-        ``-datapath_only`` keeps the launch/destination flop clocks out of the
+        ``datapath_only`` keeps the launch/destination flop clocks out of the
         check, so the value is the permitted propagation delay through the
-        synchroniser or bundled-data bus.
+        synchroniser or bundled-data bus.  It is emitted as OpenSTA's
+        ``-ignore_clock_latency``: OpenSTA has no ``-datapath_only``, and an
+        unknown flag aborts ``read_sdc`` rather than being ignored.
         """
         self.max_delays.append((from_, to, float(delay), bool(datapath_only)))
 
     def add_bus_skew_constraint(self, from_, to, skew):
-        """Keep the bits of a bundled-data bus inside one skew window."""
+        """Record a skew budget for the bits of a bundled-data bus.
+
+        OpenSTA has no ``set_bus_skew``, so this budget cannot be emitted as a
+        constraint without killing the flow.  It is written into the SDC as a
+        comment that says so, and it stays an open gap: nothing in this flow
+        checks bundled-data skew.
+        """
         self.bus_skews.append((from_, to, float(skew)))
 
     def build_script(self):
@@ -241,14 +304,25 @@ class ASICPlatform(GenericPlatform):
     """Platform wrapper that emits reset-accurate Verilog for ASIC tools."""
 
     def __init__(self, device="GENERIC_ASIC", io=(), connectors=(), name="asic",
-                 regs_init=False, memory_init="external", memories=None):
+                 regs_init=False, memory_init="external", memories=None,
+                 process=DEFAULT_PROCESS):
         super().__init__(device, list(io), list(connectors), name)
-        self.toolchain = ASICToolchain(memory_init=memory_init)
+        self.toolchain = ASICToolchain(memory_init=memory_init, process=process)
         self.regs_init = regs_init
         self.memories = {} if memories is None else dict(memories)
 
     def add_false_path_constraint(self, from_, to):
         self.toolchain.add_false_path_constraint(self, from_, to)
+
+    def add_pin_false_path_constraint(self, pins, to):
+        """Declare paths launched from specific pins as asynchronous.
+
+        A clock-versus-clock exception is too broad here: the memory macros
+        are launched by the functional clock in normal mode, but their
+        BIST-only outputs are captured in the test clock domain.  Naming the
+        macro clock pins keeps the handshake data path constrained.
+        """
+        self.toolchain.pin_false_paths.append((tuple(pins), to))
 
     def add_generated_clock(self, name, source, target, divide_by,
                             invert=False):
@@ -287,6 +361,7 @@ class ASICPlatform(GenericPlatform):
         kwargs.setdefault("regs_init", self.regs_init)
         kwargs.setdefault("attr_translate", ASIC_ATTR_TRANSLATE)
         overrides = dict(asic_special_overrides)
+        overrides[ClockInverter] = ASICClockInverter(self.toolchain.clock_inverter)
         overrides.update(kwargs.pop("special_overrides", {}))
         output = litex_verilog.convert(fragment, platform=self,
                                        special_overrides=overrides, **kwargs)

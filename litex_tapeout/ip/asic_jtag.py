@@ -22,10 +22,13 @@ The TAP FSM runs on the rising edge of TCK.  IR/DR shift and capture happen on
 the rising edge; the active instruction latch and the TDO output register
 happen on the falling edge.  That gives the tester a full half-cycle to sample
 TDO.  The falling-edge logic is a Migen domain whose clock is the inverted TCK
-net (``jtag_neg_clk``), not a hand-written negedge always block; the ASIC SDC
-therefore emits an inverted generated clock against the TCK port, and CTS/STA
-must check that final net.  TDO and TDO_OE are also gated by ``trst_n`` so
-TRST can force the pad safe while TCK is stopped.
+net (``jtag_neg_clk``).  The inverter is a hard library cell, and the SDC
+constrains only the TCK port: CTS treats the inverter as part of the TCK clock
+network and clones it next to the falling-edge registers.  Do not put a
+``create_generated_clock`` on ``jtag_neg_clk`` -- ``repair_clock_inverters``
+removes that net, leaving the generated clock bound to a freed object and
+crashing CTS.  TDO and TDO_OE are also gated by ``trst_n`` so TRST can force the
+pad safe while TCK is stopped.
 
 Only the IEEE state behaviour that this project can prove is implemented here.
 EXTEST/SAMPLE/PRELOAD still need a pad-level boundary-scan register and BSDL,
@@ -38,6 +41,7 @@ from migen import (Case, Cat, ClockDomain, ClockDomainsRenamer, ClockSignal,
 from migen.genlib.resetsync import AsyncResetSynchronizer
 
 from litex.soc.cores.jtag import JTAGTAPFSM
+from litex_tapeout.ip.clocking import ClockInverter
 from litex_tapeout.ip.test_access import JtagDataRegister
 
 # IEEE 1149.1 instruction allocation for this project.  These are not an
@@ -123,22 +127,26 @@ class TapInstructionRegister(Module):
     The shift register and the *active* instruction are intentionally separate:
     shifting a new instruction through IR must not change DR selection or test
     mode before Update-IR.  This class provides the shift-register side; the
-    TAP latches ``instruction`` from it on the falling edge in Update-IR.
+    TAP latches ``active_ir`` from it on the falling edge in Update-IR.
+
+    ``latch_update=False`` drops this module's own instruction latch entirely.
+    ``ASICJTAGTAP`` uses that mode because it commits the instruction itself on
+    the falling edge; keeping a second latch would leave an ``update`` input
+    with no driver.
     """
 
-    def __init__(self, width=IR_WIDTH, reset_value=IR_IDCODE):
+    def __init__(self, width=IR_WIDTH, reset_value=IR_IDCODE, latch_update=True):
         if width < 2:
             raise ValueError("IR must be at least two bits wide")
         self.width = width
         self.reset_value = reset_value
+        self.latch_update = latch_update
         self.capture = Signal()
         self.shift = Signal()
-        self.update = Signal()
         self.tdi = Signal()
         self.reset = Signal()
         self.tdo = Signal()
         self.shift_reg = Signal(width, reset=reset_value)
-        self.instruction = Signal(width, reset=reset_value)
 
         self.comb += self.tdo.eq(self.shift_reg[0])
         self.sync += [
@@ -146,16 +154,27 @@ class TapInstructionRegister(Module):
             # state and loads the required 01 pattern in the low two bits.
             If(self.reset,
                self.shift_reg.eq(reset_value),
-               self.instruction.eq(reset_value),
                ).Elif(self.capture,
                      self.shift_reg.eq(Cat(Constant(1, 2),
                                           Constant(0, width - 2))),
                      ).Elif(self.shift,
                            self.shift_reg.eq(Cat(self.shift_reg[1:], self.tdi)),
-                           ).Elif(self.update,
-                                 self.instruction.eq(self.shift_reg),
-                                 ),
+                           ),
         ]
+        if latch_update:
+            # The latch is optional.  ``ASICJTAGTAP`` commits the instruction
+            # itself, on the falling edge in Update-IR, so that a value still
+            # being shifted never selects a DR or a test mode.  When the
+            # caller owns that commit, this module must not also keep a
+            # second, unreachable instruction register: an ``update`` input
+            # nobody drives leaves an undriven net in the netlist, which
+            # LibreLane's Yosys synth check treats as an error.
+            self.update = Signal()
+            self.instruction = Signal(width, reset=reset_value)
+            self.sync += If(self.update, self.instruction.eq(self.shift_reg))
+        else:
+            self.update = None
+            self.instruction = None
 
 
 class ASICJTAGEndpoint(Module):
@@ -239,17 +258,24 @@ class ASICJTAGTAP(Module):
         # negedge domain.
         self.own_jtag_domain = own_jtag_domain
         self.clock_domains.cd_jtag_neg = ClockDomain("jtag_neg")
-        self.comb += ClockSignal("jtag_neg").eq(~self.tck)
-        # The SDC constrains the falling-edge domain with an inverted generated
-        # clock against ``[get_nets {jtag_neg_clk}]``.  Synthesis is free to
-        # rename the inverter's output net, and it does: without ``keep`` the
-        # constraint resolved to nothing and the TDO output path was silently
-        # unconstrained.  The same applies to the rising-edge alias.
+        # A behavioural ``~`` on a clock net is cloned once per sink by the
+        # technology mapper, which leaves no single net for the inverted
+        # generated clock in the SDC to bind to and hands TritonCTS a loadless
+        # net to walk into.  ``ClockInverter`` lowers to one hard inverter cell
+        # in the ASIC flow; see litex_tapeout.ip.clocking for the details.
+        self.specials += ClockInverter(self.tck, self.cd_jtag_neg.clk)
+        # ``keep`` on the inverted clock net is safe now that its driver is a
+        # library cell: ABC cannot clone or re-drive it.  It is kept purely so
+        # the name the SDC references survives.
         self.cd_jtag_neg.clk.attr.add("keep")
         if own_jtag_domain:
             self.clock_domains.cd_jtag = ClockDomain("jtag")
             self.comb += ClockSignal("jtag").eq(self.tck)
-            self.cd_jtag.clk.attr.add("keep")
+            # Deliberately no ``keep`` here.  ``jtag_clk`` is a pure alias of
+            # the TCK port, and the SDC constrains TCK on the port, so there is
+            # nothing for a preserved net to do.  ``keep`` on an alias made
+            # yosys emit a buffer whose output net ended up with zero loads,
+            # which is one more loadless net on the TCK clock network.
             self.specials += AsyncResetSynchronizer(
                 self.cd_jtag, ~self.trst_n)
         self.specials += AsyncResetSynchronizer(
@@ -262,7 +288,7 @@ class ASICJTAGTAP(Module):
         # on the falling edge in Update-IR so a Shift-IR value never selects a
         # DR or test mode before it is committed.
         self.submodules.ir = ClockDomainsRenamer("jtag")(
-            TapInstructionRegister(ir_width))
+            TapInstructionRegister(ir_width, latch_update=False))
         self.comb += [
             self.ir.tdi.eq(self.tdi),
             self.ir.capture.eq(self.tap.CAPTURE_IR),
@@ -312,6 +338,14 @@ class ASICJTAGTAP(Module):
         else:
             self.comb += self.test_control_status.capture_value.eq(
                 transport_status)
+        # TEST_CONTROL is a write-only command register: the host shifts a
+        # command in and Update-DR strobes the transport CDC, which is the
+        # only thing this DR drives.  Capture-DR has nothing to report, so it
+        # presents zeros.  Leaving it undriven would not be harmless: TDO
+        # would shift out whatever the undriven net happens to resolve to, and
+        # the netlist would carry an undriven wire that LibreLane's Yosys
+        # synth check rejects.
+        self.comb += self.test_control.capture_value.eq(0)
 
         # One router owns all opcode claims.  The default data path is BYPASS;
         # every registered opcode clears the default and selects its one DR.
@@ -561,11 +595,35 @@ def add_asic_jtagbone(soc, tap, opcode=IR_LITEX_STREAM, data_width=8,
     object.__setattr__(soc, "jtag_tap", tap)
     object.__setattr__(soc, "jtag_phy", phy)
     soc.bus.add_master(name, bone.wishbone)
-    # The falling-edge TDO domain is a real generated clock, not a second
-    # unrelated primary clock.  Let the platform express it against the TCK
-    # port if it supports generated clocks; FPGA targets can ignore this.
-    platform = getattr(soc, "platform", None)
-    if platform is not None and hasattr(platform, "add_generated_clock"):
-        platform.add_generated_clock(
-            "jtag_neg", tap.tck, tap.cd_jtag_neg.clk, 1, invert=True)
+    # Optional bus and stream signals the LiteX masters do not drive.  An
+    # undriven net is not a synthesis detail on an ASIC: the pad or the
+    # downstream logic reads whatever the net resolves to, and LibreLane's
+    # Yosys synth check refuses the netlist.  Tie them to the documented
+    # "not used" value instead.
+    #
+    # * ``cti``/``bte``: ``Stream2Wishbone`` issues single classic transfers,
+    #   so the cycle type is CTI_CLASSIC (0) and there is no burst encoding.
+    # * ``phy.sink.first``: this is the bone's outgoing stream.  The bone
+    #   drives ``last`` from its own byte counter but never asserts ``first``,
+    #   because the JTAG byte stream is not packet framed at this level -- the
+    #   loader frames it with a SYNC byte.
+    # * ``phy.rx_cdc.sink.first``/``last``: the PHY's shift FSM drives only
+    #   valid/data into the CDC; ``stream.Endpoint.connect()`` does not carry
+    #   the optional framing signals.
+    tie_offs = [
+        bone.wishbone.cti.eq(0),
+        bone.wishbone.bte.eq(0),
+        phy.sink.first.eq(0),
+    ]
+    rx_cdc = getattr(phy, "rx_cdc", None)
+    if rx_cdc is not None:
+        tie_offs += [rx_cdc.sink.first.eq(0), rx_cdc.sink.last.eq(0)]
+    soc.comb += tie_offs
+    # Deliberately no ``create_generated_clock`` on ``jtag_neg_clk``.  The
+    # falling-edge registers are on the TCK clock network through a hard
+    # inverter; LibreLane's ``repair_clock_inverters`` clones that inverter to
+    # each sink and deletes the original net.  A generated clock bound to the
+    # deleted net crashes TritonCTS setupCharacterization (SIGSEGV in
+    # checkFanoutPreamble).  Constraining TCK on the port is sufficient: the
+    # clock propagates through the inverter, so STA sees the falling edge.
     return phy, bone

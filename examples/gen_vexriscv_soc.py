@@ -51,6 +51,14 @@ VARIANT = "minimal"
 #: makes the domain real enough to constrain and to time.
 BIST_CLOCK_PERIOD_NS = 40
 
+#: Arrival budget for the quasi-static MBIST result snapshot into the sys
+#: domain.  The snapshot is copied only after ``run_done`` has crossed a 2-FF
+#: synchroniser, so the real requirement on that bus is bit-to-bit skew.  A
+#: 2 ns combinational budget cannot cover the fail/error reduction cone (4.9 ns
+#: after CTS) and is not a protocol requirement; 15 ns still guarantees the
+#: bus settles inside one 20 ns sys period before the snapshot registers load.
+BIST_TO_SYS_MAX_DELAY_NS = 15.0
+
 
 class VexRiscvSoC(SoCCore):
     def __init__(self, platform, clk, rst, with_mbist=False, test_mode=None,
@@ -625,8 +633,18 @@ def main():
         # STA checks that the synchroniser inputs and the result bus arrive
         # inside their capture window.
         platform.add_max_delay_constraint(clk, bist_clk, 2.0)
-        platform.add_max_delay_constraint(bist_clk, clk, 2.0)
+        platform.add_max_delay_constraint(
+            bist_clk, clk, BIST_TO_SYS_MAX_DELAY_NS)
         platform.add_bus_skew_constraint(bist_clk, clk, 2.0)
+        # The 2 ns budget is for the handshake synchronisers and the result
+        # bus.  It must not cover the macro read path: u_ram/u_rom are clocked
+        # by A_CLK (sys) in functional mode, but during MBIST the macro array
+        # runs from A_BIST_CLK (bist), so A_DOUT -> March comparator is a
+        # bist-only path that does not exist in the sys->bist direction.  The
+        # blanket max_delay otherwise forces a 4.4 ns macro access plus a
+        # 3 ns comparator cone into 2 ns, which no resizer can close.
+        platform.add_pin_false_path_constraint(
+            ("u_ram/A_CLK", "u_rom/A_CLK"), bist_clk)
     scan_clk = None
     if with_dft:
         scan_clk = platform.request("scan_clk")

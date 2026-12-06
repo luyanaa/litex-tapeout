@@ -42,7 +42,7 @@ Protocol robustness:
   cannot leave a transaction pending on the bus.
 """
 
-from migen import Case, Cat, If, Mux, Module, Signal
+from migen import Case, Cat, Constant, If, Mux, Module, Signal
 
 from litex.soc.interconnect import stream
 
@@ -144,6 +144,14 @@ class WishboneStreamLoader(Module):
             bus.dat_w.eq(wdata),
             bus.sel.eq(2 ** len(bus.sel) - 1),  # full word write
         ]
+        # ``cti``/``bte`` are optional Wishbone signals this master never uses:
+        # every transfer is a single classic cycle.  Nothing else drives them,
+        # so the bus interconnect would read an undriven net -- tie them to
+        # CTI_CLASSIC / no-burst explicitly.
+        for name in ("cti", "bte"):
+            signal = getattr(bus, name, None)
+            if signal is not None:
+                self.comb += signal.eq(Constant(0, len(signal)))
 
         # Only the framing states consume bytes.
         self.comb += [
@@ -153,6 +161,16 @@ class WishboneStreamLoader(Module):
             self.sink.valid.eq(self.reply_fifo.source.valid),
             self.sink.data.eq(self.reply_fifo.source.data),
             self.reply_fifo.source.ready.eq(self.sink.ready),
+        ]
+        # The reply stream is a byte stream, not a packet stream, and the FIFO
+        # must back-pressure rather than drop a reply when it is full.  Both
+        # facts have to be stated as drivers: ``stream.Endpoint`` leaves
+        # ``first``/``last`` undriven when the producer does not use them, and
+        # the FIFO's ``replace`` input has no default.
+        self.comb += [
+            self.reply_fifo.sink.first.eq(0),
+            self.reply_fifo.sink.last.eq(0),
+            self.reply_fifo.fifo.replace.eq(0),
         ]
 
         # Reply byte: sync, status, then the four read data bytes.

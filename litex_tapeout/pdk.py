@@ -20,14 +20,37 @@ PROCESSES = {
         "scls": ("sg13cmos5l_stdcell",),
         "hbt": False,
         "label": "IHP SG13CMOS5L (CMOS only, no SiGe HBT)",
+        # (cell, input pin, output pin) of the inverter used to build a
+        # falling-edge clock domain.  Both SG13 variants have no negedge
+        # flip-flop, so a clock inverter cell is the only way to get one.
+        "clock_inverter": ("sg13cmos5l_inv_1", "A", "Y"),
     },
     "ihp-sg13g2": {
         "scl": "sg13g2_stdcell",
         "scls": ("sg13g2_stdcell", "ez130_8t_v1p1"),
         "hbt": True,
         "label": "IHP SG13G2 (SiGe HBT)",
+        "clock_inverter": ("sg13g2_inv_1", "A", "Y"),
     },
 }
+
+
+def clock_inverter_cell(process=DEFAULT_PROCESS):
+    """Return ``(cell, input_pin, output_pin)`` for a hard clock inverter.
+
+    This is pure table lookup on purpose: the ASIC Verilog generator needs the
+    cell name before any PDK tree exists on disk, and a missing PDK must not
+    turn into a silent fall back to behavioural RTL.
+    """
+    try:
+        spec = PROCESSES[process]
+    except KeyError:
+        known = ", ".join(sorted(PROCESSES))
+        raise ValueError(f"unknown PDK {process}; known processes: {known}") from None
+    try:
+        return spec["clock_inverter"]
+    except KeyError:
+        raise ValueError(f"{process} declares no clock inverter cell") from None
 
 
 @dataclass(frozen=True)

@@ -1979,15 +1979,24 @@ FSM 则换**类**（`ClockDomainsRenamer({"sys": cd})(FSM)`），因为类的一
 ```
 create_clock -name sys  -period 20.000 [get_ports {sys_clk}]
 create_clock -name bist -period 40.000 [get_ports {bist_clk}]
-set_max_delay -datapath_only 2.000 -from [get_clocks {sys}]  -to [get_clocks {bist}]
-set_max_delay -datapath_only 2.000 -from [get_clocks {bist}] -to [get_clocks {sys}]
+set_max_delay -datapath_only 2.000  -from [get_clocks {sys}]  -to [get_clocks {bist}]
+set_max_delay -datapath_only 15.000 -from [get_clocks {bist}] -to [get_clocks {sys}]
+set_false_path -from [get_pins {u_ram/A_CLK u_rom/A_CLK}] -to [get_clocks {bist}]
 set_bus_skew 2.000 -from [get_clocks {bist}] -to [get_clocks {sys}]
 ```
 
-三个说明：
+五个说明：
 
 * 40 ns 是**占位**（25 MHz）。真实值来自 ATE/JTAG 接口契约：慢时钟费测试时间，快时钟费
   shift power 和 IR drop。
+* sys→bist 的 2 ns 是给启动/abort 请求的同步器输入一个到达上限。bist→sys 不再用 2 ns：
+  结果快照要等 `run_done` 过两拍同步后才整块拷贝，数据是准静态的；真实的物理要求是
+  各位之间的 skew。2 ns 会把 fail/error 归约锥（CTS 后实测 4.9 ns）压进同一个预算，
+  15 ns 仍保证一个 20 ns sys 周期内稳定。
+* `u_ram/u_rom/A_CLK` 到 bist 域是结构上的假路径：功能模式下宏由 A_CLK=sys 驱动，但
+  MBIST 时阵列由 A_BIST_CLK=bist 驱动，`A_DOUT` 只被 March 比较器在测试时钟域采样。
+  不排除的话，sys→bist 的 2 ns 预算会覆盖 4.4 ns 的宏读出加比较器锥（实测 7.6 ns），
+  物理上不可能收敛。
 * 这里不再用双向 `set_false_path` 当 CDC 证明。启动是 request/acknowledge 电平握手，
   结果是 bundled-data 总线；`set_max_delay -datapath_only` 给同步器输入一个到达上限，
   `set_bus_skew` 给结果总线的各位一个偏斜预算。它们仍然只是约束，不是 CDC 证据——证据是
@@ -2523,20 +2532,19 @@ and TDO_OE are therefore combinationally gated by `trst_n`, so a TRST assertion
 with TCK stopped forces TDO low and output enable off.
 
 The falling-edge domain is still emitted as a Migen domain whose clock is an
-inverted TCK net, not a hand-written `always @(negedge tck)` block.  It is
-acceptable only with the SDC path below and a CTS/STA check on the final
-inverted net; `build/asic.py` now emits:
+inverted TCK net, not a hand-written `always @(negedge tck)` block.  The
+inverter is a real cell (`ClockInverter`), and the SDC deliberately does
+**not** create a generated clock on its output:
 
-```
-create_generated_clock -name jtag_neg -source [get_ports {jtag_tck}] \
-    -invert -divide_by 1 [get_nets {jtag_neg_clk}]
-```
-
-This is a generated clock relative to the TCK port object, not a second
-unrelated primary clock.  The source is the port when one exists; a known
-clock collection is used only when no port/pin object can name the source.
-The final pin/net name must be re-checked after PnR; the flow does not yet
-prove CTS skew on the inverted node.
+* CTS runs `repair_clock_inverters`, which clones the inverter per sink and
+  removes the original `jtag_neg_clk` net.  A generated clock bound to that
+  net is left dangling; OpenSTA 2.7 then aborts with SIGSEGV inside
+  `checkFanoutPreamble()` when TritonCTS characterises the clock tree.
+* The falling edge is still timed: TCK is the only constrained clock, and
+  clock propagation through the inverter covers the `cd_jtag_neg` flops.
+  `tests/test_vexriscv_dft_soc.py` asserts that the SDC contains
+  `create_clock -name tck ...` and does **not** contain
+  `create_generated_clock -name jtag_neg`.
 
 ### 24.4 TEST_CONTROL and TEST_STATUS CDC
 
@@ -2599,10 +2607,11 @@ domain.  MBIST abort/stop remains a `TEST_CONTROL`/policy action.
 
 * `examples/gen_vexriscv_soc.py` accepts `LITEX_TAPEOUT_WITH_ASIC_JTAG=1`, adds
   `jtag` pads and calls `add_asic_jtagbone()`; the DFT SoC test builds and
-  synthesises this variant.  TCK has a period constraint and `jtag_neg` has an
-  inverted generated-clock constraint, but TDI/TMS setup/hold, posedge-TCK to
-  negedge-TDO, TDO-to-pad, instruction-latch-to-DR-select and the full
-  TCK/sys/BIST four-mode STA are still not implemented.
+  synthesises this variant.  TCK has a period constraint; `jtag_neg` has no
+  generated clock (the inverter output net is removed by CTS, see §24.3 and
+  §25.4).  TDI/TMS setup/hold, posedge-TCK to negedge-TDO, TDO-to-pad,
+  instruction-latch-to-DR-select and the full TCK/sys/BIST four-mode STA are
+  still not implemented.
 * The LiteX `JTAGPHY` keyword change is carried as
   `patches/litex-jtag-phy-create-domain.patch`; a checkout with an unpatched
   submodule must apply it before `add_asic_jtagbone()` can reuse the TAP domain.
@@ -2692,10 +2701,26 @@ clocks/cells` 引用对着网表解析，绑不到东西就报出来。
 `tests/test_sdc_bindings.py` 里有一个用旧网表（`synth2`）和修好的网表
 （`synth3`）对照的用例，前者报出问题、后者不报。
 
+**最终修正（core_fp1）**：即使网名活下来，这条 generated clock 也不能留。
+CTS 的 `repair_clock_inverters` 会把 `jtag_neg_clk` 上的反相器按 sink 克隆并
+删除原网，于是 generated clock 成为悬空对象；OpenSTA 2.7 在
+`sta::Sta::checkFanoutPreamble()`（由 `TritonCTS::setupCharacterization`
+调用）直接 SIGSEGV。根因用 stage-34 ODB 分开验证过：只约束单时钟能过，带
+`jtag_neg` generated clock 必崩；手工执行 `repair_clock_inverters` 后该网从
+DB 消失。因此 `asic_jtag.py` 改为用真实 `ClockInverter` 单元驱动
+`cd_jtag_neg.clk`，`build/asic.py` 不再发射 `jtag_neg` generated clock，只保留
+`create_clock -name tck`。`tests/test_vexriscv_dft_soc.py` 守住这两点。
+
 ### 25.5 本轮 `/tmp` 实验实际跑到了哪一步
 
-本机没有 `nix` / `nix-shell` / `openroad` / `librelane`，所以**真实 LibreLane PnR
-没有运行**。能做并且做了的：
+**更正**：上一版写的是"本机没有 `nix` / `nix-shell` / `openroad` / `librelane`"，
+这是错的。`nix` 在 `/nix/var/nix/profiles/default/bin`（不在默认 PATH 里，需要
+`export PATH=/nix/var/nix/profiles/default/bin:$HOME/.nix-profile/bin:$PATH`），
+`nix-shell /opt/librelane --run '<cmd>'` 给出 `openroad`、`yosys` 0.62、
+OpenSTA **2.7.0**、`klayout`、`magic`、`netgen` 和 `librelane` **v3.0.17**
+（与 `deps/librelane` 的 tag 一致）。**真实 LibreLane PnR 已经跑起来了。**
+
+第一阶段（无 nix 的那部分）做的仍然成立：
 
 * yosys 0.52 把 DFT SoC 综合到 IHP stdcell（typ_1p20V_25C）：15 975 cells、
   3 465 个 `dfrbpq_1`、2 个 SRAM macro，chip area 297 703 µm²。
@@ -2705,17 +2730,24 @@ clocks/cells` 引用对着网表解析，绑不到东西就报出来。
 * 生成的 `chip_top.sdc` 对着这份 chip 网表：`get_pins {clk_pad/p2c}` 等四个时钟
   引脚、16 个端口、4 个 clock 全部解析成功。
 
-**没有做、也做不了的**：OpenSTA 2.0.17（本机版本）不认
-`set_max_delay -datapath_only` 和 `set_bus_skew`，也不认带 escaped identifier
-位选的 `assign` 语句，所以 mapped-netlist 多模式 STA 这一轮**没有产出可信数字**。
-用可解析的约束子集跑出来的 WNS −50.4 ns / TNS −5692 ns 不是 signoff 数字，
-它只是把 `sys`↔`bist` 的 CDC 路径当同步路径时序的产物。真实多模式 STA 仍需
-LibreLane 自带的 OpenSTA。
+真实 PnR 第一次运行（`/tmp/pnr_real`，run-tag `core_exp`）暴露了两个此前没被
+任何测试覆盖的硬 blocker：
+
+1. **`Checker.YosysSynthChecks` 报 50 个 `used but has no driver` 并退出。**
+   `DifettoPNR` 继承 `Classic`，所以 DFT flow 会在同一个 step 上死掉。这是真实
+   RTL 缺口，不是环境问题。50 条的归类与修法见 §25.7。
+2. **`read_sdc` 在 `vexriscv.sdc` 第 7 行中止。** OpenSTA 2.7.0 没有
+   `set_max_delay -datapath_only`（它有 `-ignore_clock_latency`），也完全没有
+   `set_bus_skew`。未知 keyword 不是 warning：step 以 "unexpected error" 失败，
+   LibreLane 直接 `will now quit`。修法见 §25.8。
 
 ### 25.6 仍然 open
 
-* 真实 LibreLane PnR、CTS、mapped-netlist 多模式 STA、LEC/formal、ATPG/PPA、
-  at-speed capture 全都没跑。
+* 真实 LibreLane PnR 还没有跑完（floorplan/place/CTS/route 的结果见 §25.9），
+  mapped-netlist 多模式 STA、LEC/formal、ATPG/PPA、at-speed capture 全都没跑。
+* bundled-data skew **没有约束**。OpenSTA 没有 `set_bus_skew`，本 flow 把预算写成
+  SDC 注释并明确标注 "NOT CHECKED"；需要支持 `set_bus_skew` 的 signoff 工具才能
+  真正闭合。
 * pad ring 供电架构（core ring 连哪些 pad、IO 轨隔离、ESD clamp、bond map、
   package、pad LVS）没有经过验证。
 * `ScanClockControl(use_icg=True)` 没有启用，`sg13cmos5l_slgcp_1` 的
@@ -2726,3 +2758,116 @@ LibreLane 自带的 OpenSTA。
   触发 DRAIN）。
 * `MBIST_CONTROL` / `ANALOG_TEST` / `SCAN_CONFIG` / `INTERNAL_SCAN` / `DTMCS` /
   `DMI` 仍未实例化，resolve 到 BYPASS。
+
+### 25.7 50 个 undriven wire：真实 PnR 暴露的 RTL 缺口
+
+LibreLane 的 `Checker.YosysSynthChecks` 读 `pre_synth_chk.rpt`，把每一条
+`used but has no driver` 算成 error 并 `will now quit`。第一次真实 PnR 在
+`Classic - Stage 8/80` 就被 50 条打断。`DifettoPNR` 继承 `Classic`，所以 DFT
+flow 会在同一个 step 上死掉——这不是环境问题。
+
+| 数量 | 网 | 根因 | 修法 |
+|---|---|---|---|
+| 32 | `test_control_jtagdataregister[31:0]` | `JtagDataRegister` 的 `capture_value` 默认是 `Signal(width)`，`TEST_CONTROL` 从来没驱动它 | `ASICJTAGTAP` 显式 `capture_value.eq(0)`：这是只写命令寄存器，Capture-DR 返回 0 |
+| 1 | `tapinstructionregister_update` | `TapInstructionRegister` 自己的 instruction latch 是死逻辑——TAP 在 Update-IR 的**下降沿**自己 commit `active_ir` | 新增 `latch_update=False`，`ASICJTAGTAP` 用它；死寄存器和未驱动端口一起消失 |
+| 5 | `bone_wishbone_cti[2:0]`、`bone_wishbone_bte[1:0]` | `Stream2Wishbone` 只发 single classic transfer，不驱动可选的 `cti`/`bte` | `add_asic_jtagbone` 里 tie 到 `CTI_CLASSIC` / no-burst |
+| 5 | `test_mode_loader_bus_cti/bte` | 同上，loader master | `WishboneStreamLoader` 里 tie |
+| 3 | `test_mode_loader_reply_fifo_sink_first/last`、`_replace` | reply 是字节流不是包流；FIFO 的 `replace` 没有默认值 | `WishboneStreamLoader` 里 tie（`replace=0` = 满时 back-pressure，不丢 reply） |
+| 2 | `phy_rx_cdc_sink_sink_first/last` | `stream.Endpoint.connect()` 不带可选 framing 信号，JTAGPHY 的 shift FSM 只驱动 valid/data | `add_asic_jtagbone` 里 tie |
+| 1 | `phy_sink_first` | JTAGPHY 驱动 `sink.last` 但不驱动 `sink.first` | `add_asic_jtagbone` 里 tie |
+| 1 | `dft_scan_out_0` | scan-insertion point： stitched chain 的最后一个 Q 才真正驱动它 | 见下 |
+
+`dft_scan_out_0` 是唯一需要判断的一条。**常量 tie-off 是错的**：`opt_clean`
+会在 insertion 之前把常量穿过 `scan_out = dft_scan_out_0` 这个 alias 折叠到 pad
+上，pad 被硬连到 0，Difetto 的 `module.connect(sink, last)` 最后驱动的是一根没人
+读的网（已用 yosys `connect -set` + `opt_clean -purge` 实测确认）。所以
+`ASICDftEndpoint` 用一个 **sys-domain 的 parking 寄存器**读 0：`module.connect`
+会覆盖 sink 上已有的连接，stitched chain 接管这个 driver，parking flop 变成一个
+普通可扫描单元。
+
+修完之后：`check` 在旧 RTL 上报 50 problems，在新 RTL 上报 0。
+`tests/test_vexriscv_dft_soc.py::test_synthesis_has_no_undriven_wires` 是这条的
+回归守卫——它跑的就是 LibreLane 那个 checker 的同一条 `check`。
+
+### 25.8 SDC 必须是 OpenSTA 能读的东西
+
+`read_sdc` 遇到未知 keyword 或未知命令不是 warning：OpenSTA 直接报
+`Error 563 ... is not a known keyword or flag` / `invalid command name`，step 以
+"unexpected error" 失败，LibreLane `will now quit`。第一次真实 PnR 在
+`OpenROAD.CheckMacroInstances`（Stage 11）就这样死了。
+
+OpenSTA 2.7.0 的实际能力（`help set_max_delay` 实测）：
+
+* 有 `-ignore_clock_latency`，**没有** `-datapath_only`。
+* **完全没有** `set_bus_skew`。
+
+修法：
+
+* `set_max_delay -datapath_only D` → `set_max_delay -ignore_clock_latency D`。
+  这是 OpenSTA 的 data-path-only 形式。core（`litex_tapeout/build/asic.py`）和
+  chip（`litex_tapeout/flow/chip_contract.py`）两个生成器都改了。
+* `set_bus_skew` 不再作为约束发射。它被写成一条 SDC 注释，注明预算值并明说
+  **NOT CHECKED**——不静默丢掉，也不编造一个 OpenSTA 不认识的替代约束。
+  `add_bus_skew_constraint()` 的 API 保留，signoff 工具可以消费这个预算。
+
+`tests/test_sdc_bindings.py` 里两个用例守住这条：一个断言 checked-in SDC 的
+**可执行部分**不含这两个构造，一个用 `help` 核 OpenSTA 自己的命令表（不需要
+design），如果将来 OpenSTA 长出 `set_bus_skew`，预算就能重新变成真约束。
+
+### 25.9 真实 PnR 结果
+
+对象：IHP SG13CMOS5L、LibreLane 3.0.14、OpenROAD 26Q3，带 DFT
+（TestModeController / JTAG TAP / BIST 端口 / scan clock）的 VexRiscv，
+两个 `RM_IHPSG13_1P_1024x32_c2_bm_bist` macro（`MX` 并排）。
+
+最终 signoff（`core_eco`，post-route ECO 后；细节见 `/tmp/pnr_real/REPORT.md`）：
+
+| 项 | 结果 |
+|---|---|
+| setup WNS slow / typ / fast | **+0.066 / +0.744 / +1.134 ns** |
+| setup TNS（全角） | **0**（0 violating endpoints） |
+| hold WNS fast / typ / slow | **+0.100 / +0.194 / +0.302 ns** |
+| KLayout DRC | **0** |
+| 详细布线 violation | **0** |
+| 天线 net / pin | **0 / 0**（215 个天线二极管） |
+| IR drop worst | **0.602 mV（0.05%）** |
+| power total | **14.605 mW** |
+| stdcell / fill | **23,098 / 50,598** |
+| utilization（含 macro） | **56.63%**（stdcell 42.65%） |
+
+关键发现与修复：
+
+1. **resizer 只优化 fast corner**。LibreLane 把
+   `RSZ_CORNERS or STA_CORNERS` 按 `fast, slow, typ` 顺序
+   `define_corners`，OpenSTA 当前 scene 是第一个（fast）；`repair_timing`
+   没有 `-corner`，resizer 脚本也没有 `set_sta_cmd_corner`。原 run 的
+   slow setup 因此是 **-4.505 ns / TNS -207.58**。修法是在 post-route
+   ODB 上用 fresh RCX SPEF 做单角修复：slow 角
+   `repair_design` + `repair_timing -setup`，fast 角
+   `repair_timing -hold`，再重新 DPL/GRT/DRT。
+2. **长 fanout 链**：liberty `default_max_fanout=8` 让 `repair_design`
+   插入大量 `buf_1/buf_2`。最终最坏路径 `_30974_ → u_rom/A_BIST_MEN`
+   的 fanout 缓冲是主要延迟；把 `fanout1949/fanout6144` 升到 `buf_16`
+   后 arrival 从 1.93 降到 1.52 ns。
+3. **宏 pin 的 slew 决定 setup**：`u_rom/A_BIST_WEN/MEN` 的 library setup
+   在数据 slew 0.526 ns 时是 0.569 ns；在四个 BIST 控制 pin 端加
+   `buf_4`（不用 `buf_16`，避免输入电容拖慢共享驱动）后降到 0.448 ns。
+   最终 slow WNS 从 -0.079 转到 +0.066 ns。
+4. **天线修复与 dont_touch**：CTS 把 clock net 标成 dont_touch，
+   `repair_antennas` 在插二极管时会因 `ODB-0373` 中止。修复循环里临时
+   清除 net 级 dont_touch、修完再恢复；clock net 也会获得天线二极管。
+5. **残留 warning**：max slew 9/2/1、max cap 2/2/2、max fanout 16。
+   LibreLane 3.0.14 的 max slew/cap checker 因 corner wildcard 不匹配
+   只报 warning，不把它们计成 error；tapeout review 时应逐项 waiver。
+   setup/hold checker 是硬门禁，均为 0。
+
+范围缺口：本轮 PnR 的输入是 DFT-instrumented RTL，**没有**执行
+Difetto.Chain 的 scan stitching；时序/DRC 不代表 scan-inserted 网表。
+下一批需要先跑 scan insertion，再复用同一套 slow/fast ECO（ECO 脚本与
+corner 无关）。
+
+LVS/Magic DRC 未跑：与 `core_fp1` 相同，flow gating 跳过了
+`Magic.DRC` / `Netgen.LVS` / `KLayout.XOR`，本轮物理验证只有 KLayout DRC。
+tapeout 前必须用 `results/core_eco/gds/vexriscv.gds` +
+`results/core_eco/nl/vexriscv.nl.v` 补跑 LVS，并把
+`design__lvs_error__count=0` 写回签核记录。

@@ -17,7 +17,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from litex_tapeout.pdk import DEFAULT_PROCESS, pdk_root
+
 ROOT = Path(__file__).resolve().parents[1]
+STDCELL_LIB = (pdk_root() / DEFAULT_PROCESS / "libs.ref/sg13cmos5l_stdcell/lib"
+               / "sg13cmos5l_stdcell_typ_1p20V_25C.lib")
 
 
 class VexRiscvDftSoCTest(unittest.TestCase):
@@ -167,14 +171,23 @@ class VexRiscvDftSoCTest(unittest.TestCase):
         self.assertIn("jtagbone (UARTBone)", self.verilog)
         self.assertIn("phy (JTAGPHY)", self.verilog)
         self.assertIn("assign jtag_clk = jtag_tck;", self.verilog)
-        self.assertIn("assign jtag_neg_clk = (~jtag_tck);", self.verilog)
+        self.assertRegex(
+            self.verilog,
+            r"sg13cmos5l_inv_1\s+\w+\s*\([^;]*"
+            r"\.A\s*\(jtag_tck\),[^;]*\.Y\s*\(jtag_neg_clk\)\s*\);")
+        self.assertNotIn("assign jtag_neg_clk = (~jtag_tck);", self.verilog)
         self.assertNotIn("jtag_tap_jtag_clk", self.verilog)
         self.assertNotIn("jtag_phy_jtag_clk", self.verilog)
         self.assertEqual(self.verilog.count("assign jtag_clk = jtag_tck;"), 1)
+        self.assertNotIn(
+            "create_generated_clock -name jtag_neg",
+            self.sdc,
+            "repair_clock_inverters deletes jtag_neg_clk; a generated clock "
+            "bound to it crashes CTS with a stale net pointer",
+        )
         self.assertIn(
-            "create_generated_clock -name jtag_neg "
-            "-source [get_ports {jtag_tck}] -invert -divide_by 1 "
-            "[get_nets {jtag_neg_clk}]", self.sdc)
+            "create_clock -name tck -period 100.000 [get_ports {jtag_tck}]",
+            self.sdc)
 
         # TEST_CONTROL/STATUS are bridged through request/ack CDC, not
         # wired directly across TCK/sys.
@@ -195,9 +208,12 @@ class VexRiscvDftSoCTest(unittest.TestCase):
         self.assertIn("test_status_status", self.summary["test_status_csr"])
 
     def test_synthesis_has_no_conflicting_drivers(self):
+        if not STDCELL_LIB.is_file():
+            self.skipTest("the IHP standard cell library must be installed")
         result = subprocess.run(
             [
                 "yosys", "-p",
+                f'read_liberty -lib "{STDCELL_LIB}"; '
                 "read_verilog -sv sram_bb.v; "
                 "read_verilog VexRiscv_Min.v; "
                 "read_verilog -sv vexriscv.v; "
@@ -208,6 +224,38 @@ class VexRiscvDftSoCTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr[-3000:])
         log = result.stdout + result.stderr
         self.assertNotIn("multiple conflicting drivers", log)
+
+    def test_synthesis_has_no_undriven_wires(self):
+        """No net may be read without a driver.
+
+        This is the check LibreLane's ``Checker.YosysSynthChecks`` runs, and it
+        counts every ``used but has no driver`` line as an error and quits the
+        flow.  It caught 50 of them in the first real PnR attempt: an undriven
+        ``capture_value`` on the TEST_CONTROL data register, the TAP's unused
+        instruction latch, optional Wishbone ``cti``/``bte`` on the JTAG bone
+        and the loader, undriven stream ``first``/``last``/``replace``, and the
+        scan-out insertion point.
+        """
+        if not STDCELL_LIB.is_file():
+            self.skipTest("the IHP standard cell library must be installed")
+        report = self.build_dir / "undriven.rpt"
+        result = subprocess.run(
+            [
+                "yosys", "-p",
+                f'read_liberty -lib "{STDCELL_LIB}"; '
+                "read_verilog -sv sram_bb.v; "
+                "read_verilog VexRiscv_Min.v; "
+                "read_verilog -sv vexriscv.v; "
+                "hierarchy -top vexriscv; proc; "
+                f"tee -o {report} check",
+            ],
+            cwd=self.build_dir, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-3000:])
+        text = report.read_text(encoding="utf-8")
+        undriven = [line for line in text.splitlines()
+                    if "has no driver" in line]
+        self.assertEqual(undriven, [], "\n".join(undriven))
 
 
 if __name__ == "__main__":

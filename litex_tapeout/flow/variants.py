@@ -19,6 +19,7 @@ that runs against the macro cannot disagree.
 
 from __future__ import annotations
 
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,7 @@ __all__ = [
     "FlowVariant",
     "BASE_NAME",
     "MAPPING_NAME",
+    "MBIST_NAME",
     "DFT_NAME",
     "DFT_KEYS",
     "dft_keys",
@@ -56,6 +58,7 @@ DFT_KEYS = frozenset({
     "DFT_TOP_MODULE",
     "DFT_MACRO_CUT_LIST",
     "DFT_MACRO_TEST_PORTS",
+    "SYNTH_WRITE_NOATTR",
     "meta",
 })
 
@@ -107,6 +110,7 @@ class FlowVariant:
 
 
 MAPPING_NAME = "scan_mapping.json"
+MBIST_NAME = "mbist_plan.json"
 
 
 def variants(base, contract=None, *, sram_words=1024, mapping_path=None):
@@ -128,19 +132,26 @@ def variants(base, contract=None, *, sram_words=1024, mapping_path=None):
     enabled.update(added)
     metadata = dict(enabled.get("meta", {}))
     metadata["flow"] = "DifettoPNR"
-    metadata["mbist"] = _mbist(sram_words, contract)
     enabled["meta"] = metadata
+    # Difetto consumes keep/dont_touch/scan exclusions from synthesis output.
+    enabled["SYNTH_WRITE_NOATTR"] = False
     on = FlowVariant("dft", True, enabled, DFT_NAME)
 
-    # the only difference between the two variants is structural test
+    # Only meta.flow and attribute preservation may override existing values;
+    # allowing arbitrary changes to all DFT_KEYS would hide unrelated drift.
     for key, value in base.items():
-        if on.config[key] != value:  # pragma: no cover - defensive
+        expected = value
+        if key == "meta":
+            expected = {**value, "flow": "DifettoPNR"}
+        elif key == "SYNTH_WRITE_NOATTR":
+            expected = False
+        if on.config[key] != expected:  # pragma: no cover - defensive
             raise DftError(f"DFT variant changed the base value of {key!r}")
     return off, on
 
 
 def write_variants(base, out_dir, contract=None, *, sram_words=1024):
-    """Write both variants plus the scan mapping; returns ``{name: path}``."""
+    """Write variants, scan mapping and MBIST sidecar; return ``{name: path}``."""
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -152,4 +163,8 @@ def write_variants(base, out_dir, contract=None, *, sram_words=1024):
         path = out_dir / variant.filename
         path.write_text(variant.as_yaml(), encoding="utf-8")
         paths[variant.name] = path
+    # LibreLane's Meta schema does not accept application-specific fields.
+    paths["mbist"] = out_dir / MBIST_NAME
+    paths["mbist"].write_text(
+        json.dumps(_mbist(sram_words, contract), indent=2) + "\n", encoding="utf-8")
     return paths

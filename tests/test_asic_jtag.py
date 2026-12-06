@@ -160,6 +160,80 @@ def test_transport_status_is_a_read_only_dr():
     )
     assert "test_control_status_jtagdataregister" in out.main_source
 
+
+def test_test_control_capture_dr_returns_zeros():
+    """TEST_CONTROL is write-only; Capture-DR must still have a driver.
+
+    The host shifts a command in and Update-DR strobes the transport CDC.  There
+    is nothing to read back, so Capture-DR presents zeros.  Leaving the capture
+    source undriven is not harmless: TDO shifts out whatever the net resolves to
+    and the netlist carries an undriven wire, which LibreLane's
+    ``Checker.YosysSynthChecks`` rejects.
+    """
+    pads = Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("trst_n", 1),
+        ("tdo", 1), ("tdo_oe", 1),
+    ])
+    tap = ASICJTAGTAP(pads)
+    out = verilog.convert(
+        tap,
+        ios={pads.tck, pads.tms, pads.tdi, pads.trst_n, pads.tdo, pads.tdo_oe},
+        special_overrides=asic_special_overrides,
+        name="tap_test_control_probe",
+    )
+    assert "test_control_jtagdataregister" in out.main_source
+    assert ("assign test_control_jtagdataregister = 1'd0;"
+            in out.main_source), out.main_source
+
+
+def test_the_tap_does_not_keep_a_second_instruction_latch():
+    """``ASICJTAGTAP`` commits the instruction itself, on the falling edge.
+
+    ``TapInstructionRegister`` therefore runs with ``latch_update=False``: its
+    own ``update`` input would have no driver, and an undriven net is a
+    synthesis-check error.  The shift register is unchanged -- Capture-IR still
+    loads ``...01`` and Update-IR still commits through ``active_ir``.
+    """
+    pads = Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("trst_n", 1),
+        ("tdo", 1), ("tdo_oe", 1),
+    ])
+    tap = ASICJTAGTAP(pads)
+    assert tap.ir.latch_update is False
+    assert tap.ir.update is None
+    assert tap.ir.instruction is None
+
+    # the optional latch still works for a caller that wants it
+    latched = TapInstructionRegister(4)
+    assert latched.latch_update is True
+    assert latched.update is not None
+    assert latched.instruction is not None
+
+    out = verilog.convert(
+        tap,
+        ios={pads.tck, pads.tms, pads.tdi, pads.trst_n, pads.tdo, pads.tdo_oe},
+        special_overrides=asic_special_overrides,
+        name="tap_ir_probe",
+    )
+    assert "tapinstructionregister_update" not in out.main_source
+    assert "tapinstructionregister_instruction" not in out.main_source
+
+
+def test_the_jtag_bone_ties_off_the_optional_bus_and_stream_signals():
+    """Nothing may be read without a driver on the JTAG bone.
+
+    ``Stream2Wishbone`` issues single classic transfers and never asserts
+    ``cti``/``bte``, and the JTAG byte stream is not packet framed, so
+    ``first`` is not driven either.  ``tests/test_vexriscv_dft_soc.py`` checks
+    the elaborated SoC for the drivers; this test checks the intent at the
+    source, because a tie-off added in the wrong place silently does nothing.
+    """
+    source = (ROOT / "litex_tapeout/ip/asic_jtag.py").read_text(encoding="utf-8")
+    for name in ("bone.wishbone.cti.eq(0)", "bone.wishbone.bte.eq(0)",
+                 "phy.sink.first.eq(0)", "rx_cdc.sink.first.eq(0)",
+                 "rx_cdc.sink.last.eq(0)"):
+        assert name in source, name
+
 def test_a_nested_tap_shares_the_parent_tck_domain():
     """The TAP must not create a second rising-edge TCK domain when nested.
 

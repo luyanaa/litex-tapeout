@@ -83,7 +83,9 @@ def test_both_variants_are_written(prepared):
     assert [key for key in base if key.upper().startswith("DFT")] == []
     assert enabled["DFT_MACRO_CUT_LIST"] == ["u_rom", "u_ram"]
     assert enabled["DFT_JSON_MAPPING"].endswith("scan_mapping.json")
-    assert enabled["meta"]["mbist"]["operations_total"] == 20_480
+    assert json.loads((out / "mbist_plan.json").read_text())["operations_total"] == 20_480
+    assert "mbist" not in enabled["meta"]
+    assert enabled["SYNTH_WRITE_NOATTR"] is False
     assert {key: enabled[key] for key in base} == base
 
 

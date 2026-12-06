@@ -14,12 +14,14 @@ set_clock_groups -asynchronous -group [get_clocks {scan_clk_PAD}] \
     -group [get_clocks {bist_clk_PAD jtag_tck_PAD}]
 
 # Bundled-data CDC budget between clk_PAD and the test clocks.
-set_max_delay -datapath_only 2.0 -from [get_clocks clk_PAD] -to [get_clocks scan_clk_PAD]
-set_max_delay -datapath_only 2.0 -from [get_clocks scan_clk_PAD] -to [get_clocks clk_PAD]
-set_max_delay -datapath_only 2.0 -from [get_clocks clk_PAD] -to [get_clocks bist_clk_PAD]
-set_max_delay -datapath_only 2.0 -from [get_clocks bist_clk_PAD] -to [get_clocks clk_PAD]
-set_max_delay -datapath_only 2.0 -from [get_clocks clk_PAD] -to [get_clocks jtag_tck_PAD]
-set_max_delay -datapath_only 2.0 -from [get_clocks jtag_tck_PAD] -to [get_clocks clk_PAD]
+# -ignore_clock_latency is OpenSTA's data-path-only form; -datapath_only is not a
+# keyword OpenSTA accepts, and an unknown flag aborts the whole PnR run.
+set_max_delay -ignore_clock_latency 2.0 -from [get_clocks clk_PAD] -to [get_clocks scan_clk_PAD]
+set_max_delay -ignore_clock_latency 2.0 -from [get_clocks scan_clk_PAD] -to [get_clocks clk_PAD]
+set_max_delay -ignore_clock_latency 2.0 -from [get_clocks clk_PAD] -to [get_clocks bist_clk_PAD]
+set_max_delay -ignore_clock_latency 2.0 -from [get_clocks bist_clk_PAD] -to [get_clocks clk_PAD]
+set_max_delay -ignore_clock_latency 2.0 -from [get_clocks clk_PAD] -to [get_clocks jtag_tck_PAD]
+set_max_delay -ignore_clock_latency 2.0 -from [get_clocks jtag_tck_PAD] -to [get_clocks clk_PAD]
 
 set input_delay_value [expr $::env(CLOCK_PERIOD) * $::env(IO_DELAY_CONSTRAINT) / 100]
 set output_delay_value [expr $::env(CLOCK_PERIOD) * $::env(IO_DELAY_CONSTRAINT) / 100]

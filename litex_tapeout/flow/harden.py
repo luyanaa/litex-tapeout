@@ -3,20 +3,30 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 import argparse
+import hashlib
+import json
 import os
+import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
-from litex_tapeout.pdk import DEFAULT_PROCESS, resolve
+import yaml
+
+from litex_tapeout.pdk import DEFAULT_PROCESS, pdk_root, resolve
 
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = ("core", "vexriscv", "vexriscv_chip", "chip", "tinytapeout")
 IP_KINDS = ("macro", "analog")
 PROFILES = TARGETS
+LIBRELANE_SHELL = Path("/opt/librelane")
+DFT_MANIFEST = "dft_inputs.json"
+DFT_GATE = "Difetto.Chain"
 
 
 def main():
@@ -25,7 +35,21 @@ def main():
     parser.add_argument("--pdk", default=None, help="PDK variant. Default is ihp-sg13cmos5l.")
     parser.add_argument("--scl", default=None, help="Standard-cell variant inside the selected PDK.")
     parser.add_argument("--run", action="store_true", help="Invoke LibreLane. Default is plan only.")
+    parser.add_argument("--to", help="Last VexRiscv step (fresh runs default to Difetto.Chain).")
+    parser.add_argument("--from", dest="from_step", help="First step on explicit VexRiscv resume.")
+    parser.add_argument("--resume-run", type=Path, help="Previously generated build/ihp130/dft_pnr_<id> directory.")
+    parser.add_argument("--with-initial-state", type=Path, help="Explicit state_out.json inside that run's runs/ directory.")
+    parser.add_argument("--core-result", type=Path, help="Scan-inserted vexriscv.nl.v file or unambiguous result directory for the chip.")
     args = parser.parse_args()
+    if any((args.to, args.from_step, args.resume_run, args.with_initial_state)):
+        if args.profile != "vexriscv":
+            parser.error("stop/resume options are only supported for vexriscv")
+    if args.core_result and args.profile != "vexriscv_chip":
+        parser.error("--core-result is only supported for vexriscv_chip")
+    try:
+        _validate_resume_options(args.resume_run, args.with_initial_state, args.from_step)
+    except ValueError as error:
+        parser.error(str(error))
     run_tag = _new_core_run_tag(args.pdk) if args.profile == "core" else None
     try:
         print(plan_for(args.profile, process=args.pdk, scl=args.scl, run_tag=run_tag))
@@ -38,9 +62,11 @@ def main():
         if args.profile == "core":
             _run_core(process=args.pdk, scl=args.scl, run_tag=run_tag)
         elif args.profile == "vexriscv_chip":
-            _run_vexriscv_chip(process=args.pdk, scl=args.scl)
+            _run_vexriscv_chip(process=args.pdk, scl=args.scl, core_result=args.core_result)
         else:
-            _run_vexriscv(process=args.pdk, scl=args.scl)
+            _run_vexriscv(process=args.pdk, scl=args.scl, to=args.to,
+                         from_step=args.from_step, resume_run=args.resume_run,
+                         initial_state=args.with_initial_state)
 
 def plan_for(profile, process=None, scl=None, run_tag=None):
     if profile in IP_KINDS:
@@ -48,7 +74,8 @@ def plan_for(profile, process=None, scl=None, run_tag=None):
             f"{profile} is an IP kind, not an integration target. "
             "Bind digital and analog macros inside core, chip, or tinytapeout."
         )
-    chosen = resolve(DEFAULT_PROCESS if process is None else process, scl=scl)
+    chosen = (_resolve_vexriscv(process, scl) if profile in ("vexriscv", "vexriscv_chip")
+              else resolve(DEFAULT_PROCESS if process is None else process, scl=scl))
     hbt = "SiGe HBT enabled" if chosen.hbt else "no SiGe HBT"
     if profile == "core":
         analog = chosen.process == DEFAULT_PROCESS
@@ -101,13 +128,14 @@ def plan_for(profile, process=None, scl=None, run_tag=None):
             f"devices: {hbt}",
             "target: VexRiscv minimal core with UART, timer, CSR bridge, and two 1024x32 SRAM macros",
             "software: no BIOS or Linux image; RTL2GDS only",
-            "dft: enabled variant generated as flow/ihp130/vexriscv/config.dft.yaml",
+            "dft: RTL/config/SDC generated in unique build/ihp130/dft_pnr_<id>/ (tracked config unchanged)",
+            "gate: fresh runs stop at Difetto.Chain for a pre-CTS gate-level check; resume needs explicit run, state and first step",
             "test access: JTAG TAP, MBIST, scan clock/capture, and loader pads are bound in the netlist",
             "signoff: KLayout DRC and timing; LVS is not part of this phase",
             (
-                "command: nix --extra-experimental-features \"nix-command flakes\" "
-                "develop . -c librelane flow/ihp130/vexriscv/config.dft.yaml "
-                f"--pdk {chosen.process} --scl {chosen.scl}"
+                "command: nix-shell /opt/librelane --run 'librelane "
+                "build/ihp130/dft_pnr_<id>/config.dft.yaml "
+                f"--pdk {chosen.process} --scl {chosen.scl} --to Difetto.Chain ...'"
             ),
             "status: implemented",
         ],
@@ -125,11 +153,11 @@ def plan_for(profile, process=None, scl=None, run_tag=None):
             "software: no BIOS or Linux image; RTL2GDS only",
             "signoff: KLayout DRC and timing; LVS uses KLayout extraction + Netgen",
             (
-                "command: nix --extra-experimental-features \"nix-command flakes\" "
-                "develop . -c librelane flow/ihp130/vexriscv_chip/config.yaml "
-                "build/ihp130/vexriscv_chip/core_netlist.yaml "
-                "flow/ihp130/vexriscv_chip/pad_ring.yaml "
-                f"--pdk {chosen.process} --scl {chosen.scl}"
+                "command: nix-shell /opt/librelane --run 'librelane "
+                "build/ihp130/dft_pnr_<id>/config.chip.yaml "
+                "build/ihp130/dft_pnr_<id>/core_netlist.yaml "
+                "build/ihp130/dft_pnr_<id>/pad_ring.yaml "
+                f"--pdk {chosen.process} --scl {chosen.scl} ...'"
             ),
             "status: implemented",
         ],
@@ -174,94 +202,289 @@ def _core_librelane_command(chosen, run_tag, analog):
         f"--save-views-to results/ihp130/core/{run_tag}"
     )
 
-def _run_vexriscv(process=None, scl=None):
-    chosen = resolve(DEFAULT_PROCESS if process is None else process, scl=scl)
+def _resolve_vexriscv(process, scl):
+    process = DEFAULT_PROCESS if process is None else process
+    scl = "sg13cmos5l_stdcell" if scl is None else scl
+    if process != DEFAULT_PROCESS or scl != "sg13cmos5l_stdcell":
+        raise ValueError("VexRiscv DFT currently requires ihp-sg13cmos5l SRAM and scan cells")
+    # resolve() has a legacy in-place PDK compatibility fix. Do not let these
+    # runs patch an installed PDK: ask for an already prepared LibreLane PDK.
+    config = pdk_root() / process / "libs.tech/librelane" / scl / "config.tcl"
+    if not config.is_file() or "::env(LIB)" not in config.read_text():
+        raise ValueError(f"provide a LibreLane-compatible PDK config with LIB at {config}; "
+                         "the runner will not modify the installed PDK")
+    return resolve(process, scl=scl)
+
+
+def _new_dft_dir():
+    parent = ROOT / "build/ihp130"
+    parent.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="dft_pnr_", dir=parent))
+
+
+def _vexriscv_env(chosen):
     env = os.environ.copy()
-    env["PDK_ROOT"] = str(chosen.root)
-    env["LITEX_TAPEOUT_WITH_MBIST"] = "1"
-    env["LITEX_TAPEOUT_WITH_DFT"] = "1"
-    env["LITEX_TAPEOUT_WITH_ASIC_JTAG"] = "1"
-    subprocess.check_call([sys.executable, "examples/gen_vexriscv_soc.py"], cwd=ROOT, env=env)
-    from litex_tapeout.flow.dft_run import prepare
-    prepared = prepare(ROOT / "flow/ihp130/vexriscv", profile="vexriscv", root=chosen.root)
-    if not prepared["dft"].is_file():
-        raise SystemExit(f"DFT variant was not generated: {prepared['dft']}")
-    command = (
-        "librelane flow/ihp130/vexriscv/config.dft.yaml "
-        "--manual-pdk "
-        f"--pdk-root {chosen.root} "
-        f"--pdk {chosen.process} --scl {chosen.scl} "
-        "--design-dir flow/ihp130/vexriscv --run-tag vexriscv_dft --overwrite "
-        "--skip Odb.CheckDesignAntennaProperties --skip KLayout.XOR "
-        "--skip Magic.SpiceExtraction --skip Netgen.LVS "
-        "--skip Checker.LVS --skip Checker.IllegalOverlap "
-        "--save-views-to results/ihp130/vexriscv_dft"
-    )
-    _run_librelane(command, env)
+    env.update(PDK_ROOT=str(chosen.root), LITEX_TAPEOUT_WITH_MBIST="1",
+               LITEX_TAPEOUT_WITH_DFT="1", LITEX_TAPEOUT_WITH_ASIC_JTAG="1")
+    return env
+
+
+def _relocate_config(value, base_dir, replacements):
+    """Resolve dir:: against the original config, including nested macro views."""
+    if isinstance(value, dict):
+        return {key: _relocate_config(item, base_dir, replacements)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_relocate_config(item, base_dir, replacements) for item in value]
+    if isinstance(value, str) and value.startswith("dir::"):
+        path = (base_dir / value[5:]).resolve()
+        return str(replacements.get(path, path))
+    return value
+
+
+def _vexriscv_base(out):
+    source = ROOT / "flow/ihp130/vexriscv/config.yaml"
+    old = ROOT / "build/ihp130/vexriscv"
+    replacements = {(old / name).resolve(): out / name for name in
+                    ("vexriscv.v", "VexRiscv_Min.v", "sram_bb.v", "vexriscv.sdc")}
+    return _relocate_config(yaml.safe_load(source.read_text()), source.parent, replacements)
+
+
+def _validate_resume_options(resume_run, initial_state, from_step):
+    if any((resume_run, initial_state, from_step)) and not all((resume_run, initial_state, from_step)):
+        raise ValueError("resume requires --resume-run, --with-initial-state and --from together; "
+                         "omit all three for fresh synthesis")
+
+
+def _input_record(out, chosen, env):
+    """Content hashes, not timestamps: an explicit state cannot excuse stale RTL."""
+    # Only inputs: gate-level check reports added later must not invalidate a run.
+    files = {out / name for name in ("config.yaml", "config.dft.yaml",
+                                     "scan_mapping.json", "mbist_plan.json")}
+    files.add(ROOT / "flow/ihp130/vexriscv/config.yaml")
+    files.add(ROOT / "examples/gen_vexriscv_soc.py")
+    files.add(ROOT / "sim/sram/march.py")
+    files.add(Path(env["DIFETTO_PLUGIN"]))
+    # Include local elaboration/flow sources as well as their generated outputs.
+    # Added/deleted sources also change the record; dirty work is never reset.
+    for directory in (ROOT / "litex_tapeout", ROOT / "deps/litex/litex",
+                      ROOT / "deps/difetto/librelane_plugin_difetto"):
+        files.update(path for path in directory.rglob("*")
+                     if path.suffix in (".py", ".tcl", ".v") and path.is_file())
+
+    def config_files(value):
+        if isinstance(value, dict):
+            for item in value.values():
+                config_files(item)
+        elif isinstance(value, list):
+            for item in value:
+                config_files(item)
+        elif isinstance(value, str):
+            if value.startswith("pdk_dir::"):
+                value = str(chosen.root / chosen.process / value[9:])
+            if value.startswith("/"):
+                path = Path(value)
+                if not path.is_file():
+                    raise ValueError(f"missing DFT input {path}; provide it before running LibreLane")
+                files.add(path)
+
+    config_files(yaml.safe_load((out / "config.dft.yaml").read_text()))
+    pdk_config = chosen.root / chosen.process / "libs.tech/librelane" / chosen.scl
+    files.update(pdk_config.rglob("*.tcl"))
+    return {
+        "pdk": chosen.process, "scl": chosen.scl, "pdk_root": str(chosen.root),
+        "environment": {key: env.get(key, "") for key in
+                        ("DIFETTO_PLUGIN", "PYTHONPATH", "LITEX_TAPEOUT_SCAN_CLK_ICG")},
+        "sha256": {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+                   for path in sorted(files)},
+    }
+
+
+def _resume_dft(resume_run, initial_state, chosen, env):
+    out = Path(resume_run).resolve()
+    manifest = out / DFT_MANIFEST
+    if not manifest.is_file():
+        raise ValueError(f"no {manifest}; resume only a generated DFT run, or start fresh")
+    if json.loads(manifest.read_text()) != _input_record(out, chosen, env):
+        raise ValueError("DFT inputs changed since this run; refuse stale synthesis. "
+                         "Start a new run without resume options.")
+    state = Path(initial_state).resolve()
+    if not state.is_relative_to(out / "runs") or state.name != "state_out.json" or not state.is_file():
+        raise ValueError(f"initial state must be an existing state_out.json inside {out / 'runs'}")
+    data = json.loads(state.read_text())
+    if not isinstance(data, dict) or not any(data.get(key) for key in ("nl", "odb")):
+        raise ValueError(f"{state} has no netlist/database state; choose a completed step")
+    for key in ("nl", "odb"):
+        if data.get(key):
+            view = Path(data[key]).resolve()
+            if not view.is_file() or not view.is_relative_to(out / "runs"):
+                raise ValueError(f"{state}: {key} must name an existing view from the same run")
+    return out, state
+
+
+def _vexriscv_command(chosen, out, tag, config, results):
+    for destination in (out / "runs" / tag, results / tag):
+        if destination.exists():
+            raise ValueError(f"run destination already exists: {destination}; start a new run, do not overwrite")
+    return ["librelane", str(config), "--manual-pdk", "--pdk-root", str(chosen.root),
+            "--pdk", chosen.process, "--scl", chosen.scl, "--design-dir", str(out),
+            "--run-tag", tag, "--save-views-to", str(results / tag)]
+
+
+def _run_vexriscv(process=None, scl=None, *, to=None, from_step=None,
+                  resume_run=None, initial_state=None):
+    try:
+        from litex_tapeout.flow import dft_run, variants
+
+        _validate_resume_options(resume_run, initial_state, from_step)
+        chosen = _resolve_vexriscv(process, scl)
+        env = _vexriscv_env(chosen)
+        _check_dft_dependencies(env)
+        if resume_run:
+            out, initial_state = _resume_dft(resume_run, initial_state, chosen, env)
+            tag = f"{out.name}-resume-{time.time_ns()}"
+        else:
+            out = _new_dft_dir()
+            tag = out.name
+            env["LITEX_TAPEOUT_VEXRISCV_DIR"] = str(out)
+            subprocess.check_call([sys.executable, str(ROOT / "examples/gen_vexriscv_soc.py")],
+                                  cwd=ROOT, env=env)
+            variants.write_variants(_vexriscv_base(out), out,
+                                    dft_run.contract(process=chosen.process, root=chosen.root))
+            (out / DFT_MANIFEST).write_text(json.dumps(_input_record(out, chosen, env), indent=2) + "\n")
+            to = to or DFT_GATE
+        command = _vexriscv_command(chosen, out, tag, out / variants.DFT_NAME, _dft_results_dir())
+        for step in ("Odb.CheckDesignAntennaProperties", "KLayout.XOR", "Magic.SpiceExtraction",
+                     "Netgen.LVS", "Checker.LVS", "Checker.IllegalOverlap"):
+            command += ["--skip", step]
+        if to:
+            command += ["--to", to]
+        if initial_state:
+            command += ["--from", from_step, "--with-initial-state", str(initial_state)]
+        print(f"DFT inputs: {out}\nrun tag: {tag}\nresults: {_dft_results_dir() / tag}")
+        _run_librelane(command, env)
+        return out
+    except (ImportError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f"VexRiscv DFT run failed: {error}. Check the selected PDK, "
+                         "LiteX Python dependencies and /opt/librelane DFT environment; "
+                         "no dependencies were installed automatically.") from error
 
 
 def _run_librelane(command, env):
-    argv = ["nix", "--extra-experimental-features", "nix-command flakes",
-            "develop", ".", "-c", *shlex.split(command)]
-    subprocess.check_call(argv, cwd=ROOT, env=env)
+    if shutil.which("nix-shell") is None or not LIBRELANE_SHELL.is_dir():
+        raise ValueError("nix-shell and /opt/librelane are required; provide the approved shell first")
+    # Nix shell hooks may replace these variables. Restore the explicit plugin,
+    # prepend the caller's Python modules, and retain Nix's own Python packages.
+    exports = []
+    if env.get("DIFETTO_PLUGIN"):
+        exports.append(f"export DIFETTO_PLUGIN={shlex.quote(env['DIFETTO_PLUGIN'])}")
+    if env.get("PYTHONPATH"):
+        exports.append(f"export PYTHONPATH={shlex.quote(env['PYTHONPATH'])}:\"${{PYTHONPATH:-}}\"")
+    inner = "; ".join([*exports, shlex.join(command)])
+    subprocess.check_call(["nix-shell", str(LIBRELANE_SHELL), "--run", inner], cwd=ROOT, env=env)
 
 
-def _run_vexriscv_chip(process=None, scl=None):
-    chosen = resolve(DEFAULT_PROCESS if process is None else process, scl=scl)
-    env = os.environ.copy()
-    env["PDK_ROOT"] = str(chosen.root)
-    env["LITEX_TAPEOUT_WITH_MBIST"] = "1"
-    env["LITEX_TAPEOUT_WITH_DFT"] = "1"
-    env["LITEX_TAPEOUT_WITH_ASIC_JTAG"] = "1"
-    subprocess.check_call([sys.executable, "examples/gen_vexriscv_soc.py"], cwd=ROOT, env=env)
-    subprocess.check_call([sys.executable, "scripts/gen_chip_wrapper.py"], cwd=ROOT, env=env)
-    core = _dft_core_netlist()
-    if core is None:
-        raise SystemExit(
-            "the chip flow needs the scan-inserted core netlist from the "
-            "`vexriscv` DFT run; run `harden.py vexriscv --run` first "
-            f"(looked under {_dft_results_dir()})")
-    fragments = _write_chip_fragments(core)
-    command = (
-        "librelane flow/ihp130/vexriscv_chip/config.yaml "
-        + " ".join(str(path) for path in fragments)
-        + " --manual-pdk "
-        f"--pdk-root {chosen.root} "
-        f"--pdk {chosen.process} --scl {chosen.scl} "
-        "--design-dir flow/ihp130/vexriscv_chip --run-tag vexriscv_chip --overwrite "
-        "--skip KLayout.XOR --skip KLayout.Filler --skip KLayout.Density "
-        "--skip Checker.KLayoutDensity --skip Magic.SpiceExtraction "
-        "--skip Netgen.LVS --skip Checker.LVS "
-        "--save-views-to results/ihp130/vexriscv_chip"
+def _check_dft_dependencies(env):
+    plugin = env.get("DIFETTO_PLUGIN", "")
+    if not plugin or not Path(plugin).is_absolute() or not Path(plugin).is_file():
+        raise ValueError("export DIFETTO_PLUGIN as the absolute path to a built difetto.so "
+                         "compatible with /opt/librelane's pyosys")
+    if not env.get("PYTHONPATH"):
+        raise ValueError("export PYTHONPATH to the Difetto Python plugin and its dependencies "
+                         "before using nix-shell /opt/librelane")
+    probe = (
+        "import os, shutil; import librelane_plugin_difetto; "
+        "from librelane.flows import Flow; from pyosys import libyosys as ys; "
+        "assert Flow.factory.get('DifettoPNR'), 'DifettoPNR is not registered'; "
+        "assert all(shutil.which(t) for t in ('librelane', 'openroad')), 'missing LibreLane/OpenROAD'; "
+        "ys.Design().run_pass('plugin', '-i', os.environ['DIFETTO_PLUGIN'])"
     )
-    _run_librelane(command, env)
+    try:
+        _run_librelane(["python3", "-c", probe], env)
+    except subprocess.CalledProcessError as error:
+        raise ValueError("DFT dependency probe failed in nix-shell /opt/librelane; "
+                         "check PYTHONPATH and a DIFETTO_PLUGIN built for that pyosys ABI") from error
+
+
+def _run_vexriscv_chip(process=None, scl=None, *, core_result=None):
+    try:
+        # Validate before generating anything: never silently choose an old run.
+        core = _dft_core_netlist(core_result)
+        if core is None:
+            raise ValueError("the chip flow needs the scan-inserted core netlist; "
+                             "run vexriscv first and pass --core-result /path/to/vexriscv.nl.v")
+        chosen = _resolve_vexriscv(process, scl)
+        env = _vexriscv_env(chosen)
+        out = _new_dft_dir()
+        env["LITEX_TAPEOUT_VEXRISCV_DIR"] = str(out)
+        subprocess.check_call([sys.executable, str(ROOT / "examples/gen_vexriscv_soc.py")],
+                              cwd=ROOT, env=env)
+        subprocess.check_call([
+            sys.executable, str(ROOT / "scripts/gen_chip_wrapper.py"),
+            "--wrapper", str(out / "chip_top.v"), "--pad-ring", str(out / "pad_ring.yaml"),
+            "--sdc", str(out / "chip_top.sdc")], cwd=ROOT, env=env)
+        source = ROOT / "flow/ihp130/vexriscv_chip/config.yaml"
+        replacements = {(source.parent / name).resolve(): out / name for name in
+                        ("chip_top.v", "pad_ring.yaml", "chip_top.sdc")}
+        replacements[(ROOT / "build/ihp130/vexriscv/sram_bb.v").resolve()] = out / "sram_bb.v"
+        config = _relocate_config(yaml.safe_load(source.read_text()), source.parent, replacements)
+        config_path = out / "config.chip.yaml"
+        config_path.write_text(yaml.safe_dump(config, sort_keys=False))
+        fragments = _write_chip_fragments(core, out=out)
+        command = _vexriscv_command(chosen, out, out.name, config_path,
+                                    ROOT / "results/ihp130/vexriscv_chip")
+        command[2:2] = [str(path) for path in fragments]
+        for step in ("KLayout.XOR", "KLayout.Filler", "KLayout.Density", "Checker.KLayoutDensity",
+                     "Magic.SpiceExtraction", "Netgen.LVS", "Checker.LVS"):
+            command += ["--skip", step]
+        _run_librelane(command, env)
+        return out
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f"VexRiscv chip run failed: {error}") from error
 
 
 def _dft_results_dir():
     return ROOT / "results/ihp130/vexriscv_dft"
 
 
-def _dft_core_netlist():
-    """The scan-inserted core netlist the ``vexriscv`` DFT run produced.
+def _dft_core_netlist(core_result=None):
+    """Select a result explicitly, or keep the legacy lookup only if unambiguous.
 
-    LibreLane writes its final views under ``<run>/final``, so the netlist is
-    looked up by name rather than assumed at one fixed depth.  ``None`` means
-    the DFT run has not happened, and the chip flow has to refuse rather than
-    quietly place and route the RTL core with no scan chains in it.
+    File/interface validation is not a substitute for the pre-CTS scan check.
     """
+    results = Path(core_result).resolve() if core_result is not None else _dft_results_dir()
+    if not results.exists():
+        if core_result is None:
+            return None
+        raise ValueError(f"--core-result does not exist: {results}")
+    if results.is_file():
+        candidates = {results}
+    else:
+        candidates = {path.resolve() for pattern in
+                      ("**/final/**/vexriscv*.nl.v", "**/vexriscv.nl.v")
+                      for path in results.glob(pattern) if path.is_file()}
+    if len(candidates) != 1:
+        if not candidates and core_result is None:
+            return None
+        raise ValueError(f"found {len(candidates)} core netlists under {results}; "
+                         "pass --core-result with one explicit vexriscv.nl.v file")
+    core = candidates.pop()
+    if not core.name.endswith(".nl.v"):
+        raise ValueError(f"--core-result must be a scan-inserted .nl.v result, not RTL: {core}")
+    text = re.sub(r"/\*.*?\*/|//[^\n]*", "", core.read_text(), flags=re.S)
+    module = re.search(r"\bmodule\s+vexriscv\b(.*?)\bendmodule\b", text, re.S)
+    if module is None:
+        raise ValueError(f"{core} does not contain module vexriscv")
+    for direction, port in (("input", "scan_in"), ("output", "scan_out")):
+        declaration = re.search(
+            rf"\b{direction}\s+(?:(?:wire|reg|logic)\s+)?(\[[^]]+\]\s*)?{port}\b",
+            module[1])
+        if declaration is None or (declaration[1] and re.sub(r"\s", "", declaration[1]) != "[0:0]"):
+            raise ValueError(f"{core} must expose one scalar scan_in/scan_out pair")
+    return core
 
-    results = _dft_results_dir()
-    if not results.is_dir():
-        return None
-    for pattern in ("**/final/nl/vexriscv.nl.v", "**/final/**/vexriscv*.nl.v",
-                    "**/vexriscv.nl.v"):
-        for candidate in sorted(results.glob(pattern)):
-            if candidate.is_file():
-                return candidate
-    return None
 
-
-def _write_chip_fragments(core_netlist):
+def _write_chip_fragments(core_netlist, *, out=None):
     """Configuration fragments the chip run is given after ``config.yaml``.
 
     LibreLane merges configurations in order, so these override ``config.yaml``
@@ -270,18 +493,17 @@ def _write_chip_fragments(core_netlist):
     contract, and a hand-written copy in ``config.yaml`` would drift.
     """
 
-    out = ROOT / "build/ihp130/vexriscv_chip"
+    generated = out is not None
+    out = Path(out) if generated else ROOT / "build/ihp130/vexriscv_chip"
+    rtl = out if generated else ROOT / "build/ihp130/vexriscv"
+    wrapper = out if generated else ROOT / "flow/ihp130/vexriscv_chip"
     out.mkdir(parents=True, exist_ok=True)
     core_fragment = out / "core_netlist.yaml"
-    core_fragment.write_text(
-        "# Generated by harden.py: the scan-inserted core plus its dependencies.\n"
-        "VERILOG_FILES:\n"
-        f"  - {ROOT / 'flow/ihp130/vexriscv_chip/chip_top.v'}\n"
-        f"  - {core_netlist}\n"
-        f"  - {ROOT / 'build/ihp130/vexriscv/VexRiscv_Min.v'}\n"
-        f"  - {ROOT / 'build/ihp130/vexriscv/sram_bb.v'}\n",
-        encoding="utf-8")
-    return [core_fragment, ROOT / "flow/ihp130/vexriscv_chip/pad_ring.yaml"]
+    core_fragment.write_text(yaml.safe_dump({"VERILOG_FILES": [
+        str(wrapper / "chip_top.v"), str(core_netlist),
+        str(rtl / "VexRiscv_Min.v"), str(rtl / "sram_bb.v"),
+    ]}, sort_keys=False), encoding="utf-8")
+    return [core_fragment, wrapper / "pad_ring.yaml"]
 
 
 def _run_core(process=None, scl=None, run_tag=None):

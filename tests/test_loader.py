@@ -76,5 +76,56 @@ class LoaderCocotbTest(unittest.TestCase):
             self.assertIn(f"sim {mode}: PASS", result.stdout)
 
 
+class LoaderTieOffTest(unittest.TestCase):
+    """Optional bus and stream signals must have drivers.
+
+    ``cti``/``bte`` are read by the Wishbone interconnect and ``first``/``last``
+    by the reply FIFO, but nothing in this master produces them.  An undriven
+    net is not a synthesis detail on an ASIC: LibreLane's
+    ``Checker.YosysSynthChecks`` counts every ``used but has no driver`` line
+    as an error and quits the flow.
+    """
+
+    def _convert(self):
+        from migen import ClockDomain, Module
+
+        from litex.gen.fhdl import verilog
+        from litex.soc.interconnect import wishbone
+
+        from litex_tapeout.ip.loader import WishboneStreamLoader
+
+        class Probe(Module):
+            def __init__(self):
+                self.clock_domains.cd_sys = ClockDomain("sys")
+                self.bus = wishbone.Interface(data_width=32, address_width=32,
+                                              addressing="word")
+                self.submodules.loader = WishboneStreamLoader(self.bus)
+
+        probe = Probe()
+        loader = probe.loader
+        ios = {loader.source.valid, loader.source.ready, loader.source.data,
+               loader.sink.valid, loader.sink.ready, loader.sink.data,
+               loader.loader_active, loader.flush,
+               probe.bus.cyc, probe.bus.stb, probe.bus.we, probe.bus.adr,
+               probe.bus.dat_w, probe.bus.dat_r, probe.bus.sel,
+               probe.bus.cti, probe.bus.bte}
+        return str(verilog.convert(probe, ios=ios, name="loader_probe"))
+
+    def test_the_wishbone_cycle_type_is_driven(self):
+        source = self._convert()
+        self.assertIn("assign bus_cti = 3'd0", source)
+        self.assertIn("assign bus_bte = 2'd0", source)
+
+    def test_the_reply_fifo_framing_and_replace_are_driven(self):
+        source = self._convert()
+        for name in ("reply_fifo_sink_first", "reply_fifo_sink_last",
+                     "reply_fifo_replace"):
+            self.assertRegex(
+                source,
+                rf"assign \w*{name} = 1'd0;",
+                f"{name} has no driver",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

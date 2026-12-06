@@ -47,7 +47,6 @@ from litex_tapeout.ip.test_access import (
     JtagDRRouter,
     JtagDataRegister,
     JtagInstructionRegister,
-    IhpClockGate,
     MODE_ANALOG,
     MODE_COUNT,
     MODE_IDLE,
@@ -84,7 +83,6 @@ __all__ = [
     "JtagDRRouter",
     "JtagDataRegister",
     "JtagInstructionRegister",
-    "IhpClockGate",
     "MODE_ANALOG",
     "MODE_COUNT",
     "MODE_IDLE",
@@ -253,6 +251,24 @@ class ASICDftEndpoint(Module):
         # cover a 40 ns scan clock half-cycle was not a valid physical
         # contract (it could miss the edge or produce a runt pulse).
         self.comb += self.capture_request.eq(meta["scan_capture"])
+
+        # ``scan_out`` is a scan-insertion point: the stitched chain's last Q
+        # is what really drives it, and that connection only exists after DFT
+        # insertion.  Until then the net has no driver at all, which is not a
+        # cosmetic problem -- the pad would be floating on a bare die and
+        # LibreLane's Yosys synth check rejects the netlist outright.
+        #
+        # Park it on a sys-domain register that reads zero.  Difetto's
+        # ``topological_chain``/``Chain`` steps call ``module.connect(sink,
+        # last)``, which overwrites the existing connection on the sink wire,
+        # so the stitched chain takes over this driver and the parking flop
+        # becomes an ordinary scannable element.
+        #
+        # A constant tie-off would be simpler and wrong: ``opt_clean`` folds a
+        # constant through the ``scan_out = dft_scan_out_N`` alias before
+        # insertion runs, the pad ends up hard-wired to zero, and the chain's
+        # sink connection is left driving a wire nothing reads.
+        self.sync += [out.eq(0) for out in self.scan_out]
 
     def ports(self):
         """The signals the SoC top level has to expose."""
