@@ -2903,3 +2903,35 @@ tapeout 前必须用 `results/core_eco/gds/vexriscv.gds` +
 尚未跑；完整 chip PnR 后仍需重新检查 scan chain 是否被 resynthesis 改变、
 `keep`/`no_scan`/时钟控制 net 是否保留、CTS 与物理 reorder 是否改变测试结构，
 以及 ATPG pattern 是否仍对应最终 netlist，不能继承 core-level 的 signoff 结论。
+
+### 25.11 Scan clock 架构：ATE 直接驱动 SYS clock（2026-12-06）
+
+3405 个 scan cell 的 `CLK` 全部是 `sys_clk`，因此首版选择**路线 1**：
+ATE 在 shift/capture 期间直接接管 `sys_clk`，不引入独立 scan clock 的
+glitch-free MUX。DFT 契约相应改为 `DFT_TEST_CLOCK_WIRE: sys_clk`；
+`Difetto.Chain` 的 `Architecture.from_v1()` 不再硬编码 `shift_clock="scan_clk"`，
+而是从该配置读取，避免 manifest 声称一个实际驱动不了内部链的时钟。
+
+`scan_clk` pad 目前仍在 RTL/pad ring 中，但**不是**内部链的 shift clock。
+tapeout 前必须二选一：删除该 pad，或在 pad contract 中明确标注为保留测试输入；
+不能把它当作可用的 scan clock 接口交付。
+
+验证：用备份 checkpoint 的 3405 项 chain YAML 顺序生成协议级测试平台，
+`SCE=1` 时以 `sys_clk` 完成 3405 级 shift（全 0/全 1），`SCE=0` 时完成一次
+capture，再 shift out 全部 3405 位，**PASS**。测试使用与
+`sg13cmos5l_sdfrbpq_1` 功能一致的 behavioral model（库 timing model 依赖
+`delayed_*`，Icarus 不支持 `$setuphold` 驱动这些 net）。harness 与 log 在
+`build/ihp130/dft_pnr_vsmshc5v/checkpoints/chain_vsmshc5v_chain3_20261206/scan_shift/`。
+
+当前 Chain checkpoint 已备份到
+`build/ihp130/dft_pnr_vsmshc5v/checkpoints/chain_vsmshc5v_chain3_20261206/`
+（含 step 39、最终 views、chain YAML、scan architecture、配置和 `SHA256SUMS`）。
+该备份记录的是路由选择修正前的 `shift_clock: scan_clk` metadata；新的
+`DFT_TEST_CLOCK_WIRE: sys_clk` 会在下一次 fresh Chain run 中生效。
+
+P0 仍未完成：pre-CTS normal-mode LEC（DFT-free vs scan-inserted）、
+SRAM macro boundary 的 ATPG controllability/observability、CTS/route、
+Functional/Shift/Capture/MBIST/JTAG 多模式 STA 和最终版图 LVS。
+grant→SRAM control gating 只在准静态 acquire/release 路径放宽到 2.5 ns；
+timeout/emergency 异步关断单独做安全性验证，并把 SRAM 标记为 poisoned，
+直到完成安全时钟恢复或重新初始化。

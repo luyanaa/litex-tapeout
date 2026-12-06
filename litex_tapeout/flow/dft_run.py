@@ -174,6 +174,11 @@ def contract(instances=None, process=DEFAULT_PROCESS, root=None, **kwargs):
     """
 
     kwargs.setdefault("scan_enable_wire", OWNER_QUALIFIED_SCAN_ENABLE)
+    # First silicon uses the ATE-driven system clock for both shift and
+    # capture: the scan cells keep their functional clock and the tester takes
+    # over ``sys_clk``.  Declaring ``scan_clk`` here would claim a shift clock
+    # the chain does not use; a glitch-free clock mux is a separate decision.
+    kwargs.setdefault("scan_clock", "sys_clk")
     # The TAP, JTAG PHY and March engine are clocked by the tester, not by the
     # system clock.  Scanning them would split the chain by clock edge, so the
     # functional chain is confined to the system domain.
