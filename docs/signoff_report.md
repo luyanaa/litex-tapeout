@@ -162,14 +162,14 @@ sequential model、独立测试模式或显式约束。验证顺序：ATE entry 
 
 | 项目 | 结果 | 证据 |
 |---|---|---|
-| Scan replacement / chain | 结构 PASS；功能移位 **FAIL** | `final/chain_yml/vexriscv.chain.yml`；见 §11 |
+| Scan replacement / chain | 结构 PASS；功能移位 **PASS（方案 A ECO 后）** | `final/chain_yml/vexriscv.chain.yml`；见 §11.3、§11.8 |
 | Setup / hold（3 corners） | PASS（0 违例） | `01-openroad-stapostpnr/summary.rpt` |
-| Max slew / max cap | PASS | checker 09/10 |
+| Max slew / max cap | 冻结 core 存在既有违例（slow corner 93 slew / 22 cap）；方案 A 未新增 | checker 09/10；见 §11.8 |
 | DRT | PASS（0） | `01-openroad-detailedrouting` |
 | Antenna | PASS（0） | `route__antenna_violation__count` |
-| KLayout DRC | PASS（0） | `05-klayout-drc` |
+| KLayout DRC | 冻结 core PASS（0）；ECO 版图 **PASS（0）** | `05-klayout-drc`；§11.8 |
 | IR drop | 报告 | `02-openroad-irdropreport/irdrop.rpt` |
-| LVS | **PASS（abstract）** | Magic 抽象提取 + Netgen，见 §11.7 |
+| LVS | **PASS（ECO abstract，26982 devices / 26949 nets，唯一匹配）** | Magic 抽象提取 + Netgen，见 §11.7、§11.8 |
 | MBIST | PASS（RTL/仿真） | `tests/`、`mbist.json` |
 | LEC（pre-route） | PASS | 06↔09、09↔chain |
 | LEC（final routed） | **未运行** | 需 eqy/商业 LEC |
@@ -325,3 +325,81 @@ Final result: Circuits match uniquely. LVS Done.
 宏内部版图未做晶体管级提取，SRAM 以 blackbox 比较；这与 flow 默认的
 `MAGIC_EXT_ABSTRACT=true`、`LVS_INCLUDE_MARCO_NETLISTS=false` 语义一致。
 完整晶体管级 LVS（含 SRAM 位单元）仍需 PDK 的 extract tech 支持后补跑。
+
+### 11.8 方案 A：物理 ECO 实施与验证（2026-12-08）
+
+用户批准方案 A 后执行。范围限定为**仅金属层 ECO**：不改 placement、不增删
+标准单元/SRAM、不改端口，只把 3 520 级功能链的 SCE 广播根从
+`test_mode_scan_enable` 改绑到 `scan_enable` pad 输入缓冲后的 `net6`。
+SRAM collar 继续使用 owner-qualified shift。
+
+#### 11.8.1 网表与合同变更
+
+- 删除原 SCE 组合驱动 NOR2 `_19839_` 及其输出网 `test_mode_scan_enable`；
+  `fanout7274/A`（SCE buffer tree 根）改接 `net6`；
+- 3520 个 `sdfrbpq_1` 的 `SCE` 根由 `net7274`（`fanout7274/X`）继续广播，
+  因此全部 3 520 级同时切换到 pad 使能；
+- `flow/dft_run.py`：`scan_enable_wire` 默认值改为 `"scan_enable"`，
+  pad 绑定成为合同默认；`flow/dft.py` DFT-015 说明与测试同步更新。
+  源码提交：`dft: bind functional chain SCE to scan_enable pad`。
+
+#### 11.8.2 布线拓扑
+
+电源网格约束：TopMetal1 为水平方向 45 条全宽电源条带（VDD/VSS 交替，
+y = 25 120 + 50 000·k / 31 120 + 50 000·k），Metal4 为竖向电源条带
+（x = 15 760 + 50 000·k / 18 760 + 50 000·k，每对间距 3 µm，对间空隙约 45 µm）。
+TopMetal1 竖直穿越会短接 VDD/VSS（第一版方案已实际触发，被 LVS 捕获后废弃）。
+
+最终路径（全部在既有电源条带空隙内）：
+
+| 段 | 层 | 坐标/长度 |
+|---|---|---|
+| 起跳 | Via3 | (926 400, 44 520)，接 `net6` 既有 Metal3 末端 |
+| 竖直 | Metal4 | x=926 400，y=44 520→207 060，162.5 µm；DEF 同层 0 交叉 |
+| 横向 | TopMetal1 | y=207 060，x=926 400→971 520，45.1 µm；位于 181 120/225 120 条带之间 |
+| 下行 | TopVia1 + Via3 + Via2 | (971 520, 207 060) |
+| 原短路径 | Metal2 | (971 520,207 060)→(971 520,216 000)→(971 040,216 000)→(971 040,217 140) |
+| 入 pin | Via1_XY | (971 040, 217 140) → `fanout7274/A` Metal1 |
+
+DEF 必须以“**每层独立 path，端点最多一个 via**”写出。单条跨层 path
+（`Metal3 … Via3 … TopVia1 … TopVia1 Via3 Via2 …`）会被 Magic 的 DEF
+reader 误解析：LVS 将 `net6` 与相邻 `_13957_` 合并，报假短。改为
+`NEW Metal4` / `NEW TopMetal1` / `NEW Metal3` / `NEW Metal2` 独立 path 后，
+LVS 唯一匹配；两种 DEF 流出的 GDS 在 M1–TopMetal1 上 XOR 完全一致（0 差异）。
+
+#### 11.8.3 验证结果
+
+| 项目 | 结果 | 证据 |
+|---|---|---|
+| 结构（ECO 后） | **PASS**：3520 个 `sdfrbpq_1`，SCE 根追溯 3520/3520 到 `scan_enable` pad | 本机 NL 追踪；`fanout7274.A=net6`、`input6.A=scan_enable` |
+| 功能移位（不强制 SCE） | **PASS**：3 520/3 520，0 mismatch | `build/ihp130/eco_scan_enable/chain_shift_eco.log` |
+| abstract LVS | **PASS**：26982 devices / 26949 nets，Circuits match uniquely | `build/ihp130/eco_scan_enable/lvs_branch.rpt` |
+| Antenna（net6、net7274） | **PASS**：0 net / 0 pin violations | `build/ihp130/eco_scan_enable/antenna_eco.log` |
+| STA slow corner | **PASS**：WNS=+0.1235 ns，TNS=0；net6/fanout7274 不在 max slew/cap/fanout 违例表 | `build/ihp130/eco_scan_enable/sta_eco.log` |
+| KLayout DRC（deep） | **PASS**：0 violations（327 类检查，KLayout 0.30.7，8 threads，1218.6 s） | `build/ihp130/eco_scan_enable/drc_eco.lyrdb` |
+
+STA 说明：在签核 SPEF 基础上追加新分支的增量 RC（约 21 fF / 170 Ω，
+由 Metal4 162.5 µm + TopMetal1 45.1 µm + Metal2 10.6 µm + via stack 估算）。
+`input6/X` slew 0.188 ns，`fanout7274/X` slew 1.04 ns；SCE 网络在 STA 中仍为
+unconstrained（与 ECO 前一致），因此新线不改变任何 setup/hold 路径。
+冻结 core 原有的 93 slow-corner max-slew / 22 max-cap 违例不因本 ECO 增加。
+
+#### 11.8.4 ECO artifacts（`build/ihp130/eco_scan_enable/`）
+
+| 文件 | SHA-256 |
+|---|---|
+| `vexriscv_eco_branch.odb` | `f228a3b1768fd0eea422d6f5d0b2db4562f5c1f1ff2f181f9a919e09e871b875` |
+| `vexriscv_eco_branch.def` | `f6579baafbb0642ef54fd75af703c627863921ae0a97afcee4c9f729accde819` |
+| `vexriscv_eco_branch.nl.v` | `19593c0bce9517f8cdf0110bb24070d1af0f5d4e11af0ae2ee7a8b594d775915` |
+| `vexriscv_eco_branch.pnl.v` | `fd564b0114f1c7038c69fa3ac0df644e6951f458d037d6d264c72a0bf7c99115` |
+| `vexriscv_eco_v2.gds` | `79c5da69db776c8fef40e459f9454858a3cbac77f09378b01ddfc13e726c320e` |
+
+LVS 对比：改前 26983 devices / 26950 nets；ECO 删除 1 个 NOR2 与 1 个网，
+改后 26982 devices / 26949 nets，版图与原理图两侧一致。
+
+#### 11.8.5 遗留
+
+- 本 ECO 只修复“SCE 可移位”；真实 ATPG replay、idle-map、final routed LEC、
+  multi-mode STA（shift/capture/MBIST/loader）仍未完成，见 §10；
+- ECO 未重跑 RCX；STA 使用原签核 SPEF + 手工增量 RC。若后续要求 formal
+  signoff，可在 ECO ODB 上重跑 RCX 与三角 STA。
