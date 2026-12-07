@@ -29,7 +29,8 @@
 
 | 项 | 值 |
 |---|---|
-| 最终 run | `build/ihp130/dft_pnr_g1za48bc/runs/dft_pnr_g1za48bc-sta-1796642952` |
+| 最终 STA run | `build/ihp130/dft_pnr_g1za48bc/runs/dft_pnr_g1za48bc-sta-1796654018` |
+| 物理视图 | `build/ihp130/dft_pnr_g1za48bc/runs/dft_pnr_g1za48bc-sta-1796642952/final/`（同一 ODB/GDS；DRC 0） |
 | 工艺 | IHP SG13CMOS5L（1P2M，1.2 V） |
 | Die | 1300 × 1100 µm = 1.430 mm² |
 | Core area | 1.378 mm² |
@@ -39,9 +40,12 @@
 | 扫描 flop | 3 520 SDFF |
 | 功耗 | 17.08 mW @ typ, 25 °C |
 
-最终视图：`final/odb/vexriscv.odb`、`final/nl/vexriscv.nl.v`、
-`final/gds/vexriscv.gds`、`final/spef/nom/vexriscv.nom.spef`、
-`final/chain_yml/vexriscv.chain.yml`、`final/metrics.json`。
+最终视图（与 STA run 同一 ODB/GDS）：
+`...-1796642952/final/odb/vexriscv.odb`、`...-1796642952/final/nl/vexriscv.nl.v`、
+`...-1796642952/final/gds/vexriscv.gds`、
+`...-1796642952/final/spef/nom/vexriscv.nom.spef`、
+`...-1796642952/final/chain_yml/vexriscv.chain.yml`、
+`...-1796642952/final/metrics.json`。
 
 ## 3. 时序签核
 
@@ -93,18 +97,32 @@ checker：`07-checker-setupviolations`、`08-checker-holdviolations`、
 ```tcl
 set_false_path -hold -from [get_clocks {bist}] -to [get_clocks {sys}] \
   -through [get_pins -of_objects [get_nets {
-    mbist_ram_mbist_errors[*] ... mbist_rom_mbist_timeout_release_count[*]}]]
+    mbist_ram_mbist_errors[*] ... mbist_ram_mbist_failed
+    mbist_rom_mbist_failed}]]
 ```
 
-范围限定在 ram/rom 的 errors、fail_bits_latched、first_fail_addr、
-first_fail_phase、timeout_count、timeout_release_count 共 12 条快照源总线；
-同步器输入、sys↔sys 同步路径、SRAM 正常时序不受影响。b2s max 路径仍报告
-13.6/13.8 ns 裕量。
+范围限定在 **10 个 bist 域源 net pattern**：ram/rom 的 errors、fail_bits_latched、
+first_fail_addr、first_fail_phase（8 条总线）以及 `failed` 源位（2 个单 bit）。
+`timeout_count` / `timeout_release_count` 是 **sys 域**计数器（`mbist.py` 的
+`self.sync`），不属于 BIST snapshot，已从 exception 中移除；同步器输入、
+sys↔sys 同步路径、SRAM 正常时序不受影响。
+
+**Bus skew 实测**：`set_bus_skew` 在 OpenSTA 中不会形成检查（最终 SDC 中也没有
+该命令），因此按 b2s max 路径的 slack 展布测量 payload arrival spread：
+135 条 b2s max 路径，slack 13.60–14.61 ns，**spread 1.01 ns < 2 ns** 预算。
+该测量与 15 ns max-delay 一起作为 CDC bundled-data 的签核证据。
+
+**SYS→BIST 2.5 ns 审核**：该约束是 clock-to-clock 全域预算，实际 STA 路径不仅
+包含 `grant→u_ram/u_rom/A_BIST_{MEN,WEN,REN}`（6 条 A_BIST 路径），还包含
+sys→bist 的 start/abort/req 握手 flop（如 `_35386_/Q → _36489_/D`）。所有
+s2b 路径都是准静态控制，没有功能数据；最差 slack +1.31 ns。该范围比最初
+“grant 专用”描述更宽，已在此明确记录；本轮不改物理布局，后续 SDC 清理时
+可选择把 2.5 ns 收窄到 A_BIST 控制引脚。
 
 SDC generator 新增 `add_hold_through_false_path_constraint()`
 （`litex_tapeout/build/asic.py`），generator 的声明在 `set_max_delay` 之后；
-`tests/test_vexriscv_dft_soc.py` 断言 exception 是 scoped 的，不是整对时钟
-false path。ODB/GDS/网表/SPEF 未改，只重跑 STA。
+`tests/test_vexriscv_dft_soc.py` 断言 exception 是 scoped 的、包含 `failed`
+且不含 sys 域 timeout 计数。ODB/GDS/网表/SPEF 未改，只重跑 STA。
 
 ## 7. LEC / ATPG
 
@@ -116,8 +134,29 @@ false path。ODB/GDS/网表/SPEF 未改，只重跑 STA。
     不再被 ATPG 依赖。
   - 154 个功能宏输入中 121 个有 observe flop；余 33 个是 ROM `A_WEN`/`A_BM`，
     在 cutaway 中为常数 0。
-  - 覆盖率基于 `litex_tapeout.flow.test_access_idle` 的 idle 假设（JTAG TAP
-    reset、MBIST off、loader/test FSM idle）；因此不是制造签核覆盖率。
+  - 覆盖率基于 `litex_tapeout.flow.test_access_idle`，当前实现是按 cell type
+    把全部 `sg13cmos5l_dfrbpq_1` 的 Q 固定为 0；reset state ≠ scan-test
+    operational state。68 个未扫描 sys-domain test-access FF 也收到 ATE scan
+    clock，TestModeController 必须处于有效 scan owner 状态，不能仅凭
+    reset-to-zero 证明 shift/capture 全程为 0。因此 83.90% 只是“当前 idle
+    模型”的数字，不是制造签核覆盖率。
+
+**下一步 idle-map（P0，仅 ATPG 模型，不改片上网表）**：将固定常数模型升级为
+按 instance × phase 的状态映射：
+
+```text
+test_access_state_map.json
+├── entry
+├── shift
+├── capture
+└── exit
+```
+
+对所有测试阶段状态相同的 FF 组可继续用常量模型；状态变化的 FF 必须用
+sequential model、独立测试模式或显式约束。验证顺序：ATE entry → scan shift
+3 520 FF → scan capture（SCE=0）→ macro collar bypass/observe → pattern replay
+（不 force 内部 SRAM DOUT 或任意 FF）→ 基于可执行 pattern 的 fault simulation
+→ 对剩余 11 206 个未检测 fault 分类。
 
 ## 8. Signoff checklist
 
@@ -145,3 +184,28 @@ false path。ODB/GDS/网表/SPEF 未改，只重跑 STA。
   以 `--from OpenROAD.STAPostPNR` 启动；ODB/NL/SPEF 未改，GDS 由同一 ODB
   重新 streamout。
 - 详细过程与约束见 [dft_integration.md](dft_integration.md) §25.16。
+
+## 10. 距流片剩余工作
+
+总体决策：**冻结当前物理 Core，不再做无必要的 ECO**；下一轮集中完成 LVS、
+final netlist LEC、真实 ATPG replay 和多模式 STA。
+
+| 剩余任务 | 优先级 | 是否需要重新 PnR |
+|---|---|---|
+| 冻结 final artifacts 和 hash | P0 | 否 |
+| Final chain validation | P0 | 否 |
+| Final routed LEC | P0 | 否 |
+| Core LVS | P0 | 否 |
+| Idle-map 验证及实际 ATPG replay | P0 | 原则上不需要 |
+| Multi-mode STA | P0 | 原则上不需要 |
+| JTAG → MBIST → Loader → CPU boot | P0 | 原则上不需要 |
+| CDC exception 精确化 | P0 | 否（本轮已完成） |
+| Scan/MBIST activity-based EMIR | P1 | 视结果 |
+| 自动化 multi-corner ECO | P1 | 否 |
+| Pad ring / Chip PnR | P0 | 是 |
+| Chip-level LVS / STA / DRC | P0 | 是 |
+
+本轮 CDC 精确化已完成的项：移除 sys 域 `timeout_count` /
+`timeout_release_count`，加入 `failed` 源位；实测 b2s payload spread 1.01 ns
+（< 2 ns）；记录 s2b 2.5 ns 的实际覆盖范围（A_BIST 控制 + start/abort/req
+握手，最差 slack +1.31 ns）。

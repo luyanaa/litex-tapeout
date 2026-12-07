@@ -3113,7 +3113,7 @@ bist→sys 的组合锥带进 CPU 越权判断。`litex_tapeout/ip/mbist.py` 现
 `gen_vexriscv_soc.py` 的 `mbist_busy` 只用 `run_active`。旧 run 的 slow setup
 -4.90 ns / 103 条路径，根因即此。
 
-最终 routed run：`build/ihp130/dft_pnr_g1za48bc/runs/dft_pnr_g1za48bc-sta-1796642952`
+最终 routed run：`build/ihp130/dft_pnr_g1za48bc/runs/dft_pnr_g1za48bc-sta-1796654018`
 （die 1300x1100，core 1.378 mm²，std-cell util 43.1%，26 878 个非 fill 实例，
 总功耗 17.08 mW @ typ）。前一轮 DRT 0 违例、天线 0；本轮只重跑 STA，
 ODB/GDS/网表/SPEF 均未改变。
@@ -3135,14 +3135,22 @@ bundled-data 快照；15 ns `set_max_delay -ignore_clock_latency` 保持有效�
 ```tcl
 set_false_path -hold -from [get_clocks {bist}] -to [get_clocks {sys}] \
   -through [get_pins -of_objects [get_nets {
-    mbist_ram_mbist_errors[*] ... mbist_rom_mbist_timeout_release_count[*]}]]
+    mbist_ram_mbist_errors[*] ... mbist_ram_mbist_failed
+    mbist_rom_mbist_failed}]]
 ```
 
-范围限定在 12 条快照源总线（ram/rom 的 errors、fail_bits_latched、
-first_fail_addr、first_fail_phase、timeout_count、timeout_release_count），
-同步器输入、sys↔sys 同步路径和 SRAM 正常时序均未屏蔽；b2s max 路径仍报告
-13.6/13.8 ns 裕量。修改后 fast/typ/slow hold 分别为 +0.0700/+0.1553/+0.2980，
-setup 不变，0 违例。
+范围限定在 **10 个 bist 域源 net pattern**（ram/rom 的 errors、
+fail_bits_latched、first_fail_addr、first_fail_phase 八条总线，以及 `failed`
+源位）。`timeout_count` / `timeout_release_count` 属于 sys 域，已从 exception
+移除；`failed` 源位纳入 CDC contract。同步器输入、sys↔sys 同步路径和 SRAM
+正常时序均未屏蔽。
+
+`set_bus_skew` 在 OpenSTA 中不形成检查（最终 SDC 也没有该命令）；按 b2s max
+路径 slack 展布实测：135 条路径，13.60–14.61 ns，**spread 1.01 ns < 2 ns**。
+SYS→BIST 2.5 ns 是 clock-to-clock 全域预算：除 6 条 grant→`A_BIST_{MEN,WEN,REN}`
+路径外，还覆盖 sys→bist 的 start/abort/req 握手 flop；所有路径均为准静态控制，
+最差 slack +1.31 ns。该范围比最初“grant 专用”描述宽，已在 signoff 报告中
+明确记录，本轮不改物理布局。
 
 SDC generator 新增 `add_hold_through_false_path_constraint()`
 （`litex_tapeout/build/asic.py`），generator 在 `examples/gen_vexriscv_soc.py`
@@ -3153,5 +3161,12 @@ SDC generator 新增 `add_hold_through_false_path_constraint()`
 `final/nl/vexriscv.nl.v`（3 520 个扫描 flop）、`final/chain_yml/`、
 `final/gds/vexriscv.gds`。
 
-完整 OpenROAD Chain（`Difetto.Chain`）和 routed/ECO 后的 `eqy`/商业 LEC 仍需
-用户明确批准后运行；本轮没有在后台自行启动 PnR。
+`test_access_idle.py` 目前仍按 cell type 把 `sg13cmos5l_dfrbpq_1` 的 Q 固定为 0；
+reset state 不等于 scan-test operational state，68 个未扫描 sys-domain
+test-access FF 在 shift/capture 的状态需要 instance × phase 的
+`test_access_state_map.json`（entry/shift/capture/exit）来证明，而不是仅凭
+reset-to-zero。83.90% 是该 idle 模型下的 coverage，不是制造签核覆盖率。
+
+本轮已完成 PnR/ECO/final STA，物理 Core 冻结。剩余 LVS、final routed LEC、
+idle-map/ATPG replay、multi-mode STA 以及 pad ring/chip PnR 见
+[signoff_report.md](signoff_report.md) §10；不再为这些项做无必要 ECO。

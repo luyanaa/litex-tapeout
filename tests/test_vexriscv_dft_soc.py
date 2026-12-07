@@ -99,6 +99,12 @@ class VexRiscvDftSoCTest(unittest.TestCase):
         self.assertIn("mbist_ram_mbist_first_fail_phase[*]", self.sdc)
         self.assertIn("mbist_ram_mbist_errors[*]", self.sdc)
         self.assertIn("get_pins -of_objects [get_nets", self.sdc)
+        line = next(
+            line for line in self.sdc.splitlines()
+            if line.startswith("set_false_path -hold"))
+        self.assertIn("mbist_ram_mbist_failed", line)
+        # The timeout counters live in sys, not in the bist result snapshot.
+        self.assertNotIn("timeout_count", line)
         self.assertNotIn(
             "set_false_path -hold -from [get_clocks {bist}] "
             "-to [get_clocks {sys}]\n", self.sdc)

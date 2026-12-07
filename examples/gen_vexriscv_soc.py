@@ -683,8 +683,10 @@ def main():
         # CSRs, so it is static for the whole capture window.  The 15 ns
         # max_delay above still constrains it; the hold check between the
         # unrelated 25/50 MHz clocks is not a protocol requirement.  The
-        # exception is scoped to paths through the named source nets, so the
-        # synchroniser inputs and the functional SRAM paths keep their checks.
+        # exception is scoped to paths through the named bist-domain source
+        # nets, so the synchroniser inputs, the functional SRAM paths and the
+        # sys-domain timeout counters keep their checks.  ``failed`` is the
+        # snapshot's status bit; its sys copy is ``mbist_failed_csr``.
         platform.add_hold_through_false_path_constraint(
             bist_clk, clk,
             ("mbist_ram_mbist_errors[*]", "mbist_rom_mbist_errors[*]",
@@ -694,10 +696,7 @@ def main():
              "mbist_rom_mbist_first_fail_addr[*]",
              "mbist_ram_mbist_first_fail_phase[*]",
              "mbist_rom_mbist_first_fail_phase[*]",
-             "mbist_ram_mbist_timeout_count[*]",
-             "mbist_rom_mbist_timeout_count[*]",
-             "mbist_ram_mbist_timeout_release_count[*]",
-             "mbist_rom_mbist_timeout_release_count[*]"))
+             "mbist_ram_mbist_failed", "mbist_rom_mbist_failed"))
         # The 2 ns budget is for the handshake synchronisers and the result
         # bus.  It must not cover the macro read path: u_ram/u_rom are clocked
         # by A_CLK (sys) in functional mode, but during MBIST the macro array
