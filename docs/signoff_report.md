@@ -162,14 +162,14 @@ sequential model、独立测试模式或显式约束。验证顺序：ATE entry 
 
 | 项目 | 结果 | 证据 |
 |---|---|---|
-| Scan replacement / chain | PASS（3 520） | `final/chain_yml/vexriscv.chain.yml` |
+| Scan replacement / chain | 结构 PASS；功能移位 **FAIL** | `final/chain_yml/vexriscv.chain.yml`；见 §11 |
 | Setup / hold（3 corners） | PASS（0 违例） | `01-openroad-stapostpnr/summary.rpt` |
 | Max slew / max cap | PASS | checker 09/10 |
 | DRT | PASS（0） | `01-openroad-detailedrouting` |
 | Antenna | PASS（0） | `route__antenna_violation__count` |
 | KLayout DRC | PASS（0） | `05-klayout-drc` |
 | IR drop | 报告 | `02-openroad-irdropreport/irdrop.rpt` |
-| LVS | **未运行** | flow 跳过 Magic/Netgen/Checker.LVS |
+| LVS | **PASS（abstract）** | Magic 抽象提取 + Netgen，见 §11.7 |
 | MBIST | PASS（RTL/仿真） | `tests/`、`mbist.json` |
 | LEC（pre-route） | PASS | 06↔09、09↔chain |
 | LEC（final routed） | **未运行** | 需 eqy/商业 LEC |
@@ -209,3 +209,119 @@ final netlist LEC、真实 ATPG replay 和多模式 STA。
 `timeout_release_count`，加入 `failed` 源位；实测 b2s payload spread 1.01 ns
 （< 2 ns）；记录 s2b 2.5 ns 的实际覆盖范围（A_BIST 控制 + start/abort/req
 握手，最差 slack +1.31 ns）。
+
+## 11. Final chain validation（P0，2026-12-07）
+
+### 11.1 Final artifact freeze
+
+`build/ihp130/dft_pnr_g1za48bc/runs/dft_pnr_g1za48bc-sta-1796642952/final/`
+下签核文件的 SHA-256：
+
+| 文件 | SHA-256 |
+|---|---|
+| `odb/vexriscv.odb` | `ce0bc2f4fefecf65cc4f6876e8c32481ef04fa940bdb9607685cf4acb88ca91f` |
+| `nl/vexriscv.nl.v` | `b568aefb31a7e2fc51c00a5ac61ca0de966af729c59f68ac6d98edfc18e3dcc7` |
+| `gds/vexriscv.gds` | `6c3df1a8f86d42964b22eb4bdebf844894631b8da63c0ab28b657db5fe741f30` |
+| `spef/nom/vexriscv.nom.spef` | `1e2b0acd2bb5991f371c3493fc61a6c2efbcb8ffee051277143da50443ef660a` |
+| `chain_yml/vexriscv.chain.yml` | `8ddfeb0311668b58a68283a4253a43e20d844b47dd55185fac4b02d36e9d4f89` |
+| `metrics.json` | `301013f90f12dc4d1e2b405b3a4ed1d1a8c4eb500fd8056a4eafa395933631f8` |
+| `def/vexriscv.def` | `0a65937a19470df4ac5f1e3c28815a7c7783813b05d1014fa96a198c256b9743` |
+| `cut_nl/vexriscv.cut_nl.v` | `b1b5774aa0f87a3ce49bdabbceb7319e6cf7ee1177f53f54883c020d51c12551` |
+
+### 11.2 结构校验
+
+对最终 NL 逐级追踪（缓冲器/反相器/`dlygate4sd3` hold cell 视为直通）：
+
+- `chain.yml` 1 条链、3 520 stage、实例名唯一；
+- 最终 NL 恰好 3 520 个 `sg13cmos5l_sdfrbpq_1`，与 chain.yml 集合完全一致；
+- 链首 `_34450_.SCD` 经 `input6635` 到 `scan_in`；
+- 3 519 个相邻级 `SCD(next) == Q(prev)`，0 处断裂；
+- 末级 `_35727_.Q` 经 `output6638` 到 `scan_out`；
+- 3 520 个 `SCE` 根全部为 `test_mode_scan_enable`，0 个例外；
+- 3 520 个 `CLK` 根全部为 `sys_clk`，0 个例外。
+
+**结构结论：PASS。**
+
+### 11.3 功能移位自检
+
+用 PDK 自带单元模型（`specify` 延迟网络短接）在最终 routed NL 上仿真：
+
+- 释放 `jtag_trst_n` 并给 `jtag_tck` 时钟（复位同步器需要两个 TCK 沿释放）；
+- 进入 `test_mode=1`、`scan_enable=1`，等待 64 个 `sys_clk`；
+- 将 3 520 位 `pattern[i] = (i % 3 == 0)` 依次移入，再移出比较。
+
+| 运行 | 结果 |
+|---|---|
+| 强制 `test_mode_scan_enable = 1`（诊断） | 3 520/3 520 bit 正确，**0 mismatch** |
+| 不强制（签核运行） | 3 520/3 520 mismatch，`scan_out = x` |
+
+强制 SCE 的结果证明链的物理连接、顺序和单元模型都是正确的；不强制的结果
+说明**链的 shift enable 控制本身不可用**。
+
+### 11.4 根因：SCE 组合依赖被扫描状态
+
+`SCE` 来自 `test_mode_scan_enable`（`TestModeController.scan_enable`），
+其组合扇入包含 25 个触发器，全部在链中：
+
+- `test_mode_fsm_state[0..2]`（链位置 1229–1232）；
+- `test_mode_owner_mode[0..2]`、`test_transport_owner[0..1]`
+  （链位置 1221–1223、1270–1271）；
+- `pad_test_request_scan_session`（1269）、`test_mode_mbist_start_pulse`（未扫描）、
+  `jtag_request_*`（889–1283）、`dft_dft_*_sync`（1203、1272）、
+  `mbist_*_run_active`（未扫描）、`mbist_start_sync`（892）等。
+
+只要这些 stage 收到扫描数据，`fsm_state`/`owner_mode`/`scan_session` 就可能
+离开 ACTIVE，`scan_enable & (fsm_state == ACTIVE) & scan_owner` 随之为 0，
+链在移位中途停止。仿真中 SCE 在进入 ACTIVE 前为 `x`，因此签核运行连第一位
+都无法移入。这不是 reset-to-zero 能证明的状态：`test_mode_fsm_state` 的
+`RESET_B` 在综合后是 tiehi（无复位），其 `no_scan` 属性在 multi-bit reg 上
+丢失，最终被 `sdfrbpq` 替换并纳入链。
+
+`test_mode_scan_enable` 作为**SRAM collar** 的 shift enable 是合理的（collar
+bypass 只在 scan owner 下加载）；把它同时绑定为**功能链**的 SCE 则与
+“扫描控制器自身也在链中”不自洽。
+
+### 11.5 第二个 ATE entry 条件
+
+链位置 1358/1359 的 `_35738_`/`_36848_` 的 `RESET_B` 由
+`litex_tapeout_reset_sync_1.sync`（JTAG 域复位同步器）参与的组合逻辑驱动。
+若 `jtag_trst_n` 保持低或 `jtag_tck` 不跳变，这两个 stage 被复位为 0，链在
+1359 处断开。ATE 测试流程必须：
+
+- 释放 `jtag_trst_n`，并在 scan 全程提供 `jtag_tck`（至少两个沿完成释放）；
+- 或在后续 DFT 修复中把这部分复位改接到 `test_reset` 控制的 scan reset 树。
+
+### 11.6 需要的修复
+
+| 方案 | 内容 | 物理影响 | 评价 |
+|---|---|---|---|
+| A（推荐） | 功能链 SCE 改绑 `scan_enable` pad；SRAM collar 继续用 owner-qualified `test_mode_scan_enable` | 仅改 SCE 广播网络的驱动/布线，不动 placement | 与“控制器在链中”自洽；capture 时 pad 拉低即可 |
+| B | 把 25 个控制器/握手 flop 从链中排除，并给 FSM 一个确定的复位 | 链重新 stitching + 控制器复位逻辑 | 保留 owner 门控，但工作量和风险更大 |
+
+在方案 A/B 实施前，3 520 级链的“结构 PASS”不能转化为可执行的 scan test；
+§7 的 83.90% ATPG coverage 仍然只是 idle 模型数字。
+
+### 11.7 Core LVS（abstract）
+
+flow 的 `RUN_LVS` 为 false，本轮用 PDK 工具链直接补跑：
+
+- **版图侧**：`Magic.SpiceExtraction` 的 abstract 模式（`MAGIC_EXT_ABSTRACT=1`,
+  `MAGTYPE=maglef`），从最终 `def/vexriscv.def` + tech/stdcell/SRAM LEF 提取，
+  标准单元与 SRAM 宏按 LEF blackbox；
+- **原理图侧**：最终 `pnl/vexriscv.pnl.v`（带电源的 Verilog）+ PDK
+  `sg13cmos5l_stdcell.spice`；
+- **比较**：`netgen -batch lvs ... -blackbox -json`，PDK
+  `ihp-sg13cmos5l_setup.tcl`。
+
+结果：
+
+```text
+Circuit 1 contains 26983 devices, Circuit 2 contains 26983 devices.
+Circuit 1 contains 26950 nets,    Circuit 2 contains 26950 nets.
+Final result: Circuits match uniquely. LVS Done.
+```
+
+**结论：PASS（connectivity-level / abstract LVS，26983 devices、26950 nets）。**
+宏内部版图未做晶体管级提取，SRAM 以 blackbox 比较；这与 flow 默认的
+`MAGIC_EXT_ABSTRACT=true`、`LVS_INCLUDE_MARCO_NETLISTS=false` 语义一致。
+完整晶体管级 LVS（含 SRAM 位单元）仍需 PDK 的 extract tech 支持后补跑。
