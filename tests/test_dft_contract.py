@@ -119,7 +119,12 @@ def test_a_pin_without_an_electrical_class_is_refused():
 def test_difetto_config_carries_the_contract():
     contract = dft.dft_contract([SRAM, BANDGAP], CELLS, LIBRARY, reset_pins=["sys_rst"])
     config = contract.to_config()
-    assert config["DFT_BSCAN_EXCLUDE_IO"] == contract.excluded_io
+    # sdff_cut coerces an excluded input to 0 unless it is prefixed with `!`;
+    # the SRAM collar needs the raw test-mode select tied high in the cutaway.
+    expected_exclusions = [("!test_mode" if name == "test_mode" else name)
+                           for name in contract.excluded_io]
+    assert config["DFT_BSCAN_EXCLUDE_IO"] == expected_exclusions
+    assert "!test_mode" in config["DFT_BSCAN_EXCLUDE_IO"]
     assert config["DFT_SCAN_ENABLE_PATTERN"] == "scan_enable"
     # the plugin reads the mapping as a *file* (DFT_JSON_MAPPING); inline JSON
     # under a key it does not declare would be rejected by LibreLane

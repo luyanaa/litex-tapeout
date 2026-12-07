@@ -7,8 +7,8 @@ is the part that decides what those pins are allowed to do:
   analog), and refuses conflicting requests instead of letting two blocks drive
   the same SRAM,
 * it holds the CPU during test mode while keeping the scan reset separate,
-* it gates the scan clock and the loader, so a request outside test mode cannot
-  start a memory transaction,
+* it gates the scan enable and the loader, so a request outside test mode
+  cannot shift the chain or start a memory transaction,
 * it exposes the control wires a JTAG DR router (or a pin-level transport) can
   write.  This module does not implement a TAP: a LiteX TAP, a JTAG PHY or an
   external tester can drive the request record.
@@ -25,7 +25,7 @@ instrumentation without copying the scan/MBIST ownership rules into each one.
 """
 
 from migen import (Case, Cat, ClockDomain, ClockSignal, Constant, If,
-                   Instance, Module, Mux, Record, ResetSignal, Signal)
+                   Module, Mux, Record, ResetSignal, Signal)
 
 from litex.soc.interconnect import stream, wishbone
 from litex.soc.interconnect.csr import AutoCSR, CSRStatus, CSRStorage
@@ -61,12 +61,11 @@ class TestRequest(Record):
             ("test_mode", 1),
             ("mode", 3),
             # A scan session is the ownership window.  scan_enable is the
-            # chain shift enable and scan_clock_enable is the clock gate; both
-            # may be low during capture while the session stays selected.
+            # chain shift enable; it may be low during capture while the
+            # session stays selected.
             ("scan_session", 1),
             ("scan_enable", 1),
             ("scan_reset", 1),
-            ("scan_clock_enable", 1),
             ("capture_request", 1),
             ("mbist_start", 1),
             ("mbist_abort", 1),
@@ -86,7 +85,7 @@ class TestStatus(Record):
             ("test_mode", 1),
             ("mode", 3),
             ("conflict", 1),
-            ("scan_clock_enabled", 1),
+            ("scan_active", 1),
             ("loader_active", 1),
             ("mbist_busy", 1),
             ("mbist_done", 1),
@@ -94,81 +93,6 @@ class TestStatus(Record):
             ("mbist_timeout", 1),
             ("analog_enabled", 1),
         ])
-
-
-class IhpClockGate(Module):
-    """IHP SG13CMOS5L clock-gate cell, used only when the flow maps it.
-
-    The library has two relevant cells: ``sg13cmos5l_lgcp_1`` is marked
-    ``dont_use`` and has no test enable; ``sg13cmos5l_slgcp_1`` is
-    ``dont_touch`` and has a latch-based gate plus ``SCE``.  Tying ``SCE`` low
-    keeps the gate controlled by ``GATE``; the tester still has to change
-    ``GATE`` while ``CLK`` is low.  The cell removes the combinational-AND
-    glitch, not the enable's setup requirement.
-    """
-
-    __test__ = False
-
-    def __init__(self, clk, gate, gclk_):
-        self.specials += Instance(
-            "sg13cmos5l_slgcp_1",
-            i_CLK=clk, i_GATE=gate, i_SCE=Constant(0),
-            o_GCLK=gclk_,
-        )
-
-
-class ScanClockControl(Module):
-    """Gate the tester's scan clock and keep reset separate from CPU hold.
-
-    With ``use_icg=False`` the gate is a combinational AND: the tester owns
-    the scan clock and must change ``scan_clock_enable`` while it is low; RTL
-    does not claim glitch-free behavior.  With ``use_icg=True`` the gate is
-    ``sg13cmos5l_slgcp_1`` and the library cell provides the latch; the
-    enable setup protocol is still required.  The default is false because
-    the flow must read the IHP Liberty and preserve the ``dont_touch`` cell
-    before this can be closed.
-    """
-
-    def __init__(self, use_icg=False):
-        self.scan_clk_in = Signal()
-        self.test_mode = Signal()
-        self.scan_enable = Signal()
-        self.scan_reset = Signal()
-        self.scan_clock_enable = Signal()
-        self.capture_request = Signal()
-        # There is no automatic capture-pulse generator.  The tester owns
-        # the complete scan clock pulse and changes capture_request while
-        # scan_clk_in is low; a SYS-domain oversampler cannot guarantee the
-        # standard-cell minimum pulse width.
-        self.capture_ack = Signal()
-        self.capture_busy = Signal()
-        self.scan_clk = Signal()
-        self.scan_enable_out = Signal()
-        self.scan_reset_out = Signal()
-
-        # Capture is a separate request, but the clock pulse itself comes
-        # from the ATE.  The gate is a plain AND; the tester must change
-        # scan_clock_enable/capture_request while scan_clk_in is low.
-        gate = Signal()
-        self.comb += gate.eq(
-            (self.scan_clock_enable | self.capture_request)
-            & self.test_mode)
-        self.comb += [
-            self.capture_ack.eq(0),
-            self.capture_busy.eq(0),
-        ]
-        if use_icg:
-            self.submodules.icg = IhpClockGate(
-                self.scan_clk_in, gate, self.scan_clk)
-        else:
-            self.comb += self.scan_clk.eq(self.scan_clk_in & gate)
-        self.comb += [
-            self.scan_enable_out.eq(self.scan_enable & self.test_mode),
-            self.scan_reset_out.eq(self.scan_reset & self.test_mode),
-        ]
-        for signal in (self.scan_clk, self.scan_enable_out,
-                       self.scan_reset_out):
-            signal.attr.add("keep")
 
 
 class MbistOwnership(Module):
@@ -209,12 +133,10 @@ class MbistOwnership(Module):
                 # stale SCE or capture bit from enabling a chain in MBIST mode.
                 (request.scan_session & (mode != MODE_SCAN))
                 | ((request.scan_enable
-                    | request.scan_clock_enable
                     | request.capture_request) & (mode != MODE_SCAN))
                 # A scan control without a session is just as dangerous as a
                 # scan control in the wrong mode.
                 | ((request.scan_enable
-                    | request.scan_clock_enable
                     | request.capture_request) & ~request.scan_session)
                 | (request.mbist_start & (mode != MODE_MBIST))
                 | (request.mbist_abort & (mode != MODE_MBIST))
@@ -310,20 +232,15 @@ class TestModeController(Module):
     __test__ = False
 
     def __init__(self, request=None, with_loader=True, rst=None,
-                 loader_base=None, loader_limit=None, scan_clock_icg=False,
+                 loader_base=None, loader_limit=None,
                  transport_id=None, quiesce_ack=None, mbist_grant=None,
                  restore_ack=None):
         self.request = request if request is not None else TestRequest()
         self.status = TestStatus()
         self.test_mode = Signal()
-        self.scan_clk_in = Signal()
-        self.scan_clk = Signal()
         self.scan_reset = Signal()
         self.scan_enable = Signal()
-        self.scan_clock_enable = Signal()
         self.capture_request = Signal()
-        self.capture_ack = Signal()
-        self.capture_busy = Signal()
         self.scan_session = Signal()
         self.session_active = Signal()
         self.cpu_hold = Signal()
@@ -343,13 +260,13 @@ class TestModeController(Module):
         self.transport_id = (
             transport_id if transport_id is not None
             else Signal(2, reset=1, name="test_local_transport"))
-        # These three are consumed by DFT insertion, not by RTL: the scan cells'
-        # shift enable, the scan reset tree and the shift clock are bound to
-        # them after synthesis.  Without ``keep`` an unused net is removed by
+        # These two are consumed by DFT insertion, not by RTL: the scan cells'
+        # shift enable and the scan reset tree are bound to them after
+        # synthesis.  Without ``keep`` an unused net is removed by
         # ``opt_clean`` and the pattern in DFT_SCAN_ENABLE_PATTERN no longer
         # resolves, so the flow would silently fall back to the raw pad signal
         # and let the chain shift with no scan owner.
-        for signal in (self.scan_clk, self.scan_reset, self.scan_enable):
+        for signal in (self.scan_reset, self.scan_enable):
             signal.attr.add("keep")
         # The registered owner FSM.  It never derives a grant from a live
         # transport field: the mode and transport are latched at acquire time
@@ -389,11 +306,9 @@ class TestModeController(Module):
                             else Signal(reset=1))
 
         self.submodules.ownership = MbistOwnership(self.policy_request)
-        self.submodules.scan = ScanClockControl(use_icg=scan_clock_icg)
         self.submodules.analog = AnalogTestAccess()
 
         ownership = self.ownership
-        scan = self.scan
         analog = self.analog
 
         self.comb += [
@@ -412,9 +327,6 @@ class TestModeController(Module):
                 self.request.scan_enable & (self.fsm_state == fsm_active)),
             self.policy_request.scan_reset.eq(
                 self.request.scan_reset & (self.fsm_state == fsm_active)),
-            self.policy_request.scan_clock_enable.eq(
-                self.request.scan_clock_enable
-                & (self.fsm_state == fsm_active)),
             self.policy_request.capture_request.eq(
                 self.request.capture_request & (self.fsm_state == fsm_active)),
             # The start pulse is launched by the FSM, not by a live transport
@@ -468,7 +380,6 @@ class TestModeController(Module):
                                  ).Elif(self.fsm_state == fsm_drain,
                                        If(~self.mbist_run & ~self.mbist_busy
                                           & ~self.loader_active
-                                          & ~self.capture_busy
                                           & ~self.analog_enable,
                                           self.fsm_state.eq(fsm_restore),
                                           ),
@@ -511,30 +422,21 @@ class TestModeController(Module):
             # The transport's assertion is visible immediately; the latch only
             # extends the session after the transport drops test_mode while an
             # owner is still draining.
-
-            scan.test_mode.eq(
-                (self.fsm_state == fsm_active) & ownership.scan_owner),
-            scan.scan_enable.eq(
-                self.request.scan_enable & (self.fsm_state == fsm_active)),
-            scan.scan_reset.eq(
-                self.request.scan_reset & (self.fsm_state == fsm_active)),
-            scan.scan_clock_enable.eq(
-                self.request.scan_clock_enable
-                & (self.fsm_state == fsm_active)),
-            scan.capture_request.eq(
-                self.request.capture_request & (self.fsm_state == fsm_active)),
-            scan.scan_clk_in.eq(self.scan_clk_in),
-            self.scan_clk.eq(scan.scan_clk),
-            self.scan_enable.eq(scan.scan_enable_out),
-            self.scan_reset.eq(scan.scan_reset_out),
+            #
+            # DFT insertion binds the scan cells' shift enable and the scan
+            # reset tree to these owner-qualified nets.  The shift clock is the
+            # ATE-driven system clock; there is no separate scan clock and no
+            # scan clock gate in this design.
+            self.scan_enable.eq(
+                self.request.scan_enable & (self.fsm_state == fsm_active)
+                & ownership.scan_owner),
+            self.scan_reset.eq(
+                self.request.scan_reset & (self.fsm_state == fsm_active)
+                & ownership.scan_owner),
             self.capture_request.eq(
-                scan.capture_request & scan.test_mode),
-            self.capture_ack.eq(scan.capture_ack),
-            self.capture_busy.eq(scan.capture_busy),
+                self.request.capture_request & (self.fsm_state == fsm_active)
+                & ownership.scan_owner),
             self.scan_session.eq(ownership.scan_owner),
-            self.scan_clock_enable.eq(
-                (scan.scan_clock_enable | scan.capture_request)
-                & scan.test_mode),
             self.cpu_hold.eq(self.test_mode | self.cpu_hold_request),
             self.mbist_session.eq(ownership.mbist_session),
             self.mbist_start.eq(ownership.mbist_start),
@@ -543,11 +445,9 @@ class TestModeController(Module):
                 (self.request.scan_session
                  & (self.request.mode != MODE_SCAN))
                 | ((self.request.scan_enable
-                    | self.request.scan_clock_enable
                     | self.request.capture_request)
                    & (self.request.mode != MODE_SCAN))
                 | ((self.request.scan_enable
-                    | self.request.scan_clock_enable
                     | self.request.capture_request)
                    & ~self.request.scan_session)
                 | ((self.request.mbist_start | self.request.mbist_abort)
@@ -594,7 +494,7 @@ class TestModeController(Module):
             self.status.test_mode.eq(self.test_mode),
             self.status.mode.eq(self.policy_mode),
             self.status.conflict.eq(self.conflict),
-            self.status.scan_clock_enabled.eq(self.scan_clock_enable),
+            self.status.scan_active.eq(self.scan_session),
             self.status.loader_active.eq(
                 self.loader.loader_active if self.loader is not None
                 else Constant(0)),
@@ -620,8 +520,8 @@ class TestStatusCSR(Module, AutoCSR):
     def __init__(self, status):
         self.status = status
         self._status = CSRStatus(16, description=(
-            "bit 0: test_mode, bit 1: ownership conflict, bit 2: scan clock "
-            "gate enabled, bit 3: loader active, bit 4: MBIST busy, bit 5: "
+            "bit 0: test_mode, bit 1: ownership conflict, bit 2: scan session "
+            "owned, bit 3: loader active, bit 4: MBIST busy, bit 5: "
             "MBIST done (live), bit 6: MBIST failed (live), bit 7: MBIST "
             "timeout (live), bit 8: analog enabled, bits 9-11: mode, bit 12: "
             "done sticky, bit 13: failed sticky, bit 14: timeout sticky"))
@@ -647,7 +547,7 @@ class TestStatusCSR(Module, AutoCSR):
         self.comb += self._status.status.eq(Cat(
             status.test_mode,
             status.conflict,
-            status.scan_clock_enabled,
+            status.scan_active,
             status.loader_active,
             status.mbist_busy,
             status.mbist_done,
@@ -682,7 +582,7 @@ class TestControlCDC(Module):
     0     request a test session
     1     release the test session
     2     independent CPU-hold request
-    3     select internal scan (scan enable + scan clock gate)
+    3     select internal scan (scan session + chain shift enable)
     4     select MBIST and issue one start pulse
     5     select analog test
     6     select loader/debug access
@@ -815,7 +715,6 @@ class TestControlCDC(Module):
                self.request.scan_session.eq(0),
                self.request.scan_enable.eq(0),
                self.request.scan_reset.eq(0),
-               self.request.scan_clock_enable.eq(0),
                self.request.capture_request.eq(0),
                self.request.mbist_start.eq(0),
                self.request.mbist_abort.eq(0),
@@ -849,7 +748,6 @@ class TestControlCDC(Module):
                                self.request.scan_session.eq(0),
                                self.request.scan_enable.eq(0),
                                self.request.scan_reset.eq(0),
-                               self.request.scan_clock_enable.eq(0),
                                self.request.capture_request.eq(0),
                                self.request.mbist_start.eq(0),
                                self.request.mbist_abort.eq(0),
@@ -865,7 +763,6 @@ class TestControlCDC(Module):
                                self.request.scan_session.eq(0),
                                self.request.scan_enable.eq(0),
                                self.request.scan_reset.eq(0),
-                               self.request.scan_clock_enable.eq(0),
                                self.request.capture_request.eq(0),
                                self.request.mbist_start.eq(0),
                                self.request.mbist_abort.eq(0),
@@ -883,17 +780,13 @@ class TestControlCDC(Module):
                                                      MODE_IDLE))))),
                                      # bit3 selects the scan session; bit13
                                      # asks for a capture cycle.  During
-                                     # capture SCE and the chain shift enable
-                                     # are low, but the session remains
-                                     # selected so the clock gate can issue
-                                     # the capture pulse through
-                                     # capture_request.
+                                     # capture the chain shift enable is low,
+                                     # but the session remains selected so the
+                                     # ATE can pulse sys_clk for the capture.
                                      self.request.scan_session.eq(cmd[3]),
                                      self.request.scan_enable.eq(
                                          cmd[3] & ~cmd[13]),
                                      self.request.scan_reset.eq(0),
-                                     self.request.scan_clock_enable.eq(
-                                         cmd[3] & ~cmd[13]),
                                      self.request.capture_request.eq(cmd[13]),
                                      self.request.mbist_start.eq(cmd[4]),
                                      self.request.mbist_abort.eq(0),

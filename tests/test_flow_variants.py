@@ -86,7 +86,9 @@ def test_enabled_variant_carries_the_contract_not_a_handwritten_list():
     expected = dft.difetto_config(c)
     for key, value in expected.items():
         assert on.config[key] == value
-    assert on.config["DFT_BSCAN_EXCLUDE_IO"] == list(c.excluded_io)
+    assert on.config["DFT_BSCAN_EXCLUDE_IO"] == [
+        ("!test_mode" if name == "test_mode" else name)
+        for name in c.excluded_io]
     assert on.config["DFT_MACRO_CUT_LIST"] == ["u_sram"]
     assert set(on.config["DFT_MACRO_TEST_PORTS"]) == {"u_sram"}
 

@@ -415,8 +415,24 @@ def difetto_config(contract, mapping_path=None):
     # ``DFT_MACRO_CUT_LIST`` is a plain list of instance names because that is
     # what ``sdff_cut -macro`` consumes and what a LibreLane ``Variable`` list
     # can validate; the richer per-macro view travels in DFT_MACRO_TEST_PORTS.
+    #
+    # ``sdff_cut`` coerces an excluded top-level input to logic zero unless the
+    # exclusion is prefixed with ``!``, in which case it coerces it to logic
+    # one.  The SRAM collar needs test_mode high in the cutaway: the collar
+    # drives the read path from the scannable bypass register only while the
+    # raw pad is high, so the ATPG model must not be able to fall back to the
+    # uncontrollable macro A_DOUT.  BoundaryScan skips excluded ports either
+    # way, so the prefix only changes the cutaway constant.
+    excluded = list(contract.excluded_io)
+    if contract.test_mode_pin:
+        if contract.test_mode_pin not in excluded:
+            raise DftError(
+                f"test-mode pin {contract.test_mode_pin!r} is not excluded from boundary scan; "
+                f"a scanned test-mode pin cannot select test mode")
+        index = excluded.index(contract.test_mode_pin)
+        excluded[index] = f"!{contract.test_mode_pin}"
     config = {
-        "DFT_BSCAN_EXCLUDE_IO": list(contract.excluded_io),
+        "DFT_BSCAN_EXCLUDE_IO": excluded,
         "DFT_SCAN_ENABLE_PATTERN": (contract.scan_enable_wire
                                     or contract.scan_pins.get("enable")),
         "DFT_SCAN_IN_PATTERN": contract.scan_pins.get("in"),
@@ -431,10 +447,6 @@ def difetto_config(contract, mapping_path=None):
         "DFT_MACRO_TEST_PORTS": dict(contract.macro_test_ports),
         "DFT_SCAN_EXCLUDE_CLOCKS": list(contract.scan_exclude_clocks),
     }
-    if contract.test_mode_pin and contract.test_mode_pin not in config["DFT_BSCAN_EXCLUDE_IO"]:
-        raise DftError(
-            f"test-mode pin {contract.test_mode_pin!r} is not excluded from boundary scan; "
-            f"a scanned test-mode pin cannot select test mode")
     return {key: value for key, value in config.items() if value not in (None, [], {})}
 
 

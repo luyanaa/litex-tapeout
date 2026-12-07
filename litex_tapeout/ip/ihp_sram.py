@@ -25,7 +25,8 @@ so a deselected or aborted slave must never drive a stale response onto
 the shared bus.
 """
 
-from migen import Cat, ClockSignal, Constant, If, Instance, Module, Replicate, Signal
+from migen import (Cat, ClockSignal, Constant, If, Instance, Module, Mux,
+                   Replicate, Signal)
 
 from litex.soc.interconnect import wishbone
 
@@ -107,10 +108,19 @@ class WishboneSRAM(Module):
     """
 
     def __init__(self, instance, read_only=False, rst=None, bist=None,
-                 bist_handshake=True):
+                 bist_handshake=True, dft=False, dft_shift=None, dft_test_mode=None):
         self.bus = wishbone.Interface(data_width=WIDTH, address_width=32, addressing="word")
         self.instance = instance
         self.read_only = read_only
+        if dft and rst is None:
+            raise ValueError("the DFT collar needs rst to reset its bypass register")
+        if dft and dft_shift is None:
+            raise ValueError("the DFT collar needs the scan shift enable")
+        if dft and dft_test_mode is None:
+            raise ValueError("the DFT collar needs the test-mode select")
+        self.dft = dft
+        self.dft_shift = dft_shift
+        self.dft_test_mode = dft_test_mode
 
         pending = Signal()
         pending_we = Signal()
@@ -135,11 +145,17 @@ class WishboneSRAM(Module):
         elif bist_handshake:
             bist_req = bist.req
             bist_grant = bist.grant
-            # `en` is the controller's own ownership level; `grant` is the
-            # wrapper's permission.  Lock the functional port on either one, so
-            # a controller that raises `en` before the request/grant sequence
-            # completes still cannot get a functional ACK.
-            bist_lockout = bist.en | bist.grant
+            # Lock the functional port on the wrapper's system-domain `grant`.
+            # `en` is the controller's *BIST-domain* ownership level, and using
+            # it here would put that clock domain's combinational FSM cone into
+            # the system-domain accept/response logic: a bist -> sys path that
+            # is only quasi-static during a run and that no synchroniser covers.
+            # In the handshake contract `grant` implies `en`: the wrapper raises
+            # it only after the in-flight functional transaction is gone, and the
+            # engine may assert `en` only after that grant crossed into its clock
+            # domain.  New functional requests are already blocked by `bist_req`
+            # above, so a request accepted before handover still finishes.
+            bist_lockout = bist.grant
         else:
             bist_req = Constant(0)
             bist_grant = Constant(1)
@@ -202,7 +218,69 @@ class WishboneSRAM(Module):
                 self.bus.ack.eq(response_valid),
                 self.bus.err.eq(0),
             ]
-        self.comb += self.bus.dat_r.eq(dout)
+        # ---- DFT collar ------------------------------------------------------
+        # The hard macro is cut out of ATPG, so its pins become primary
+        # inputs/outputs in the cutaway netlist:
+        #
+        #  * A_DOUT is an ATPG primary input, but on silicon it is driven by
+        #    the array.  ``dft_bypass_data`` is a scan-visible register; while
+        #    ``dft_test_mode`` is high the read path uses that register instead
+        #    of A_DOUT.  ATPG sees ``test_mode`` tied high in the cutaway, so
+        #    every read response is justified through the scan register and no
+        #    pattern can depend on the uncontrollable A_DOUT.
+        #  * Every functional macro input is an ATPG primary output.  The
+        #    ``dft_observe`` capture register samples those nets while
+        #    ``dft_test_mode`` is high and is part of the scan chain, so the
+        #    tester can observe the same pins that ATPG compares.  The
+        #    A_BIST_* group is deliberately not observed here: it belongs to
+        #    the BIST clock domain (a sys_clk capture would be a new CDC path),
+        #    and the March engine already exercises that port.
+        #
+        # ``dft_test_mode`` (the raw test-mode pad) is the mux select, not a
+        # scan flop: a flop's value is freely assigned by ATPG, so it could
+        # still fall back to A_DOUT.  ``dft_shift`` only gates the
+        # ``dft_bypass_data`` load; that load is unreachable while test mode is
+        # asserted and exists solely to keep synthesis from folding a hold
+        # register to a constant.  During shift the scan cell's SCE overrides
+        # this functional path, and during capture ``dft_shift`` is low, so
+        # ``dft_bypass_data`` holds the shifted value.
+        read_data = dout
+        self.dft_bypass_data = None
+        self.dft_observe = None
+        if dft:
+            bypass_data = Signal(WIDTH, name=f"{instance}_dft_bypass_data")
+            bypass_data.attr.add("keep")
+            self.sync += If(rst,
+                bypass_data.eq(0),
+            ).Elif(dft_shift & ~dft_test_mode,
+                # The XOR term is not functional: it only keeps the ROM and
+                # RAM bypass registers structurally distinct so yosys
+                # ``opt_merge`` cannot share one 32-bit register between the
+                # two macros.  The load is disabled under test mode, which is
+                # the constant ATPG sees in the cutaway.
+                bypass_data.eq(self.bus.dat_w
+                               ^ Replicate(self.bus.cyc, WIDTH)),
+            )
+            observed = [
+                request,
+                request & ~self.bus.we,
+                self.bus.adr[:ADDR_WIDTH],
+                self.bus.dat_w,
+                bit_mask,
+            ]
+            if not read_only:
+                observed.insert(1, request & self.bus.we)
+            observe = Signal(sum(len(part) for part in observed),
+                             name=f"{instance}_dft_observe")
+            observe.attr.add("keep")
+            self.sync += If(rst, observe.eq(0)).Elif(
+                dft_test_mode, observe.eq(Cat(*observed)))
+            read_data = Signal(WIDTH, name=f"{instance}_dft_read_data")
+            self.comb += read_data.eq(Mux(dft_test_mode, bypass_data, dout))
+            self.dft_bypass_data = bypass_data
+            self.dft_observe = observe
+
+        self.comb += self.bus.dat_r.eq(read_data)
 
         self.bist = bist
         #: the functional bridge is locked out while the BIST side owns the macro

@@ -708,6 +708,13 @@ class MbistCSR(Module, AutoCSR):
                         fail_bits_snapshot.eq(fail_bits),
                         )
 
+        #: System-domain "a run is in progress" flag.  It is set by the request
+        #: that launches the run and cleared by the completion/abort/timeout
+        #: event after it has crossed back, so a policy block can observe BIST
+        #: activity without adding a second bist -> sys combinational crossing.
+        #: The BIST-domain `busy` level is deliberately not exposed here.
+        self.run_active = run_active
+
         self.comb += [
             self.cpu_hold.eq(run_active | self.test_session | self.test_reset),
             self.cpu_release.eq(~(run_active | self.test_session

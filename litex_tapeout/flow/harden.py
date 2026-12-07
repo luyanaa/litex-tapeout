@@ -130,7 +130,7 @@ def plan_for(profile, process=None, scl=None, run_tag=None):
             "software: no BIOS or Linux image; RTL2GDS only",
             "dft: RTL/config/SDC generated in unique build/ihp130/dft_pnr_<id>/ (tracked config unchanged)",
             "gate: fresh runs stop at Difetto.Chain for a pre-CTS gate-level check; resume needs explicit run, state and first step",
-            "test access: JTAG TAP, MBIST, scan clock/capture, and loader pads are bound in the netlist",
+            "test access: JTAG TAP, MBIST, scan capture and loader pads are bound in the netlist; the scan chain shifts on the ATE-driven sys_clk",
             "signoff: KLayout DRC and timing; LVS is not part of this phase",
             (
                 "command: nix-shell /opt/librelane --run 'librelane "
@@ -146,7 +146,7 @@ def plan_for(profile, process=None, scl=None, run_tag=None):
             f"process: {chosen.label}",
             f"devices: {hbt}",
             "target: VexRiscv core inside an SG13CMOS5L pad ring with IO cells and bondpads",
-            "signal pads: 20 (clk, reset, test control, MBIST, scan, UART, loader, JTAG)",
+            "signal pads: 19 (clk, reset, test control, MBIST, scan, UART, loader, JTAG)",
             "pad contract: flow/ihp130/vexriscv_chip/pad_contract.yaml; wrapper, pad ring and SDC are generated",
             "core netlist: the scan-inserted output of the vexriscv DFT run; the chip flow refuses without it",
             "dft: scan insertion happens at core level (DifettoPNR), not on the pad ring",
@@ -294,7 +294,7 @@ def _input_record(out, chosen, env):
     return {
         "pdk": chosen.process, "scl": chosen.scl, "pdk_root": str(chosen.root),
         "environment": {key: env.get(key, "") for key in
-                        ("DIFETTO_PLUGIN", "PYTHONPATH", "LITEX_TAPEOUT_SCAN_CLK_ICG")},
+                        ("DIFETTO_PLUGIN", "PYTHONPATH")},
         "sha256": {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
                    for path in sorted(files)},
     }

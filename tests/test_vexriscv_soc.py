@@ -88,7 +88,7 @@ class VexRiscvFlowTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("pad ring", result.stdout)
         self.assertIn("IO cells", result.stdout)
-        self.assertIn("signal pads: 20", result.stdout)
+        self.assertIn("signal pads: 19", result.stdout)
         self.assertIn("pad_contract.yaml", result.stdout)
         self.assertIn("status: implemented", result.stdout)
 

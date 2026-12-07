@@ -84,10 +84,10 @@ def test_both_variants_are_written(prepared):
     assert enabled["DFT_MACRO_CUT_LIST"] == ["u_rom", "u_ram"]
     assert enabled["DFT_JSON_MAPPING"].endswith("scan_mapping.json")
     # First silicon shifts the functional chain with the ATE-driven system
-    # clock; the dedicated scan_clk pad is not the chain clock.
+    # clock; there is no dedicated scan clock pad.
     assert enabled["DFT_TEST_CLOCK_WIRE"] == "sys_clk"
     assert enabled["DFT_SCAN_EXCLUDE_CLOCKS"] == [
-        "bist_clk", "jtag_tck", "jtag_neg_clk", "scan_clk"]
+        "bist_clk", "jtag_tck", "jtag_neg_clk"]
     assert json.loads((out / "mbist_plan.json").read_text())["operations_total"] == 20_480
     assert "mbist" not in enabled["meta"]
     assert enabled["SYNTH_WRITE_NOATTR"] is False

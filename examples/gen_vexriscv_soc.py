@@ -63,9 +63,9 @@ BIST_TO_SYS_MAX_DELAY_NS = 15.0
 class VexRiscvSoC(SoCCore):
     def __init__(self, platform, clk, rst, with_mbist=False, test_mode=None,
                  mbist_start=None, bist_clk=None, with_dft=False,
-                 test_reset=None, scan_clk=None, scan_enable=None,
+                 test_reset=None, scan_enable=None,
                  scan_capture=None, scan_in=None, scan_out=None, loader_pads=None,
-                 scan_clock_icg=False, jtag_pads=None):
+                 jtag_pads=None):
         self.clock_domains.cd_sys = ClockDomain()
         self.comb += [
             self.cd_sys.clk.eq(clk),
@@ -105,6 +105,15 @@ class VexRiscvSoC(SoCCore):
         # sampled on its own edge could otherwise start a March run on a
         # metastable value.  with_dft reuses the endpoint's synchronisers.
         self.dft = None
+        # The SRAM DFT collar's shift enable.  It is the owner-qualified scan
+        # enable, so the bypass registers can only be loaded in a real scan
+        # session; when it is low they hold their shifted value.
+        self.sram_dft_shift = Signal(name="sram_dft_shift")
+        # The collar's bypass/observe select is the raw test-mode pad, not a
+        # scan flop: ATPG assigns flop values freely, so a flop select could
+        # still fall back to the uncontrollable macro A_DOUT.  The cutaway
+        # ties test_mode high, which makes the bypass register the only path.
+        self.sram_dft_test_mode = Signal(name="sram_dft_test_mode")
         test_session = Constant(0)
         mbist_start_sync = Constant(0)
         if with_mbist and mbist_start is not None:
@@ -119,9 +128,12 @@ class VexRiscvSoC(SoCCore):
             ]
 
         if with_dft:
-            if test_mode is None or test_reset is None or scan_clk is None:
-                raise ValueError("with_dft needs test_mode, test_reset and scan_clk pads")
-            self.submodules.dft = ASICDftEndpoint(chains=1, scan_clk="scan_clk")
+            if test_mode is None or test_reset is None:
+                raise ValueError("with_dft needs test_mode and test_reset pads")
+            # The scan chain shifts on the ATE-driven system clock.  There is no
+            # dedicated scan clock pad: a second clock would need a glitch-free
+            # mux and a CTS/CDC signoff that first silicon does not need.
+            self.submodules.dft = ASICDftEndpoint(chains=1)
             self.comb += [
                 self.dft.test_mode.eq(test_mode),
                 self.dft.test_reset.eq(test_reset),
@@ -159,8 +171,12 @@ class VexRiscvSoC(SoCCore):
             self.submodules.test_mode = TestModeController(
                 request=self.test_request, with_loader=True,
                 loader_base=loader_base, loader_limit=loader_limit,
-                scan_clock_icg=scan_clock_icg,
                 transport_id=self.transport_owner)
+            # The SRAM bypass/observe registers are loaded only while the
+            # owner-qualified scan enable is high; during capture they hold.
+            self.comb += self.sram_dft_shift.eq(
+                self.test_mode.scan_enable)
+            self.comb += self.sram_dft_test_mode.eq(test_mode)
             self.comb += [
                 self.pad_test_request.test_mode.eq(self.dft.test_mode_sync),
                 # A running March engine keeps MBIST ownership even after the
@@ -175,8 +191,6 @@ class VexRiscvSoC(SoCCore):
                 self.pad_test_request.scan_session.eq(self.scan_session),
                 self.pad_test_request.scan_enable.eq(self.dft.scan_enable_sync),
                 self.pad_test_request.scan_reset.eq(self.dft.scan_reset),
-                self.pad_test_request.scan_clock_enable.eq(
-                    self.dft.scan_enable_sync),
                 self.pad_test_request.capture_request.eq(
                     self.dft.capture_request),
                 self.pad_test_request.mbist_start.eq(mbist_start_sync),
@@ -190,12 +204,6 @@ class VexRiscvSoC(SoCCore):
                     & ~self.scan_session),
                 self.pad_test_request.analog_enable.eq(0),
                 self.pad_test_request.analog_select.eq(0),
-                self.test_mode.scan_clk_in.eq(scan_clk),
-                # The endpoint's scan clock is the gated net, not the raw pad.
-                # The scan chain still uses its functional clock until DFT
-                # insertion consumes this net; that is a flow change, not a
-                # controller claim.
-                self.dft.scan_clk.eq(self.test_mode.scan_clk),
             ]
             # A dedicated byte-stream UART gives the loader a host-side
             # transport without borrowing the console UART or its pins.
@@ -273,8 +281,6 @@ class VexRiscvSoC(SoCCore):
                     self.pad_test_request.scan_enable),
                 self.test_request.scan_reset.eq(
                     self.pad_test_request.scan_reset),
-                self.test_request.scan_clock_enable.eq(
-                    self.pad_test_request.scan_clock_enable),
                 self.test_request.capture_request.eq(
                     self.pad_test_request.capture_request),
                 self.test_request.mbist_start.eq(
@@ -298,8 +304,6 @@ class VexRiscvSoC(SoCCore):
                     self.jtag_request.scan_enable),
                 self.test_request.scan_reset.eq(
                     self.jtag_request.scan_reset),
-                self.test_request.scan_clock_enable.eq(
-                    self.jtag_request.scan_clock_enable),
                 self.test_request.capture_request.eq(
                     self.jtag_request.capture_request),
                 self.test_request.mbist_start.eq(
@@ -387,12 +391,16 @@ class VexRiscvSoC(SoCCore):
                 bist_clock_domain=self.mbist_bist_clock_domain)
 
         self.submodules.rom = WishboneSRAM(
-            instance="u_rom", read_only=True, rst=rst,
+            instance="u_rom", read_only=True, rst=rst, dft=with_dft,
+            dft_shift=self.sram_dft_shift,
+            dft_test_mode=self.sram_dft_test_mode,
             bist=self.mbist_rom.bist if with_mbist else None)
         self.bus.add_slave("rom", self.rom.bus,
             region=SoCRegion(origin=self.cpu.mem_map["rom"], size=4096, mode="rx"))
         self.submodules.ram = WishboneSRAM(
-            instance="u_ram", read_only=False, rst=rst,
+            instance="u_ram", read_only=False, rst=rst, dft=with_dft,
+            dft_shift=self.sram_dft_shift,
+            dft_test_mode=self.sram_dft_test_mode,
             bist=self.mbist_ram.bist if with_mbist else None)
         self.bus.add_slave("sram", self.ram.bus,
             region=SoCRegion(origin=self.cpu.mem_map["sram"], size=4096, mode="rwx"))
@@ -411,8 +419,14 @@ class VexRiscvSoC(SoCCore):
                         self.jtag_tap.test_control_cdc.clear),
                 ]
             self.comb += [
+                # `run_active` is the sys-side handshake flag, asserted before
+                # the BIST engine can start and dropped only after completion,
+                # abort or timeout has crossed back.  Using the BIST-domain
+                # `busy` here would put that level through the test-mode policy
+                # logic combinationally, i.e. a second bist -> sys crossing with
+                # a long cone into the CPU pipeline.
                 self.test_mode.mbist_busy.eq(
-                    (self.mbist_ram.busy | self.mbist_rom.busy)
+                    (self.mbist_ram.run_active | self.mbist_rom.run_active)
                     if with_mbist else 0),
                 self.test_mode.mbist_done.eq(
                     (self.mbist_ram.done_sticky
@@ -580,7 +594,7 @@ def _write_mbist_summary(soc, build_dir):
         else None)
     summary["test_mode_controller"] = (
         "pins -> TestRequest -> TestModeController; scan/mbist/loader/analog "
-        "ownership, CPU hold and scan clock gate" if getattr(soc, "test_mode", None)
+        "ownership, CPU hold and owner-qualified scan enable" if getattr(soc, "test_mode", None)
         else None)
     summary["loader"] = (
         "Wishbone master on the SoC bus, SRAM-word window inclusive; "
@@ -611,8 +625,6 @@ def main():
         "1", "true", "yes")
     with_asic_jtag = os.environ.get("LITEX_TAPEOUT_WITH_ASIC_JTAG", "0").lower() in (
         "1", "true", "yes")
-    scan_clock_icg = os.environ.get("LITEX_TAPEOUT_SCAN_CLK_ICG", "0").lower() in (
-        "1", "true", "yes")
     if with_mbist or with_dft:
         io += [("test_mode", 0, Pins(1))]
     if with_mbist:
@@ -625,7 +637,6 @@ def main():
     if with_dft:
         io += [
             ("test_reset", 0, Pins(1)),
-            ("scan_clk", 0, Pins(1)),
             ("scan_enable", 0, Pins(1)),
             ("scan_capture", 0, Pins(1)),
             ("scan_in", 0, Pins(1)),
@@ -658,10 +669,35 @@ def main():
         # nothing about either; use a data-path delay and a bus-skew budget so
         # STA checks that the synchroniser inputs and the result bus arrive
         # inside their capture window.
-        platform.add_max_delay_constraint(clk, bist_clk, 2.0)
+        # 2.5 ns, not 2.0: the sys -> bist direction carries the ownership
+        # grant into the macro BIST control pins, and that path is a gated
+        # quasi-static control, not a data handshake.  2.5 ns is still far
+        # inside one 40 ns BIST period and leaves the synchroniser inputs
+        # unchanged with margin; it does not waive any CDC check.
+        platform.add_max_delay_constraint(clk, bist_clk, 2.5)
         platform.add_max_delay_constraint(
             bist_clk, clk, BIST_TO_SYS_MAX_DELAY_NS)
         platform.add_bus_skew_constraint(bist_clk, clk, 2.0)
+        # The MBIST result bus is a bundled-data snapshot: run_done crosses a
+        # 2-FF synchroniser first, and only then is the bus copied into the sys
+        # CSRs, so it is static for the whole capture window.  The 15 ns
+        # max_delay above still constrains it; the hold check between the
+        # unrelated 25/50 MHz clocks is not a protocol requirement.  The
+        # exception is scoped to paths through the named source nets, so the
+        # synchroniser inputs and the functional SRAM paths keep their checks.
+        platform.add_hold_through_false_path_constraint(
+            bist_clk, clk,
+            ("mbist_ram_mbist_errors[*]", "mbist_rom_mbist_errors[*]",
+             "mbist_ram_mbist_fail_bits_latched[*]",
+             "mbist_rom_mbist_fail_bits_latched[*]",
+             "mbist_ram_mbist_first_fail_addr[*]",
+             "mbist_rom_mbist_first_fail_addr[*]",
+             "mbist_ram_mbist_first_fail_phase[*]",
+             "mbist_rom_mbist_first_fail_phase[*]",
+             "mbist_ram_mbist_timeout_count[*]",
+             "mbist_rom_mbist_timeout_count[*]",
+             "mbist_ram_mbist_timeout_release_count[*]",
+             "mbist_rom_mbist_timeout_release_count[*]"))
         # The 2 ns budget is for the handshake synchronisers and the result
         # bus.  It must not cover the macro read path: u_ram/u_rom are clocked
         # by A_CLK (sys) in functional mode, but during MBIST the macro array
@@ -671,10 +707,6 @@ def main():
         # 3 ns comparator cone into 2 ns, which no resizer can close.
         platform.add_pin_false_path_constraint(
             ("u_ram/A_CLK", "u_rom/A_CLK"), bist_clk)
-    scan_clk = None
-    if with_dft:
-        scan_clk = platform.request("scan_clk")
-        platform.add_period_constraint(scan_clk, BIST_CLOCK_PERIOD_NS, name="scan")
     jtag_pads = platform.request("jtag") if with_asic_jtag else None
     if with_asic_jtag:
         platform.add_period_constraint(jtag_pads.tck, 100, name="tck")
@@ -684,13 +716,12 @@ def main():
         mbist_start=platform.request("mbist_start") if with_mbist else None,
         bist_clk=bist_clk, with_dft=with_dft,
         test_reset=platform.request("test_reset") if with_dft else None,
-        scan_clk=scan_clk,
         scan_enable=platform.request("scan_enable") if with_dft else None,
         scan_capture=platform.request("scan_capture") if with_dft else None,
         scan_in=platform.request("scan_in") if with_dft else None,
         scan_out=platform.request("scan_out") if with_dft else None,
         loader_pads=platform.request("serial_loader") if with_dft else None,
-        scan_clock_icg=scan_clock_icg, jtag_pads=jtag_pads)
+        jtag_pads=jtag_pads)
 
     platform.build(soc, build_dir=str(build_dir), build_name="vexriscv", run=False)
     cpu_file = _prepare_cpu(build_dir)

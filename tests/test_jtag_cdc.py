@@ -83,7 +83,6 @@ def test_a_control_word_crosses_as_one_stable_word():
         assert (yield dut.ctrl.request.mode) == MODE_SCAN
         assert (yield dut.ctrl.request.scan_session) == 1
         assert (yield dut.ctrl.request.scan_enable) == 1
-        assert (yield dut.ctrl.request.scan_clock_enable) == 1
         assert (yield dut.ctrl.cpu_hold_request) == 1
         assert (yield dut.ctrl.busy) == 0
 
@@ -139,9 +138,8 @@ def test_a_scan_capture_word_keeps_the_scan_session():
         assert (yield dut.ctrl.request.mode) == MODE_SCAN
         assert (yield dut.ctrl.request.scan_session) == 1
         assert (yield dut.ctrl.request.scan_enable) == 0
-        assert (yield dut.ctrl.request.scan_clock_enable) == 0
         # Capture is a level owned by the ATE; it remains asserted until the
-        # host writes a new command.  scan_clk supplies the single pulse.
+        # host writes a new command.  The tester pulses sys_clk for the capture.
         assert all(seen_capture[3:]), seen_capture
         assert (yield dut.ctrl.request.capture_request) == 1
 

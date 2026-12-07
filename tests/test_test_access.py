@@ -14,7 +14,6 @@ sys.path.insert(0, str(ROOT))
 
 from migen import Module, Signal  # noqa: E402
 from migen.sim import run_simulation  # noqa: E402
-from litex.gen.fhdl import verilog  # noqa: E402
 
 from litex_tapeout.ip.loader import FRAME_SYNC, CMD_WRITE  # noqa: E402
 from litex_tapeout.ip.test_access import (  # noqa: E402
@@ -28,7 +27,6 @@ from litex_tapeout.ip.test_access import (  # noqa: E402
     MODE_LOADER,
     MODE_MBIST,
     MODE_SCAN,
-    ScanClockControl,
     TestModeController,
     TestRequest,
     TestStatus,
@@ -54,15 +52,11 @@ def test_the_cpu_hold_does_not_include_scan_reset():
         yield dut.request.mode.eq(MODE_SCAN)
         yield dut.request.scan_session.eq(1)
         yield dut.request.scan_enable.eq(1)
-        yield dut.request.scan_clock_enable.eq(1)
         yield dut.request.scan_reset.eq(1)
-        yield dut.scan_clk_in.eq(1)
         yield from _enter_active(dut)
         assert (yield dut.cpu_hold) == 1
         assert (yield dut.scan_reset) == 1
         assert (yield dut.scan_enable) == 1
-        assert (yield dut.scan_clk) == 1
-        assert (yield dut.scan_clock_enable) == 1
 
         # Releasing the scan reset must not release the CPU, and releasing the
         # CPU must also release the scan reset.
@@ -80,12 +74,10 @@ def test_the_cpu_hold_does_not_include_scan_reset():
         assert (yield dut.test_mode) == 1
         yield dut.request.scan_session.eq(0)
         yield dut.request.scan_enable.eq(0)
-        yield dut.request.scan_clock_enable.eq(0)
         yield from _step(dut, 5)
         assert (yield dut.cpu_hold) == 0
         assert (yield dut.scan_reset) == 0
         assert (yield dut.scan_enable) == 0
-        assert (yield dut.scan_clk) == 0
 
     run_simulation(dut, bench())
 
@@ -195,7 +187,7 @@ def test_mbist_session_and_start_are_separate():
     run_simulation(dut, bench())
 
 
-def test_a_scan_capture_pulse_survives_sce_low_but_a_loader_does_not():
+def test_a_scan_capture_level_survives_sce_low_but_a_loader_does_not():
     dut = TestModeController(with_loader=True)
 
     def bench():
@@ -203,41 +195,37 @@ def test_a_scan_capture_pulse_survives_sce_low_but_a_loader_does_not():
         yield dut.request.mode.eq(MODE_SCAN)
         yield dut.request.scan_session.eq(1)
         yield dut.request.scan_enable.eq(1)
-        yield dut.request.scan_clock_enable.eq(1)
-        yield dut.scan_clk_in.eq(1)
         yield from _enter_active(dut)
-        assert (yield dut.scan_clk) == 1
         assert (yield dut.scan_session) == 1
+        assert (yield dut.scan_enable) == 1
 
-        # Capture: session is still owned, SCE and chain shift enable are low,
-        # but the capture request is allowed to issue one clock pulse.
+        # Capture: session is still owned and the chain shift enable is low,
+        # but capture_request marks the ATE-driven sys_clk pulse.
         yield dut.request.scan_enable.eq(0)
-        yield dut.request.scan_clock_enable.eq(0)
         yield dut.request.capture_request.eq(1)
         yield
-        assert (yield dut.scan_clk) == 1
-        assert (yield dut.scan_clock_enable) == 1
+        assert (yield dut.capture_request) == 1
+        assert (yield dut.scan_enable) == 0
         assert (yield dut.scan_session) == 1
 
         # A stale loader request must not steal the design during capture.
         yield dut.request.loader_enable.eq(1)
         yield
         assert (yield dut.conflict) == 1
-        assert (yield dut.scan_clk) == 0
-        assert (yield dut.scan_clock_enable) == 0
+        assert (yield dut.capture_request) == 0
+        assert (yield dut.scan_enable) == 0
         assert (yield dut.loader.flush) == 1
 
         yield dut.request.loader_enable.eq(0)
         yield dut.request.capture_request.eq(0)
         yield
         assert (yield dut.conflict) == 0
-        assert (yield dut.scan_clk) == 0
         assert (yield dut.scan_session) == 1
 
     run_simulation(dut, bench())
 
 
-def test_a_conflicting_scan_request_cannot_run_the_scan_clock():
+def test_a_conflicting_scan_request_cannot_shift_the_chain():
     dut = TestModeController(with_loader=True)
 
     def bench():
@@ -245,15 +233,11 @@ def test_a_conflicting_scan_request_cannot_run_the_scan_clock():
         yield dut.request.mode.eq(MODE_SCAN)
         yield dut.request.scan_session.eq(1)
         yield dut.request.scan_enable.eq(1)
-        yield dut.request.scan_clock_enable.eq(1)
         yield dut.request.loader_enable.eq(1)
-        yield dut.scan_clk_in.eq(1)
         yield from _enter_active(dut)
         assert (yield dut.conflict) == 1
         assert (yield dut.scan_session) == 0
         assert (yield dut.scan_enable) == 0
-        assert (yield dut.scan_clock_enable) == 0
-        assert (yield dut.scan_clk) == 0
         assert (yield dut.loader.flush) == 1
 
     run_simulation(dut, bench())
@@ -344,7 +328,7 @@ def test_the_controller_waits_for_bus_quiesce_and_sram_grant():
         # SRAM wrapper has granted the BIST port.
         assert (yield dut.mbist_acquire) == 1
         assert (yield dut.mbist_start) == 0
-        assert (yield dut.scan_clk) == 0
+        assert (yield dut.scan_enable) == 0
         yield quiesce.eq(1)
         yield from _step(dut, 2)
         assert (yield dut.mbist_start) == 0
@@ -379,35 +363,29 @@ def test_a_low_restore_ack_keeps_the_session_held_after_drain():
     run_simulation(dut, bench())
 
 
-def test_scan_clock_reset_and_enable_are_off_when_mbist_owns_the_design():
+def test_scan_reset_and_enable_are_off_when_mbist_owns_the_design():
     dut = TestModeController(with_loader=False)
 
     def bench():
         yield dut.request.test_mode.eq(1)
         yield dut.request.mode.eq(MODE_MBIST)
         yield dut.request.mbist_start.eq(1)
-        yield dut.request.scan_clock_enable.eq(1)
         yield dut.request.scan_reset.eq(1)
         yield dut.request.scan_enable.eq(1)
-        yield dut.scan_clk_in.eq(1)
         yield from _enter_active(dut)
         assert (yield dut.conflict) == 1, \
             "scan enables in MBIST mode must be rejected"
-        assert (yield dut.scan_clk) == 0
-        assert (yield dut.scan_clock_enable) == 0
         assert (yield dut.scan_enable) == 0
         assert (yield dut.scan_reset) == 0
         assert (yield dut.mbist_start) == 0
 
-        # Drop the scan enables: the MBIST owner can now start, and the
-        # scan clock stays off because the owner is still MBIST.
-        yield dut.request.scan_clock_enable.eq(0)
+        # Drop the scan enables: the MBIST owner can now start, and the scan
+        # controls stay off because the owner is still MBIST.
         yield dut.request.scan_reset.eq(0)
         yield dut.request.scan_enable.eq(0)
         yield from _step(dut, 2)
         assert (yield dut.conflict) == 0
         assert (yield dut.mbist_start) == 1
-        assert (yield dut.scan_clk) == 0
         assert (yield dut.scan_reset) == 0
 
     run_simulation(dut, bench())
@@ -444,20 +422,6 @@ def test_the_status_csr_latches_the_one_cycle_outcome_strobes():
         assert value & (1 << 13), f"failed sticky bit missing: {value:#06x}"
 
     run_simulation(dut, bench())
-
-
-def test_the_optional_ihp_icg_elaborates_to_the_library_cell():
-    dut = ScanClockControl(use_icg=True)
-    output = verilog.convert(
-        dut,
-        ios={dut.scan_clk_in, dut.test_mode, dut.scan_enable,
-             dut.scan_reset, dut.scan_clock_enable, dut.scan_clk,
-             dut.scan_enable_out, dut.scan_reset_out},
-        name="scan_clock_icg_probe",
-    )
-    source = output.main_source
-    assert "sg13cmos5l_slgcp_1" in source, source
-    assert "i_SCE" not in source or "1'd0" in source
 
 
 def test_the_loader_is_flushed_when_it_is_not_granted():

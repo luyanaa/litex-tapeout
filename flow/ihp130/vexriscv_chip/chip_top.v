@@ -12,7 +12,6 @@ module chip_top (
     inout wire uart_tx_PAD,
     inout wire loader_rx_PAD,
     inout wire loader_tx_PAD,
-    inout wire scan_clk_PAD,
     inout wire scan_enable_PAD,
     inout wire scan_capture_PAD,
     inout wire scan_in_PAD,
@@ -106,15 +105,6 @@ module chip_top (
     sg13cmos5l_IOPadOut4mA loader_tx_pad (
         .pad(loader_tx_PAD),
         .c2p(sig_serial_loader_tx),
-        .vdd(VDD),
-        .vss(VSS),
-        .iovdd(IOVDD),
-        .iovss(IOVSS)
-    );
-    wire sig_scan_clk;
-    sg13cmos5l_IOPadIn scan_clk_pad (
-        .pad(scan_clk_PAD),
-        .p2c(sig_scan_clk),
         .vdd(VDD),
         .vss(VSS),
         .iovdd(IOVDD),
@@ -247,7 +237,6 @@ module chip_top (
         .serial_tx(sig_serial_tx),
         .serial_loader_rx(sig_serial_loader_rx),
         .serial_loader_tx(sig_serial_loader_tx),
-        .scan_clk(sig_scan_clk),
         .scan_enable(sig_scan_enable),
         .scan_capture(sig_scan_capture),
         .scan_in(sig_scan_in),

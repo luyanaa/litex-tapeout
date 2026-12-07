@@ -20,9 +20,10 @@ def test_the_endpoint_exposes_every_port_a_tester_needs():
     endpoint = ASICDftEndpoint(chains=3)
     source = str(verilog.convert(endpoint, ios={signal for signal in endpoint.ports()}))
     for name in ("test_mode", "scan_enable", "scan_capture", "test_reset",
-                 "scan_clk", "scan_in_0", "scan_in_1", "scan_in_2",
+                 "scan_in_0", "scan_in_1", "scan_in_2",
                  "scan_out_0", "scan_out_1", "scan_out_2"):
         assert name in source, name
+    assert "scan_clk" not in source, "the chain shifts on sys_clk"
     assert "dft_cpu_hold" in source
 
 
@@ -106,18 +107,18 @@ def test_a_scan_capture_pad_is_an_ate_controlled_level():
 
     run_simulation(endpoint, generator())
     # The pad is synchronised but not edge-converted into a sys-cycle pulse.
-    # The ATE owns scan_clk and must supply exactly one complete pulse while
-    # this level is asserted.
+    # The ATE owns sys_clk and must supply the capture edge(s) while this
+    # level is asserted.
     assert seen[0] == 0
     assert seen[-1] == 1
     assert all(value == 1 for value in seen[5:]), seen
 
 
 def test_a_shift_clock_the_soc_did_not_route_is_refused():
-    budget = budget_from(2, clock_domains=("sys",), shift_clock="scan_clk")
-    assert check_budget(budget, dict(budget, shift_clocks=["scan_clk"])) is True
+    budget = budget_from(2, clock_domains=("sys",), shift_clock="sys_clk")
+    assert check_budget(budget, dict(budget, shift_clocks=["sys_clk"])) is True
     try:
-        check_budget(budget, dict(budget, shift_clocks=["scan_clk", "jtag_clk"]))
+        check_budget(budget, dict(budget, shift_clocks=["sys_clk", "jtag_clk"]))
     except BudgetError as error:
         assert "did not route: jtag_clk" in str(error)
     else:
@@ -134,12 +135,13 @@ def test_the_endpoint_needs_at_least_one_chain():
 
 
 def test_the_reserved_budget_has_the_shape_the_manifest_has():
-    budget = budget_from(4, clock_domains=("sys", "usb"), shift_clock="scan_clk")
+    budget = budget_from(4, clock_domains=("sys", "usb"), shift_clock="sys_clk")
     assert set(budget) == {
         "chains", "scan_in_pins", "scan_out_pins", "clock_domains",
         "shift_clocks", "longest_chain", "cells", "bank_selected"}
     assert budget["scan_in_pins"] == budget["scan_out_pins"] == 4
     assert budget["clock_domains"] == ["sys", "usb"]
+    assert budget["shift_clocks"] == ["sys_clk"]
     # a reserved budget cannot know these; they come from stitching
     assert budget["longest_chain"] is None and budget["cells"] is None
 

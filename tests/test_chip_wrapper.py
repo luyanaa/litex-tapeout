@@ -47,10 +47,10 @@ class ChipWrapperTest(unittest.TestCase):
     def test_the_signal_pad_contract_has_one_entry_per_core_port(self):
         contract = yaml.safe_load(CONTRACT.read_text(encoding="utf-8"))
         pads = contract["pads"]
-        self.assertEqual(len(pads), 20)
-        self.assertEqual(len({entry["name"] for entry in pads}), 20)
+        self.assertEqual(len(pads), 19)
+        self.assertEqual(len({entry["name"] for entry in pads}), 19)
         self.assertEqual(
-            len({entry["port"] for entry in pads}), 20,
+            len({entry["port"] for entry in pads}), 19,
             "a core port must not be connected to two different pads",
         )
         self.assertIn("jtag_tdo_oe", {entry.get("enable") for entry in pads})
@@ -127,7 +127,7 @@ class ChipWrapperTest(unittest.TestCase):
 
     def test_chip_sdc_references_each_io_domain(self):
         sdc = SDC.read_text(encoding="utf-8")
-        self.assertIn("set scan_clocks [get_clocks scan_clk_PAD]", sdc)
+        self.assertIn("set sys_clocks [get_clocks clk_PAD]", sdc)
         self.assertIn("set jtag_clocks [get_clocks jtag_tck_PAD]", sdc)
         self.assertIn("set bist_clocks [get_clocks bist_clk_PAD]", sdc)
         self.assertIn(
@@ -136,9 +136,11 @@ class ChipWrapperTest(unittest.TestCase):
         self.assertIn(
             "set_output_delay $output_delay_value -clock $jtag_clocks "
             "-clock_fall $jtag_outputs", sdc)
-        self.assertIn(
-            "set_input_delay -max $input_delay_value -clock $scan_clocks "
-            "$scan_inputs", sdc)
+        # The scan pins are sampled by the ATE-driven system clock; there is
+        # no dedicated scan clock domain.
+        self.assertIn("scan_in_PAD", sdc)
+        self.assertIn("scan_out_PAD", sdc)
+        self.assertNotIn("scan_clk", sdc)
         self.assertNotIn(
             "set_clock_groups -asynchronous -group [get_clocks {clk_PAD}]", sdc)
         self.assertNotIn(

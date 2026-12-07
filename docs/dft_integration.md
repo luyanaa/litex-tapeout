@@ -1389,7 +1389,7 @@ clock_mixing: no_mix | clock_mix
 chains:
   - id: 0
     clock_domain: sys
-    shift_clock: scan_clk
+    shift_clock: sys_clk
     capture_clock: sys_clk
     edge: rising
     scan_in: scan_in_0
@@ -1464,7 +1464,7 @@ Difetto 自带的 OpenROAD scan optimization patch 与上游新版能力是否�
 | mode | test_mode | scan_enable | 时钟 |
 |---|---|---|---|
 | functional | 0 | 0 | 功能时钟 |
-| scan_shift | 1 | 1 | scan_clk（慢） |
+| scan_shift | 1 | 1 | sys_clk（ATE 直接驱动，慢速） |
 | capture_stuck_at | 1 | 0 | 慢速测试时钟 |
 | capture_at_speed | 1 | 0 | 功能时钟 / OCC |
 
@@ -1493,7 +1493,7 @@ graph）、`missing_scan_clocks`、`clock_gating_violations`、`recovery_removal
 start）与 SRAM wrapper 已经存在，不需要在 Difetto 里再写一套 MBIST。分工应是：
 
 - **Difetto 导出**一个可被任意 TAP / ATE / 控制器接的 endpoint（参数化 `NCHAINS`，端口
-  `test_mode / scan_clk / scan_enable / scan_in[N] / scan_out[N] / test_reset`），外加 manifest；
+  `test_mode / scan_enable / scan_capture / scan_in[N] / scan_out[N] / test_reset`），外加 manifest；
   Difetto 不依赖 LiteX。
 - **LiteX 提供**测试入口（建议 API `soc.add_asic_dft(access="jtag", scan_chains=4,
   clock_domains=["sys"], with_jtagbone=..., with_mbist=..., with_boundary_scan=...)`），复用现有
@@ -1584,7 +1584,7 @@ set_dft_config {*}$dft_args
 
 | 对象 | 作用 |
 |---|---|
-| `ASICDftEndpoint(chains=N)` | `test_mode / scan_enable / scan_capture / test_reset / scan_clk / scan_in[N] / scan_out[N]`；`cpu_hold = test_mode_sync`，`scan_reset = test_reset_sync`，两者独立 |
+| `ASICDftEndpoint(chains=N)` | `test_mode / scan_enable / scan_capture / test_reset / scan_in[N] / scan_out[N]`；`cpu_hold = test_mode_sync`，`scan_reset = test_reset_sync`，两者独立。链的 shift clock 是 ATE 驱动的 `sys_clk`，endpoint 不预留独立 scan clock |
 | `add_asic_dft(soc, ...)` | 挂到 `soc.submodules`，并记下 `endpoint.reserved` 预算 |
 | `budget_from(...)` / `check_budget(...)` | 两阶段 contract 的 SoC 侧 |
 
@@ -2113,7 +2113,7 @@ glitch-free。库级 clock mux/ICG 或 tester 同时停两路时钟仍是下一�
 
 `examples/gen_vexriscv_soc.py` 新增 `LITEX_TAPEOUT_WITH_DFT=1`：
 
-* 例化 `ASICDftEndpoint(chains=1)`，接 `test_mode/test_reset/scan_clk/scan_enable/
+* 例化 `ASICDftEndpoint(chains=1)`，接 `test_mode/test_reset/scan_enable/
   scan_in/scan_out` pad；
 * `cpu.reset` 加 `dft_cpu_hold`，但 `dft_scan_reset` 是独立输出，不参与 CPU hold；
 * `ASICDftEndpoint.cpu_hold = test_mode_sync`，`scan_reset = test_reset_sync`；
@@ -2150,44 +2150,38 @@ SoC 的 MBIST/CPU-hold 接线；JTAG TAP、loader 总线和 analog pad 仍按 §
 | `scan_session` | scan 所有权窗口；capture 期间 SCE 拉低也要保持 |
 | `scan_enable` | scan 链 shift 使能，不等于 session |
 | `scan_reset` | scan 链 reset，独立于 CPU hold |
-| `scan_clock_enable` | scan 时钟门（SCE） |
-| `capture_request` | 独立 capture 请求；可以在一拍内允许时钟脉冲而不打开 SCE |
+| `capture_request` | ATE capture 电平标记；保持 scan session 打开，不生成时钟脉冲 |
 | `mbist_start` / `mbist_abort` | MBIST 命令 |
 | `loader_enable` | loader 总线授权 |
 | `analog_enable` / `analog_select` | 模拟测试总线 |
 
 `MbistOwnership` 把 `mode + scan_session` 解码成
 `scan_owner/mbist_owner/loader_owner/analog_owner`。它不信任“模式字段”和“组件 enable”
-一定一致：如果 `mode=SCAN` 而 `mbist_start=1`，或者 `scan_clock_enable=1` 出现在 MBIST
-模式，或者 scan 控制位没有对应的 `scan_session`，`conflict` 拉高。所有 grant 都从
+一定一致：如果 `mode=SCAN` 而 `mbist_start=1`，或者 `scan_enable`/`capture_request=1`
+出现在 MBIST 模式，或者 scan 控制位没有对应的 `scan_session`，`conflict` 拉高。所有
+grant 都从
 `owner_valid = test_mode & ~conflict` 派生，因此 scan/MBIST/loader/analog 不可能对“当前
 owner 是否有效”给出不同答案。`conflict` 同时进入 `TestStatus`。
 `mode > MODE_ANALOG` 也按冲突处理，避免保留编码落进某个 owner。
 
-### 22.2 CPU hold、scan reset 和 scan clock 是三条独立策略
+### 22.2 CPU hold、scan reset 和 scan enable 是三条独立策略
 
 `TestModeController.cpu_hold` 由内部锁存的测试会话驱动，而不是直接等于 transport 的 `request.test_mode`：
 
 * `scan_reset` 不参与 CPU hold。 把 scan reset 接到被扫描 FF 的异步 reset 是 scan 插入的
   正常要求；如果它同时参与 CPU hold，shift 期间就会把 CPU 一直按住或把链清零。 这两件事
   必须分开。
-* `ScanClockControl` 内部是
-  `scan_clk = scan_clk_in & (scan_clock_enable | capture_request) & test_mode`；
-  控制器把这个 `test_mode` 驱动成 `request.test_mode & scan_owner`，`scan_enable_out`
-  和 `scan_reset_out` 也经过同一个 owner 限定。 因而 MBIST/loader 模式即使有人把
-  `scan_clock_enable` 留在 1，scan 时钟也不会跑。
+* 链的 shift clock 是 ATE 直接驱动的 `sys_clk`；RTL 里没有独立 scan clock，也没有
+  scan clock gate。 控制器只输出 owner 限定的 `scan_enable` 和 `scan_reset`
+  （`request.* & ACTIVE & scan_owner`）。 因而 MBIST/loader 模式即使有人把
+  `scan_enable` 留在 1，SCE 也不会到达链。
 * `scan_session` 是独立的锁存会话位：先由 `scan_enable` 或 `capture_request` 打开，
-  只在 `test_mode` 撤销且当前 owner 已 drain 后关闭。 capture 时可以把 SCE 和链 shift
+  只在 `test_mode` 撤销且当前 owner 已 drain 后关闭。 capture 时可以把链 shift
   enable 拉低，同时拉高 `capture_request`，仍保持 `MODE_SCAN`；不能用 SCE 去切换 mode。
-* `capture_request` 是 **ATE 控制的电平窗口**，不是 SYS 域自动生成器。 tester 必须在
-  `scan_clk_in` 为低时改变该窗口，并提供恰好一个完整 scan pulse；RTL 不尝试用 SYS
-  过采样去合成 scan clock。 SYS 过采样无法保证标准单元 minimum pulse width，也不能在
-  所有 scan 频率/相位下证明 exactly-one-pulse，因此第一版不提供自动 capture generator。
-* 这个门是**组合 AND**，不是库级 ICG。 它要求 tester 在 `scan_clk` 为低时改变
-  `scan_clock_enable` / `capture_request`；RTL 不声称 glitch-free。 真正的 clock mux/ICG
-  和“两路时钟都停”的切换协议仍要在库单元和 PnR 层完成。
-* `scan_clock_enable` 状态位报告的是策略门状态，不是被门控后的波形；后者在 tester 停钟时
-  恒为 0，无法区分“没有使能”和“时钟停了”。
+* `capture_request` 是 **ATE 控制的电平标记**，不是 SYS 域自动生成器，也不产生时钟。
+  tester 在 capture 窗口内自己给 `sys_clk` 有效的 capture edge(s)，然后撤销该标记。
+* `TestStatus` 的 bit 2 报告 `scan_active`（scan session 由当前 owner 持有），不再报告
+  一个不存在的时钟门状态。
 
 ### 22.3 MBIST：session 和 start 继续分离
 
@@ -2252,7 +2246,7 @@ TDO 是当前 LSB。 `JtagInstructionRegister` 单独保存 IR，reset 回 IDCOD
 `examples/gen_vexriscv_soc.py` 在 `LITEX_TAPEOUT_WITH_DFT=1` 时：
 
 * 仍然例化 `ASICDftEndpoint` 接
-  `test_mode/test_reset/scan_clk/scan_enable/scan_capture/scan_in/scan_out` pad；
+  `test_mode/test_reset/scan_enable/scan_capture/scan_in/scan_out` pad；
 * 新增 `TestRequest` 和 `TestModeController(with_loader=True)`；
 * `test_mode` 用 endpoint 的 2FF 输出，`scan_enable` 用 endpoint 的 2FF 输出，
   `scan_capture` 是同步后的 ATE capture 电平窗口，`scan_reset` 用 endpoint 的独立输出，
@@ -2263,13 +2257,13 @@ TDO 是当前 LSB。 `JtagInstructionRegister` 单独保存 IR，reset 回 IDCOD
   busy 时不会被 loader 抢走；
 * CPU reset 使用 `test_mode_cpu_hold`，`mbist_*_test_session` 使用
   `test_mode_mbist_session`，`mbist_*_external_start` 使用 `test_mode_mbist_start`；
-* `test_mode.conflict`、`scan_clock_enabled`、MBIST 状态写入 `TestStatus`；目前 status
+* `test_mode.conflict`、`scan_active`、MBIST 状态写入 `TestStatus`；目前 status
   已通过 CSR 和 JTAG status DR 可读。
 
 `tests/test_vexriscv_dft_soc.py` 因此改成检查控制器路径：CPU reset 必须出现
 `test_mode_cpu_hold`，MBIST session 必须来自 `test_mode_mbist_session`，start 必须经过
-`test_mode_ownership_mbist_start`，scan clock 必须带 `test_mode_scan_owner`，并且 yosys
-无多驱动。 `tests/test_test_access.py` 用 migen 仿真覆盖：CPU hold 与 scan reset 分离、
+`test_mode_ownership_mbist_start`，scan enable/reset 必须带 `test_mode_scan_owner`，且生成
+网表中不存在 `scan_clk`，并且 yosys 无多驱动。 `tests/test_test_access.py` 用 migen 仿真覆盖：CPU hold 与 scan reset 分离、
 冲突请求谁都不使能、MBIST session/start 分离、loader 未授权 flush、analog 安全态、JTAG
 DR 的 capture/shift/update、IR 的 LSB-first 移位。
 
@@ -2282,13 +2276,11 @@ manufacturing test controller：
 * §24.4 已通过 request/acknowledge CDC 把 `TEST_CONTROL` 和 `MBIST_STATUS` 接到
   `TestModeController`；多比特 request/status 不再直接打两拍。
 * analog select 仍未接 pad/开关；§23 没有把模拟开关纳入默认 SoC。
-* §23.3 已把 endpoint 的 `scan_clk` 换成控制器门控输出，但 scan chain 仍用功能时钟；
-  §22.2 的 owner gate 尚未成为插入后 scan flop 的真实 shift clock。
+* §23.3 的独立 scan clock 路径已删除：首版链直接在 ATE 驱动的 `sys_clk` 上 shift，
+  不存在 `scan_clk` pad、门控输出或时钟切换证明需求。
 * §23.2 已把 `TestStatus` 接成 CSR；§24.4 已实现 JTAG status DR 的 CDC 路径。
-* `ScanClockControl` 默认仍是组合门；`IhpClockGate`（`sg13cmos5l_slgcp_1`）只是可选，
-  未启用、未做 Liberty 映射和 `dont_touch` 保留证明；clock mux 的 glitch-free 切换仍未证明。
-  自动 capture generator 已被移除：SYS 过采样不能保证 minimum pulse width；需要由 ATE
-  提供完整 pulse，真正的 scan-clock 域 sequencer 留待有库单元和 STA 证据后再做。
+* 自动 capture generator 不提供：SYS 过采样不能保证 minimum pulse width；capture edge
+  由 ATE 直接给 `sys_clk`。
 
 ## 23. Test access expansion: loader, status CSR, scan clock and the next transport
 
@@ -2332,7 +2324,7 @@ once, the existing conflict rule still wins.
 | --- | --- |
 | 0 | test_mode |
 | 1 | ownership conflict |
-| 2 | scan clock gate enabled |
+| 2 | scan session owned (scan_active) |
 | 3 | loader active |
 | 4 | MBIST busy |
 | 5/6/7 | MBIST done/failed/timeout (live) |
@@ -2346,39 +2338,37 @@ The live bits are current values; the sticky bits latch the controller's one-cyc
 `mbist_*_status` CSRs: the test controller reports *policy* state (owner/conflict/loader),
 while the MBIST controller reports its engine state.
 
-### 23.3 Scan clock: endpoint net vs scan-chain clock
+### 23.3 Scan clock: removed in favour of the ATE-driven system clock
 
-The controller now drives `dft_scan_clk` from the gated output; the raw `scan_clk` pad
-feeds `scan_clk_in`.  Generated netlist:
+First silicon has no independent scan clock.  The 3405 scanned flops all keep their
+functional `sys_clk`, and the ATE drives that clock during shift and capture.  There is no
+`scan_clk` pad, no gated `dft_scan_clk`, and no `ScanClockControl`/`IhpClockGate` instance
+in the SoC.  The DFT contract declares `DFT_TEST_CLOCK_WIRE: sys_clk`, so the manifest and
+the ATPG shift schedule name the clock that really moves the chain.
+
+What the controller still owns is the shift *enable* and the scan reset:
 
 ```
-assign test_mode_scan_clk_in = scan_clk;
-assign dft_scan_clk = test_mode_scan_clk;
-assign test_mode_scan_scan_clk = (test_mode_scan_scan_clk_in & test_mode_scan_gate);
+assign test_mode_scan_enable = (request.scan_enable & ACTIVE & scan_owner);
+assign test_mode_scan_reset  = (request.scan_reset  & ACTIVE & scan_owner);
 ```
 
-This makes the endpoint's scan clock owner-qualified and gives a net that a scan insertion
-flow can consume.  It does **not** yet make the inserted scan flip-flops shift on
-`scan_clk`: `scan_chain.py` only connects SCD/SCE/Q and leaves the DFF clock on its
-functional clock, and the Difetto `shift_clock` field is metadata.  A real scan clock
-swap needs either a clock mux/ICG in the scan insertion path or a chain built on
-`dft_scan_clk`; claiming the controller alone changed the chain clock would be false.
+The tester protocol is therefore: assert `test_mode`, open a scan session
+(`scan_enable` or `scan_capture`), pulse `sys_clk` N times for shift with `scan_enable=1`,
+drop `scan_enable` for the capture cycle(s), then shift out.  Doing this required no
+glitch-free clock mux because the tester replaces, rather than adds to, the system clock
+during the scan session.
 
-### 23.4 ICG research
+### 23.4 ICG research (not used)
 
 The IHP SG13CMOS5L standard-cell library has two relevant cells:
 
 * `sg13cmos5l_lgcp_1`: `CLK`, `GATE`, `GCLK`; the Liberty marks it `dont_use`.
-* `sg13cmos5l_slgcp_1`: the same plus `SCE`; Liberty marks it `dont_touch`.  Its
-  `int_GATE` is captured on the falling clock edge; `SCE=1` forces the gate open, so
-  `SCE=0` is the normal functional/scan gate control.
+* `sg13cmos5l_slgcp_1`: the same plus `SCE`; Liberty marks it `dont_touch`.
 
-`IhpClockGate` instantiates `sg13cmos5l_slgcp_1` when `scan_clock_icg=True`; the default
-is the documented combinational AND.  The ICG is not enabled by default because the flow
-must read the IHP Liberty and preserve the `dont_touch` cell; a Verilog-only elaboration
-does not prove the cell is mapped.  Even with the ICG, the tester must change
-`scan_clock_enable` while `CLK` is low — the cell removes the combinational glitch, not
-the enable's setup requirement.
+They remain an option if a future revision needs to gate a clock inside the chip.  First
+silicon does not: the ATE controls `sys_clk` directly, so there is no on-chip gate to
+characterise and no clock-switching protocol to prove.
 
 ### 23.5 ASIC TAP: reuse `JTAGTAPFSM`, add `ASICJTAGTAP`
 
@@ -2447,10 +2437,8 @@ host shifts.
 * The loader window is hard-coded to the 4096-byte SRAM in this SoC.  A platform with a
   different SRAM aperture must compute `loader_base/limit` from its `mem_map`, not reuse
   these constants.
-* The scan chain still shifts on its functional clock; §23.3 is an endpoint/net step, not
-  a scan-insertion clock swap.
-* `IhpClockGate` is optional and not enabled in the default build; the IHP Liberty
-  mapping and `dont_touch` preservation must be checked in the actual synthesis run.
+* The scan chain shifts on the ATE-driven `sys_clk`; there is no on-chip scan clock
+  switch or gate, so no clock-switching proof is required for first silicon.
 * A real `ASICJTAGTAP` is implemented in `asic_jtag.py` and can be instantiated with
   `LITEX_TAPEOUT_WITH_ASIC_JTAG=1`; `TEST_CONTROL` and `MBIST_STATUS` are now bridged
   through request/ack CDC into `TestModeController`.  A host-side OpenOCD/protocol test
@@ -2750,8 +2738,8 @@ OpenSTA **2.7.0**、`klayout`、`magic`、`netgen` 和 `librelane` **v3.0.17**
   真正闭合。
 * pad ring 供电架构（core ring 连哪些 pad、IO 轨隔离、ESD clamp、bond map、
   package、pad LVS）没有经过验证。
-* `ScanClockControl(use_icg=True)` 没有启用，`sg13cmos5l_slgcp_1` 的
-  `dont_touch` 保留也没有证明。
+* 独立 scan clock 路径已删除（ATE 直接驱动 `sys_clk`），因此 `sg13cmos5l_slgcp_1`
+  的 `dont_touch` 保留和 clock mux 切换不再是首版阻塞项。
 * 真实 TDI/TMS 端到端 TAP fixture 仍缺；status epoch 的 "TRST 后强制重发" 仍缺
   时钟停止 / 任意相位 / 任意事务阶段独立 reset 的测试。
 * session owner 与 operation owner 的分离仍未建模（现在靠 `request.mode` 变化
@@ -2891,14 +2879,14 @@ tapeout 前必须用 `results/core_eco/gds/vexriscv.gds` +
 1. **per-wire `no_scan` 不够**。`splitnets` 和多比特/嵌套 test logic 会在综合
    后重命名，`(* no_scan *)` 只对直接的一比特寄存器可靠。新增
    `DFT_SCAN_EXCLUDE_CLOCKS`，由 `scan_replace` 按 cell 的 `CLK` 连接标记
-   `no_scan`；当前排除 `bist_clk`、`jtag_tck`、`jtag_neg_clk`、`scan_clk`。
+   `no_scan`；当前排除 `bist_clk`、`jtag_tck`、`jtag_neg_clk`。
    这样功能链固定只含 `sys_clk` 域，测试通路仍由 JTAG/BIST 自己控制。
 2. **boundary-scan 排除表用了不存在的端口名**。`DFT_BSCAN_EXCLUDE_IO` 只写了
    `serial_loader_rx/tx`，漏了 `serial_rx/tx` 和 `jtag_tdo_oe`，BoundaryScan
-   因此生成 3 个 `scan_clk` 域的 BSR，Chain 把它们规划成第二条链。端口名与
+   因此生成 3 个独立 scan clock 域的 BSR，Chain 把它们规划成第二条链。端口名与
    `vexriscv.v` 对齐后 BSR 数为 0，链数收敛为 1。
 
-本轮**保留 2.0 ns**（`CLOCK_PERIOD: 20`，`sys` 20 ns / `bist`、`scan` 40 ns /
+本轮**保留 2.0 ns**（`CLOCK_PERIOD: 20`，`sys` 20 ns / `bist` 40 ns /
 `tck` 100 ns），没有批准 2.5 ns。`Difetto.Chain` 之后的 CTS、route、全角 STA
 尚未跑；完整 chip PnR 后仍需重新检查 scan chain 是否被 resynthesis 改变、
 `keep`/`no_scan`/时钟控制 net 是否保留、CTS 与物理 reorder 是否改变测试结构，
@@ -2912,9 +2900,10 @@ glitch-free MUX。DFT 契约相应改为 `DFT_TEST_CLOCK_WIRE: sys_clk`；
 `Difetto.Chain` 的 `Architecture.from_v1()` 不再硬编码 `shift_clock="scan_clk"`，
 而是从该配置读取，避免 manifest 声称一个实际驱动不了内部链的时钟。
 
-`scan_clk` pad 目前仍在 RTL/pad ring 中，但**不是**内部链的 shift clock。
-tapeout 前必须二选一：删除该 pad，或在 pad contract 中明确标注为保留测试输入；
-不能把它当作可用的 scan clock 接口交付。
+`scan_clk` pad 已删除（`ASICDftEndpoint` 端口、pad contract、wrapper、SDC 和排除列表
+同步更新）；pad ring 现在只有 19 个信号 pad。scan 链的 shift clock、capture clock
+和 DFT contract 都指向 `sys_clk`，手册里不再存在一个“可用但接不上内部链”的 scan
+clock 接口。
 
 验证：用备份 checkpoint 的 3405 项 chain YAML 顺序生成协议级测试平台，
 `SCE=1` 时以 `sys_clk` 完成 3405 级 shift（全 0/全 1），`SCE=0` 时完成一次
@@ -2929,9 +2918,240 @@ capture，再 shift out 全部 3405 位，**PASS**。测试使用与
 该备份记录的是路由选择修正前的 `shift_clock: scan_clk` metadata；新的
 `DFT_TEST_CLOCK_WIRE: sys_clk` 会在下一次 fresh Chain run 中生效。
 
-P0 仍未完成：pre-CTS normal-mode LEC（DFT-free vs scan-inserted）、
-SRAM macro boundary 的 ATPG controllability/observability、CTS/route、
-Functional/Shift/Capture/MBIST/JTAG 多模式 STA 和最终版图 LVS。
+P0 状态：scan_clk pad 已删除，fresh `dft_pnr_pfo3pksx` 的 06↔09 和
+09↔topological-chain 两组 pre-CTS normal-mode LEC 已通过结构化检查（§25.13）；
+SRAM macro boundary 的 bypass/collar 已改为 test-mode 选择版本并在 fresh
+ScanReplace/Cut/Chain 上验证（§25.14、§25.15）。collar v2 的 ATPG 已重跑：
+A_DOUT 不再影响任何 golden 输出，宏输入可由 observe 寄存器读出；569 个
+test-access 非扫描 flop 由 `litex_tapeout.flow.test_access_idle` 在 ATPG 模型中
+固定为 scan-test 空闲态，覆盖率为 83.90%，仍需在真实 PnR 链上重跑
+`ValidateChain`/`DifettoTest` 后才能作为签核数字（§25.15）。CTS/route、
+Functional/Shift/Capture/MBIST/JTAG 多模式 STA、最终版图 LVS，以及 PnR 后的
+完整 SAT LEC 仍未完成。
 grant→SRAM control gating 只在准静态 acquire/release 路径放宽到 2.5 ns；
 timeout/emergency 异步关断单独做安全性验证，并把 SRAM 标记为 poisoned，
 直到完成安全时钟恢复或重新初始化。
+
+### 25.12 ATPG cutaway 假设审计（2026-12-06）
+
+用旧的 2602-cell ATPG 探针（`build/ihp130/vexriscv/dft/`，当前 3405-cell
+flow 尚未重跑 ATPG）逐项对照 cutaway 假设，结论是**内部链可执行，但宏边界
+图样还不能认为可物理执行**：
+
+| 检查项 | 证据 | 结论 |
+|---|---|---|
+| ATPG 是否假设 SRAM DOUT 可任意设置 | `5-cutaway.v` 把 `u_ram/A_DOUT`、`u_rom/A_DOUT` 各 32 位列为 primary input；1949 条图样中两者分别出现 1363 / 1349 个不同值，平均每条 20/64 位为 1 | **是**。片上 DOUT 由阵列内容决定，tester 不能 force；依赖这些位取值的图样不可执行 |
+| SRAM 输入能否在 capture 时被观察 | cutaway 把 314 个 `u_ram/u_rom` 输入位列为 primary output；片上它们是内部宏引脚，不是 pad，也没有 capture flop 采样这些 net | **不能直接观察**。只有驱动它们的 flop 可被 scan out；宏引脚与 flop 之间的组合逻辑故障无法从 pad 观察 |
+| 是否存在独立 BSR chain | 当前 chain manifest：1 条链、3405 cell、0 BSR / 0 TCK / 0 BIST scan cell；chained netlist 中 `difetto*bsr` 计数为 0 | **不存在**。ATPG 没有 pad 级 boundary-scan 观察/控制通路 |
+| 宏边界图样能否通过实际 pad/JTAG 执行 | shift/capture 端点 `scan_in/scan_out`、`test_mode_scan_enable`、`sys_clk` 都是真实 pad；JTAG 的 `INTERNAL_SCAN` 目前解析为 BYPASS | **shift/capture 可执行，宏 DOUT 相关图样不可执行** |
+
+因此旧 ATPG coverage（1949 条图样，99.25% / testable 99.99%）是在“宏输出可自由
+驱动、宏输入可观察”的仿真假设下得到的，**不能**作为硅上制造测试闭环的证据。
+MBIST 只覆盖宏内部；它不替代宏边界 ATPG。该结论针对 collar 之前的 2602-cell
+探针；collar v2 在 fresh 3520-cell 链上的重跑结果见 §25.15。
+
+两种可接受的收口方式（都需要在 scan_clk 删除后的 fresh netlist 上重跑
+ScanReplace/Chain/ATPG）：
+
+1. **加 macro bypass/collar**（已采用，见 §25.14）：在 `A_DOUT` 上加 scan 可见的
+   bypass 寄存器，并把宏输入边界纳入可观察的 capture 点；ATPG 图样才能在 tester
+   上复现。
+2. **约束 ATPG**：把 DOUT 当作不可控/固定值，宏输入不声明为观察点；接受并
+   记录覆盖率损失，宏邻近逻辑改用功能测试/MBIST 辅助覆盖。
+
+旧 `vsmshc5v_chain3` 3405-cell checkpoint（以及本节引用的 2602-cell 探针）都带
+`scan_clk` 端口，是 scan_clk 删除和 collar 之前的网表；这些结论不能沿用到
+`dft_pnr_pfo3pksx`。
+
+### 25.13 Pre-CTS normal-mode LEC（2026-12-06）
+
+对 fresh `dft_pnr_pfo3pksx` 的两组网表做正常模式等价检查（collar v2）：
+
+| 组 | Gold | Gate |
+|---|---|---|
+| 1 | `06-difetto-synthesis/vexriscv.nl.v`（DFT-free mapped） | `09-difetto-scanreplace/vexriscv.nl.v`（scan-replaced） |
+| 2 | `09-difetto-scanreplace/vexriscv.nl.v` | `chain-nl-1796532000/01-difetto-topologicalchain/vexriscv.nl.v`（pre-CTS chain） |
+
+约束：
+
+* 所有 `sg13cmos5l_sdfrbpq_1` 的 `SCE` 强制为 0（09 中未连接的 `SCE/SCD` 补 0，
+  chain 中 `test_mode_scan_enable` 换为 0）；因此 SCD/链序不参与正常模式等价。
+* 功能 `RESET_B`/复位网络保留；`scan_out` 是测试专用输出，09 中为常数 0、chain 中
+  接链尾 Q，作为测试输出排除，不作功能比较。
+* SRAM 宏在两侧使用同一 blackbox 语义：`u_ram/u_rom` 的 `A_DOUT` 固定为相同值，
+  宏的其余引脚逐位比较；等价性不依赖阵列内容。
+* 单元功能取自 IHP Liberty；比较时把 `buf_1/buf_2/buf_4` 按 `X=A` 归一化，
+  `tiehi/tielo` 按常数归一化，再逐单元比较。
+
+结果：
+
+| 项 | 06 vs 09 | 09 vs chain |
+|---|---|---|
+| 单元数 | 22 742 vs 22 742 | 22 742 vs 22 742 |
+| 非 buffer/tie 单元差异 | **0** | **0** |
+| 3 520 个 scan flop 的 `CLK/D/Q/RESET_B` 差异 | **0** | **0** |
+| 宏边界引脚差异 | **0** | **0** |
+| 功能输出驱动差异 | **0** | **0** |
+| `scan_out` | 09 为 0 | 09=0，chain=链尾 `_32756_.Q`（测试输出，排除） |
+| 结论 | **PASS** | **PASS**（唯一差异是链尾 Q 改名为 `scan_out`） |
+
+TopologicalChain 只重新连接 SCD/SCE 并把链尾 Q 接到 `scan_out`；它没有像旧的
+OpenROAD Chain 那样插入 fanout buffer，因此两组单元数相同。链尾 `_32756_` 的
+`D/CLK/RESET_B/SCD` 一致，只有 Q 的 net 名从
+`phy_rx_cdc_cdc_asyncfifo_dout[0]` 变为 `scan_out`；这是测试输出的合法别名。
+
+说明：Yosys `equiv_make` 在这两个 20k+ 单元网表上产生 **82 633 个 `$equiv`
+点**（82 318 组）；完整 `equiv_simple`/`equiv_induct` 扫描在本机 20 分钟内未完成，
+因此本轮以“单元功能模型 + buffer/tie 归一化 + 宏边界逐位比较”的结构化 LEC
+作为 pre-CTS 结论。它证明的是：在 SCE=0 下，ScanReplace 和 Chain 只改变了
+scan flop 的 SCE/SCD 连接与 fanout/tie 结构，没有改变任何功能单元或宏边界连接。
+最终 routed/ECO 网表仍必须用 `eqy` 或商业 LEC 做完整 SAT 证明；本轮结构化
+检查不能替代那一步。
+
+### 25.14 SRAM DFT collar v2（test-mode bypass + input observation）
+
+`WishboneSRAM(dft=True)` 在宏和功能逻辑之间加一圈只用于测试的寄存器
+（[ihp_sram.py](file:///grid/litex-tapeout/litex_tapeout/ip/ihp_sram.py)）：
+
+* **DOUT bypass**：每个宏有 `dft_bypass_data[31:0]` 一个 scan 可见寄存器；读数据为
+  `Mux(dft_test_mode, bypass_data, dout)`。测试模式下读通路只走 bypass 寄存器，
+  不走宏的 `A_DOUT`。
+* **选择信号必须是 test_mode pad**：`dft_test_mode` 直接接原始 `test_mode` pad，
+  不是 scan flop。ATPG 会自由赋值 scan flop 的 Q；如果选择位是 flop，它可以被置 0
+  并继续依赖不可控的 `A_DOUT`。Cut 阶段在 `DFT_BSCAN_EXCLUDE_IO` 中把 test-mode
+  写成 `!test_mode`，`sdff_cut` 的 `!` 前缀把它 coerce 成 **1**（无前缀 coerce 成
+  0），因此 cutaway 中旁路选择恒为 1；片上 ATE 在整个 scan 测试期间也保持
+  `test_mode=1`。
+* **Macro input observation**：`dft_observe` 在 `dft_test_mode=1` 时采样所有功能宏
+  输入（`A_MEN/WEN/REN/ADDR/DIN/BM`）。它是 scan 链的一部分，ATPG 把这些引脚当
+  primary output 比较时，tester 可以从链尾移位读出同样的值。`A_BIST_*` 属于 bist
+  时钟域，用 sys_clk 采样会新增 CDC 路径，因此不放入观测寄存器；这部分由
+  March/MBIST 覆盖。
+* **观测位的实际数量是 51，不是 77+76=153**：`A_BM` 的 8 个 replicate 位在综合时被
+  `opt_merge` 合并成每个 byte lane 1 个 flop，其余位是 buffer 副本；ROM 的
+  `A_ADDR/A_DIN` 与 RAM 共用同一 net，观测 flop 也共享；ROM 的 `A_WEN/A_BM` 是常数
+  0，不需要 flop。51 = RAM 49（MEN/WEN/REN + ADDR 10 + DIN 32 + BM 4 个 lane）+
+  ROM 2（MEN/REN）。所有非恒定宏输入 net 都有对应的观测 flop，逐位支持集相等。
+* **保持语义**：`dft_observe` 在 capture 时采样（`test_mode=1`，SCE=0）；shift 时
+  SCE 覆盖功能 D，不影响链。`dft_bypass_data` 的加载条件是
+  `dft_shift & ~dft_test_mode`：在 cutaway 中 `test_mode=1`，D=Q，capture 保持
+  shift 装入的值；在综合中 `test_mode` 是普通 primary input，因此 yosys 不能把
+  这个 hold 寄存器折叠成常数。
+* **避免 ROM/RAM 合并**：两个 bypass_data 的 D 使用各自 Wishbone 的
+  `dat_w/cyc`（`dat_w ^ {32{cyc}}`），`opt_merge` 不会把一个 32-bit 寄存器共享给
+  两个宏；fresh 网表中 RAM/ROM 各有 32 个 SDFF。
+* **正常模式不变**：`test_mode=0` 时读通路仍是 `A_DOUT`，观测寄存器保持；
+  LEC 约束 SCE=0 时该寄存器按测试专用状态处理。
+
+代价：64 个 bypass_data + 51 个 observation = **115 个新增 scan flop**，
+全部进入 `sys_clk` 链；链长 3405 + 115 = **3520**。
+
+### 25.15 Collar v2 的 fresh ScanReplace/Cut/Chain/ATPG 验证（2026-12-06）
+
+Fresh run：`build/ihp130/dft_pnr_pfo3pksx/`（`--to Difetto.ScanReplace`，
+steps 01–09），随后从 09 的 state 继续跑 `Difetto.Cut` 和
+`Difetto.TopologicalChain`（`RUN_NL_CHAIN=true`，Yosys-only，无 OpenROAD）。
+
+网表结果：
+
+| 项 | 值 |
+|---|---|
+| 顶层端口 | 20，无 `scan_clk` |
+| SDFF | 3 520 = 3 405 功能 + 64 bypass_data + 51 observe |
+| 非扫描 DFRBPQ | 569 = 308 `jtag_tck` + 9 `jtag_neg_clk` + 184 `bist_clk` + 68 sys_clk test-access |
+| Cut 宏边界 | RAM/ROM 各 9 组顶层 I/O（MEN/WEN/REN/ADDR/DIN/BM/DOUT/DLY/CLK）；BIST 引脚按 test class 排除 |
+| Cut 中 `test_mode` | 常数为 **1**（`assign test_mode = 1'h1`） |
+| TopologicalChain | 3 520 SDFF，SCE 全为 `test_mode_scan_enable`，SCD 全部串联；`chain.yml` 3 520 cell |
+| 06↔09 LEC | **PASS**：22 742 vs 22 742 cell，0 差异 |
+| 09↔chain LEC | **PASS**：唯一差异是链尾 `_32756_.Q` 改名为 `scan_out`（测试输出） |
+
+ATPG（`nl2bench` + `quaigh atpg`，IHP `typ_1p20V_25C` liberty）：
+
+* Cutaway BENCH：3 584 inputs / 3 678 outputs。
+* Quaigh：**2 090 条图样**，检测 **58 376 / 69 582** stuck-at fault，
+  **83.90% coverage**。
+* **A_DOUT 已不再影响任何响应**：把 64 个 `u_ram/u_rom/A_DOUT` 从 BENCH 的 INPUT
+  列表移除并固定为 0 后，用同一组 2 090 条图样重新 `quaigh sim`，
+  golden 输出与原始 BENCH **逐位完全一致**。静态常量传播也确认没有任何 BENCH
+  output 依赖 `A_DOUT`；读通路只依赖 bypass_data 的扫描 Q。
+* **宏输入可观察**：154 个功能宏输入 pin 中，121 个都能找到一个 observe flop，
+  其 golden 列与 pin 的 golden 列逐位相同。剩余 33 个是 ROM `A_WEN` 和
+  `A_BM[31:0]`，它们在 cutaway 中是常数 0；宏被 bypass 时这些 pin 不参与功能，
+  因此不需要观测 flop。
+* 旧 `build/ihp130/vexriscv/dft/` 的 1949 条 / 99.25% 结果针对 collar 前、
+  2602-cell 探针，已被本节结果取代。
+
+**Test-access idle wrapper**：`nl2bench` 只支持组合单元，569 个 test-access
+DFRBPQ 留在 Difetto cutaway 里会让它直接报错。flow 现在提供
+`litex_tapeout.flow.test_access_idle`，在 Cut 之后把这些非扫描 flop 的 Q 固定为
+scan-test 空闲值 0，同时保留模块接口和所有扫描 cut point：
+
+```
+python -m litex_tapeout.flow.test_access_idle \
+  <run>/01-difetto-cut/vexriscv.cut_nl.v /tmp/atpg/cut_idle.v
+nl2bench --output /tmp/atpg/cut_idle.bench --msb-first /tmp/atpg/cut_idle.v \
+  --lib-file <sg13cmos5l_stdcell_typ_1p20V_25C.lib>
+quaigh atpg --output /tmp/atpg/raw_tvs.txt /tmp/atpg/cut_idle.bench
+```
+
+该 wrapper 只改 ATPG 模型，不改片上网表；它对 569 个 flop 的假设是
+JTAG TAP reset、MBIST off、loader/test FSM idle、CPU 不被 MBIST/loader hold。
+因此 83.90% 是“test-access idle 模型”的数字，不是可直接签核的制造 ATPG
+覆盖率。若后续 test-access 状态在 scan 期间不是全 0（例如 TAP 需要保持在
+非 reset 指令），wrapper 需要按域提供 idle map；当前 IHP 设计的所有被排除
+DFRBPQ 都是 reset-to-0，0 与 scan-test 启动时的 reset 状态一致。
+
+要得到可签核覆盖率，仍需在真实 OpenROAD Chain 上跑 `ValidateChain` /
+`DifettoTest`，并对 test-access 域的 idle 假设做功能仿真确认。把 ATPG 目标
+限制到功能子模块（`DFT_TOP_MODULE` 或独立 wrapper）是备选方案，尚未采用。
+
+### 25.16 Routed signoff：mbist_busy CDC 修复与 scoped CDC hold exception（2026-12-07）
+
+RTL：`MbistCSR` 的 `busy` 是 bist 域电平，`test_mode.mbist_busy` 直接使用会把
+bist→sys 的组合锥带进 CPU 越权判断。`litex_tapeout/ip/mbist.py` 现在导出
+`run_active`（sys 侧握手：start 前置位，done/abort/timeout 清除），
+`gen_vexriscv_soc.py` 的 `mbist_busy` 只用 `run_active`。旧 run 的 slow setup
+-4.90 ns / 103 条路径，根因即此。
+
+最终 routed run：`build/ihp130/dft_pnr_g1za48bc/runs/dft_pnr_g1za48bc-sta-1796642952`
+（die 1300x1100，core 1.378 mm²，std-cell util 43.1%，26 878 个非 fill 实例，
+总功耗 17.08 mW @ typ）。前一轮 DRT 0 违例、天线 0；本轮只重跑 STA，
+ODB/GDS/网表/SPEF 均未改变。
+
+| corner | hold WNS | hold vio | setup WNS | setup vio |
+|---|---|---|---|---|
+| nom_fast_1p32V_m40C | +0.0700 | 0 | +1.3095 | 0 |
+| nom_typ_1p20V_25C | +0.1553 | 0 | +0.8713 | 0 |
+| nom_slow_1p08V_125C | +0.2980 | 0 | +0.1235 | 0 |
+
+KLayout DRC：0。
+
+CDC hold exception：b2s 结果快照 `mbist_ram_mbist_first_fail_phase[0]` →
+`mbist_ram_mbist_fail_csr[10]` 在 fast 角 -0.0804、typ -0.0231。该总线在
+`run_done` 通过 2-FF 同步器后才被 sys CSR 采样，是整个 capture 窗口内的静态
+bundled-data 快照；15 ns `set_max_delay -ignore_clock_latency` 保持有效，
+只取消其跨时钟 hold 检查：
+
+```tcl
+set_false_path -hold -from [get_clocks {bist}] -to [get_clocks {sys}] \
+  -through [get_pins -of_objects [get_nets {
+    mbist_ram_mbist_errors[*] ... mbist_rom_mbist_timeout_release_count[*]}]]
+```
+
+范围限定在 12 条快照源总线（ram/rom 的 errors、fail_bits_latched、
+first_fail_addr、first_fail_phase、timeout_count、timeout_release_count），
+同步器输入、sys↔sys 同步路径和 SRAM 正常时序均未屏蔽；b2s max 路径仍报告
+13.6/13.8 ns 裕量。修改后 fast/typ/slow hold 分别为 +0.0700/+0.1553/+0.2980，
+setup 不变，0 违例。
+
+SDC generator 新增 `add_hold_through_false_path_constraint()`
+（`litex_tapeout/build/asic.py`），generator 在 `examples/gen_vexriscv_soc.py`
+里声明该 exception；`tests/test_vexriscv_dft_soc.py` 断言它是 scoped 的，
+不是整对时钟的 false path。
+
+证据：`final/metrics.json`（timing/DRC/power）、`final/sdc/vexriscv.sdc`、
+`final/nl/vexriscv.nl.v`（3 520 个扫描 flop）、`final/chain_yml/`、
+`final/gds/vexriscv.gds`。
+
+完整 OpenROAD Chain（`Difetto.Chain`）和 routed/ECO 后的 `eqy`/商业 LEC 仍需
+用户明确批准后运行；本轮没有在后台自行启动 PnR。

@@ -78,10 +78,36 @@ class VexRiscvDftSoCTest(unittest.TestCase):
             "(mbist_ram_mbist_done_sticky & mbist_rom_mbist_done_sticky);",
             self.verilog)
 
+    def test_the_mbist_busy_uses_the_sys_handshake_not_the_bist_level(self):
+        # `busy` is a BIST-domain level.  Routing it into the test-mode policy
+        # block would be a second bist -> sys crossing whose combinational cone
+        # reaches the CPU pipeline.  `run_active` is asserted before the engine
+        # can start and dropped only after completion/abort/timeout has crossed
+        # back, so it is the sys-side view the policy block should use.
+        matches = re.findall(r"^assign test_mode_mbist_busy = (.*?);$",
+                             self.verilog, re.MULTILINE)
+        self.assertEqual(len(matches), 1, matches)
+        self.assertIn("run_active", matches[0], matches[0])
+        self.assertNotIn("_busy", matches[0], matches[0])
+
+    def test_the_mbist_snapshot_hold_exception_is_scoped_to_the_bus(self):
+        # The bundled-data result bus is static after run_done crosses its
+        # synchroniser, so its hold check is not a protocol requirement.  The
+        # exception must be scoped through the source nets, never a blanket
+        # clock-pair false path that would also hide synchroniser hold checks.
+        self.assertIn("set_false_path -hold", self.sdc)
+        self.assertIn("mbist_ram_mbist_first_fail_phase[*]", self.sdc)
+        self.assertIn("mbist_ram_mbist_errors[*]", self.sdc)
+        self.assertIn("get_pins -of_objects [get_nets", self.sdc)
+        self.assertNotIn(
+            "set_false_path -hold -from [get_clocks {bist}] "
+            "-to [get_clocks {sys}]\n", self.sdc)
+
     def test_the_tester_pads_reach_the_endpoint(self):
-        for pad in ("test_mode", "test_reset", "scan_clk", "scan_enable",
+        for pad in ("test_mode", "test_reset", "scan_enable",
                     "scan_capture"):
             self.assertIn(f"input  wire          {pad}", self.verilog, pad)
+        self.assertNotIn("scan_clk", self.verilog)
         self.assertIn("input  wire          scan_in", self.verilog)
         self.assertIn("output wire          scan_out", self.verilog)
         self.assertIn("wire          dft_dft_cpu_hold;", self.verilog)
@@ -117,13 +143,38 @@ class VexRiscvDftSoCTest(unittest.TestCase):
             self.verilog,
             r"assign mbist_rom_external_start = test_mode_mbist_start;")
 
-    def test_the_controller_scan_clock_is_owned_and_gated(self):
+    def test_the_sram_dft_collar_bypasses_and_observes_the_macro(self):
+        # The macro is cut out of ATPG, so its read data must be controllable
+        # from a scan-visible register and its inputs must be captured by a
+        # scan-visible observation register.  The bypass select is the raw
+        # test-mode pad, which the cutaway ties high; a scan flop would be
+        # freely assigned by ATPG and could still fall back to A_DOUT.
+        self.assertIn("assign sram_dft_shift = test_mode_scan_enable;",
+                      self.verilog)
+        self.assertIn("assign sram_dft_test_mode = test_mode;", self.verilog)
+        for instance in ("rom", "ram"):
+            self.assertNotIn(f"{instance}_u_{instance}_dft_bypass ",
+                             self.verilog)
+            self.assertIn(f"{instance}_u_{instance}_dft_bypass_data",
+                          self.verilog)
+            self.assertIn(f"{instance}_u_{instance}_dft_observe", self.verilog)
+            self.assertIn(
+                f"assign {instance}_u_{instance}_dft_read_data = "
+                f"(sram_dft_test_mode ? "
+                f"{instance}_u_{instance}_dft_bypass_data : "
+                f"{instance}_dout);", self.verilog)
+        self.assertIn("rom_u_rom_dft_bypass_data <= 1'd0", self.verilog)
+        self.assertIn("ram_u_ram_dft_bypass_data <= 1'd0", self.verilog)
+        self.assertIn("if ((sram_dft_shift & (~sram_dft_test_mode))",
+                      self.verilog)
+
+    def test_the_controller_scan_controls_are_owner_qualified(self):
+        # The chain shifts on sys_clk; the controller gates SCE and the scan
+        # reset by scan ownership and exposes no separate scan clock.
         self.assertIn("test_mode_fsm_state == 2'd3", self.verilog)
         self.assertIn("test_mode_ownership_scan_owner", self.verilog)
-        self.assertIn("assign test_mode_scan_clock_enable = ", self.verilog)
-        self.assertIn("test_mode_scan_scan_clock_enable", self.verilog)
-        self.assertIn("assign test_mode_scan_clk_in = scan_clk;", self.verilog)
-        self.assertIn("assign dft_scan_clk = test_mode_scan_clk;", self.verilog)
+        self.assertIn("assign test_mode_scan_enable = ", self.verilog)
+        self.assertIn("assign test_mode_scan_reset = ", self.verilog)
         self.assertIn("wire          test_mode_conflict;", self.verilog)
 
     def test_the_loader_is_a_bus_master_and_has_a_transport(self):

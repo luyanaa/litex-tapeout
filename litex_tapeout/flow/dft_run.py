@@ -176,21 +176,20 @@ def contract(instances=None, process=DEFAULT_PROCESS, root=None, **kwargs):
     kwargs.setdefault("scan_enable_wire", OWNER_QUALIFIED_SCAN_ENABLE)
     # First silicon uses the ATE-driven system clock for both shift and
     # capture: the scan cells keep their functional clock and the tester takes
-    # over ``sys_clk``.  Declaring ``scan_clk`` here would claim a shift clock
-    # the chain does not use; a glitch-free clock mux is a separate decision.
+    # over ``sys_clk``.  There is no separate scan clock pad to declare.
     kwargs.setdefault("scan_clock", "sys_clk")
     # The TAP, JTAG PHY and March engine are clocked by the tester, not by the
     # system clock.  Scanning them would split the chain by clock edge, so the
     # functional chain is confined to the system domain.
     kwargs.setdefault("scan_exclude_clocks", (
-        "bist_clk", "jtag_tck", "jtag_neg_clk", "scan_clk"))
+        "bist_clk", "jtag_tck", "jtag_neg_clk"))
     return dft.dft_contract(
         sram_instances() if instances is None else instances,
         library_cells(process, root), STDCELL_LIBRARY,
         reset_pins=kwargs.pop(
             "reset_pins", ("sys_rst", "test_reset", "jtag_trst_n")),
         clock_pins=kwargs.pop(
-            "clock_pins", ("sys_clk", "bist_clk", "scan_clk", "jtag_tck")),
+            "clock_pins", ("sys_clk", "bist_clk", "jtag_tck")),
         control_pins=kwargs.pop("control_pins", (
             "scan_capture", "mbist_start", "jtag_tms", "jtag_tdi", "jtag_tdo",
             "jtag_tdo_oe", "serial_rx", "serial_tx",

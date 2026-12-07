@@ -134,7 +134,7 @@ def test_the_checked_in_core_and_chip_sdc_bind_to_their_own_netlists():
             input wire test_reset, input wire bist_clk,
             input wire serial_rx, output wire serial_tx,
             input wire serial_loader_rx, output wire serial_loader_tx,
-            input wire scan_clk, input wire scan_enable, input wire scan_capture,
+            input wire scan_enable, input wire scan_capture,
             input wire scan_in, output wire scan_out,
             input wire jtag_tck, input wire jtag_tms, input wire jtag_tdi,
             input wire jtag_trst_n, input wire mbist_start,

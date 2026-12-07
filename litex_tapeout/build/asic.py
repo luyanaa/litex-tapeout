@@ -192,6 +192,7 @@ class ASICToolchain(GenericToolchain):
         self.max_delays = []
         self.bus_skews = []
         self.pin_false_paths = []
+        self.hold_through_false_paths = []
         self.generated_source = None
 
     def build_io_constraints(self):
@@ -255,6 +256,25 @@ class ASICToolchain(GenericToolchain):
                 f"set_max_delay {option}{delay:.3f} "
                 f"-from [get_clocks {{{constraint_name(source)}}}] "
                 f"-to [get_clocks {{{constraint_name(destination)}}}]"
+            )
+        for source, destination, nets in sorted(
+                self.hold_through_false_paths,
+                key=lambda item: tuple(map(constraint_name, item[:2]))):
+            # A quasi-static snapshot bus: the source registers only change
+            # after run_done has crossed its 2-FF synchroniser, so the hold
+            # check between the unrelated test and system clocks is not a
+            # protocol requirement.  The exception is restricted to paths
+            # through the named source nets and to the destination clock, so
+            # synchroniser inputs and functional SRAM paths keep their hold
+            # checks.  It follows the max_delay on purpose: the max_delay
+            # still covers the bus, and its min path-delay check must not
+            # reintroduce the hold check on these nets.
+            net_list = " ".join(nets)
+            lines.append(
+                "set_false_path -hold "
+                f"-from [get_clocks {{{constraint_name(source)}}}] "
+                f"-to [get_clocks {{{constraint_name(destination)}}}] "
+                f"-through [get_pins -of_objects [get_nets {{{net_list}}}]]"
             )
         for source, destination, skew in sorted(
                 self.bus_skews,
@@ -378,6 +398,16 @@ class ASICPlatform(GenericPlatform):
 
     def add_bus_skew_constraint(self, from_, to, skew):
         self.toolchain.add_bus_skew_constraint(from_, to, skew)
+
+    def add_hold_through_false_path_constraint(self, from_, to, nets):
+        """Drop the hold check on a proven quasi-static bundled-data bus.
+
+        The path is identified by the source net names and the clock pair, so
+        the exception cannot cover the synchroniser or a functional SRAM path.
+        The corresponding ``add_max_delay_constraint`` remains in force.
+        """
+        self.toolchain.hold_through_false_paths.append(
+            (from_, to, tuple(nets)))
 
     def legalize_memories(self):
         from litex_tapeout.legal.rtl import check_memory_plan

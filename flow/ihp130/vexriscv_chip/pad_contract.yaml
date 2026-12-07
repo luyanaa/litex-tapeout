@@ -22,30 +22,29 @@ supplies:
 # the core, so the clock is defined after the pad, not on the chip port.
 clocks:
   - {name: clk_PAD, pad: clk_pad, pin: p2c, period: "$::env(CLOCK_PERIOD)", domain: sys}
-  - {name: scan_clk_PAD, pad: scan_clk_pad, pin: p2c, period: 40, domain: scan}
   - {name: bist_clk_PAD, pad: bist_clk_pad, pin: p2c, period: 40, domain: bist}
   - {name: jtag_tck_PAD, pad: jtag_tck_pad, pin: p2c, period: 100, domain: jtag}
 
 # Clock groups that are genuinely unrelated.  SYS is deliberately absent: the
 # bundled-data CDC paths between SYS and the test clocks are real paths with a
-# max-delay budget below, not false paths.
+# max-delay budget below, not false paths.  First silicon shifts and captures the
+# scan chain with the ATE-driven system clock (clk_PAD), so there is no separate
+# scan clock domain.
 async_groups:
-  - [scan_clk_PAD]
   - [bist_clk_PAD, jtag_tck_PAD]
 
 # Budget for the bundled-data CDC crossings between SYS and each test clock.
 cdc:
   anchor: clk_PAD
   max_delay: 2.0
-  domains: [scan_clk_PAD, bist_clk_PAD, jtag_tck_PAD]
+  domains: [bist_clk_PAD, jtag_tck_PAD]
 
 # ``domain`` selects the timing reference for the port:
 #   sys  - sampled by the SYS domain (2-FF synchronised inside the core)
 #   jtag - sampled by TCK
-#   scan - sampled by the scan clock (scan chain data only)
-# scan_enable/scan_capture are *not* scan-domain ports: ASICDftEndpoint
-# synchronises both into SYS, and the bounded gate delay to the scan clock is
-# covered by the clk_PAD -> scan_clk_PAD max-delay path above.
+# scan_enable/scan_capture/scan_in/scan_out are SYS-domain ports: the tester
+# drives sys_clk and changes the scan controls on that clock.  There is no
+# scan clock pad.
 # jtag_trst_n is a TCK-domain asynchronous reset, so its recovery/removal is
 # referenced to TCK rather than to SYS.
 pads:
@@ -58,11 +57,10 @@ pads:
   - {name: uart_tx_pad, port: serial_tx, direction: output, cell: sg13cmos5l_IOPadOut4mA, side: east, domain: sys}
   - {name: loader_rx_pad, port: serial_loader_rx, direction: input, cell: sg13cmos5l_IOPadIn, side: east, domain: sys}
   - {name: loader_tx_pad, port: serial_loader_tx, direction: output, cell: sg13cmos5l_IOPadOut4mA, side: east, domain: sys}
-  - {name: scan_clk_pad, port: scan_clk, direction: input, cell: sg13cmos5l_IOPadIn, side: east, domain: scan}
   - {name: scan_enable_pad, port: scan_enable, direction: input, cell: sg13cmos5l_IOPadIn, side: east, domain: sys}
   - {name: scan_capture_pad, port: scan_capture, direction: input, cell: sg13cmos5l_IOPadIn, side: east, domain: sys}
-  - {name: scan_in_pad, port: scan_in, direction: input, cell: sg13cmos5l_IOPadIn, side: west, domain: scan}
-  - {name: scan_out_pad, port: scan_out, direction: output, cell: sg13cmos5l_IOPadOut4mA, side: west, domain: scan}
+  - {name: scan_in_pad, port: scan_in, direction: input, cell: sg13cmos5l_IOPadIn, side: west, domain: sys}
+  - {name: scan_out_pad, port: scan_out, direction: output, cell: sg13cmos5l_IOPadOut4mA, side: west, domain: sys}
   - {name: jtag_tck_pad, port: jtag_tck, direction: input, cell: sg13cmos5l_IOPadIn, side: west, domain: jtag}
   - {name: jtag_tms_pad, port: jtag_tms, direction: input, cell: sg13cmos5l_IOPadIn, side: west, domain: jtag}
   - {name: jtag_tdi_pad, port: jtag_tdi, direction: input, cell: sg13cmos5l_IOPadIn, side: west, domain: jtag}

@@ -4,7 +4,7 @@ Difetto exports a scan architecture manifest and an endpoint contract; it does
 not know LiteX. This module is the other half, and it deliberately stops short of
 being a test controller:
 
-* it reserves the ports and the clocks the SoC has to expose (``ASICDftEndpoint``),
+* it reserves the ports the SoC has to expose (``ASICDftEndpoint``),
 * it holds the CPU and reports test mode (``cpu_hold``),
 * and it checks the manifest the flow actually produced against what was
   reserved (``check_budget``).
@@ -105,7 +105,7 @@ class BudgetError(ValueError):
     """A stitched scan architecture that does not fit the reserved hardware."""
 
 
-def budget_from(chains, clock_domains=("sys",), shift_clock="scan_clk",
+def budget_from(chains, clock_domains=("sys",), shift_clock="sys_clk",
                 bank_selected=False):
     """What the SoC reserves, before anyone knows the final chains.
 
@@ -190,7 +190,7 @@ class ASICDftEndpoint(Module):
     before they drive anything combinational.
     """
 
-    def __init__(self, chains=1, scan_clk="scan_clk"):
+    def __init__(self, chains=1):
         if chains < 1:
             raise BudgetError(f"an endpoint needs at least one chain, got {chains}")
         self.chains = chains
@@ -199,7 +199,6 @@ class ASICDftEndpoint(Module):
         self.scan_enable = Signal(name="scan_enable")
         self.scan_capture = Signal(name="scan_capture")
         self.test_reset = Signal(name="test_reset")
-        self.scan_clk = Signal(name=scan_clk)
         self.scan_in = [Signal(name=f"scan_in_{index}") for index in range(chains)]
         self.scan_out = [Signal(name=f"scan_out_{index}") for index in range(chains)]
 
@@ -216,8 +215,7 @@ class ASICDftEndpoint(Module):
         # must be told to keep them; without this an unused scan_in disappears
         # and the stitched netlist ends up with a chain nothing can drive
         for signal in ([self.test_mode, self.scan_enable, self.scan_capture,
-                        self.test_reset, self.scan_clk] + self.scan_in
-                       + self.scan_out):
+                        self.test_reset] + self.scan_in + self.scan_out):
             signal.attr.add("keep")
         self.scan_reset.attr.add("keep")
         self.capture_request.attr.add("keep")
@@ -245,11 +243,8 @@ class ASICDftEndpoint(Module):
         ]
         self.scan_enable_sync = meta["scan_enable"]
         # Capture is an ATE-controlled level, not a one-cycle sys pulse.
-        # The tester owns scan_clk; it asserts scan_capture while supplying
-        # exactly one complete scan-clock pulse and deasserts it before the
-        # next shift phase.  Generating a 20 ns request in sys and trying to
-        # cover a 40 ns scan clock half-cycle was not a valid physical
-        # contract (it could miss the edge or produce a runt pulse).
+        # The tester drives sys_clk for scan, asserts scan_capture for the
+        # capture cycle(s) and deasserts it before the next shift phase.
         self.comb += self.capture_request.eq(meta["scan_capture"])
 
         # ``scan_out`` is a scan-insertion point: the stitched chain's last Q
@@ -274,17 +269,16 @@ class ASICDftEndpoint(Module):
         """The signals the SoC top level has to expose."""
 
         return ([self.test_mode, self.scan_enable, self.scan_capture,
-                 self.test_reset, self.scan_clk]
-                + self.scan_in + self.scan_out)
+                 self.test_reset] + self.scan_in + self.scan_out)
 
-    def budget(self, clock_domains=("sys",), shift_clock="scan_clk",
+    def budget(self, clock_domains=("sys",), shift_clock="sys_clk",
                bank_selected=False):
         return budget_from(self.chains, clock_domains=clock_domains,
                            shift_clock=shift_clock,
                            bank_selected=bank_selected)
 
 
-def add_asic_dft(soc, chains=1, clock_domains=("sys",), shift_clock="scan_clk",
+def add_asic_dft(soc, chains=1, clock_domains=("sys",), shift_clock="sys_clk",
                  bank_selected=False):
     """Attach a test access endpoint to ``soc`` and return it.
 
@@ -295,7 +289,7 @@ def add_asic_dft(soc, chains=1, clock_domains=("sys",), shift_clock="scan_clk",
     produces.
     """
 
-    endpoint = ASICDftEndpoint(chains=chains, scan_clk=shift_clock)
+    endpoint = ASICDftEndpoint(chains=chains)
     endpoint.reserved = endpoint.budget(clock_domains=clock_domains,
                                         shift_clock=shift_clock,
                                         bank_selected=bank_selected)
