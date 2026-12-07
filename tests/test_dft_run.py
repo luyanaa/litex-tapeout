@@ -170,16 +170,15 @@ def test_the_cli_reports_status_without_claiming_coverage(tmp_path, capsys):
 
 # -- the scan-enable net Difetto binds to must survive synthesis --------------
 
-def test_the_contract_binds_the_owner_qualified_scan_enable():
-    """The pad signal reaches the core through a 2-FF synchroniser and is then
-    gated by the ownership FSM, so binding the chain to it would let the chain
-    shift with no scan owner."""
+def test_the_contract_binds_the_scan_enable_pad():
+    """The test-mode controller is itself in the scan chain, so an
+    owner-qualified chain SCE would be overwritten while shifting."""
 
     contract = dft_run.contract()
-    assert contract.scan_enable_wire == dft_run.OWNER_QUALIFIED_SCAN_ENABLE
-    assert contract.scan_enable_wire != contract.scan_pins["enable"]
+    assert contract.scan_enable_wire == dft_run.SCAN_ENABLE_PAD
+    assert contract.scan_enable_wire == contract.scan_pins["enable"]
     config = dft.difetto_config(contract, Path("scan_mapping.json"))
-    assert config["DFT_SCAN_ENABLE_PATTERN"] == dft_run.OWNER_QUALIFIED_SCAN_ENABLE
+    assert config["DFT_SCAN_ENABLE_PATTERN"] == dft_run.SCAN_ENABLE_PAD
     assert "DFT-015" in contract.rules
     assert contract.rules["DFT-015"].status == "unproven"
 
@@ -196,7 +195,8 @@ def test_the_binding_check_rejects_a_net_synthesis_removed(tmp_path):
         "module vexriscv (\n  input scan_enable\n);\n"
         "  wire other_net;\n  assign other_net = scan_enable;\nendmodule\n",
         encoding="utf-8")
-    result = dft_run.netlist_bindings(netlist)
+    result = dft_run.netlist_bindings(
+        netlist, scan_enable_wire=dft_run.OWNER_QUALIFIED_SCAN_ENABLE)
     assert result["problems"]
     assert "not a net" in result["problems"][0]
 
@@ -209,7 +209,8 @@ def test_the_binding_check_rejects_a_direct_alias_of_the_pad(tmp_path):
         f"  assign {dft_run.OWNER_QUALIFIED_SCAN_ENABLE} = scan_enable;\n"
         "endmodule\n",
         encoding="utf-8")
-    result = dft_run.netlist_bindings(netlist)
+    result = dft_run.netlist_bindings(
+        netlist, scan_enable_wire=dft_run.OWNER_QUALIFIED_SCAN_ENABLE)
     assert result["problems"]
     assert "alias" in result["problems"][0]
 
@@ -223,7 +224,7 @@ def test_the_binding_check_passes_on_the_generated_soc():
         pytest.skip("the SoC generator or the PDK is not available")
     result = dft_run.netlist_bindings(netlist)
     assert result["problems"] == []
-    assert result["nets"]["declared"]
+    assert result["nets"]["declared"] or result["nets"]["port"]
 
 
 def _generate_soc():

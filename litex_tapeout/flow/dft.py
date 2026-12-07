@@ -329,13 +329,13 @@ def dft_contract(instances, library_cells, library, *, test_mode_pin="test_mode"
         elif rule == "DFT-015":
             bound = scan_enable_wire or scan_enable
             if scan_enable_wire and scan_enable_wire != scan_enable:
-                detail = (f"scan enable is bound to {scan_enable_wire!r}, which is "
-                          f"owner-qualified; the pad signal {scan_enable!r} is not "
-                          f"used as the shift enable")
+                detail = (f"scan enable is bound to {scan_enable_wire!r}; the pad "
+                          f"signal {scan_enable!r} is not used as the shift enable")
             else:
                 detail = (f"scan enable is bound to the pad signal {scan_enable!r}; "
-                          f"no owner-qualified net was supplied, so a scan session "
-                          f"cannot be gated by the test-mode controller")
+                          f"the test-mode controller is itself scanned, so the pad "
+                          f"is the only stable chain shift enable during shift; the "
+                          f"SRAM collar keeps its owner-qualified shift")
             rules[rule] = RuleResult(rule, "unproven", detail)
         elif rule == "DFT-016":
             detail = (f"scan insertion is confined to {top_module!r}"

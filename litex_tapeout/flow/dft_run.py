@@ -87,6 +87,12 @@ TEST_PIN_PREFIX = "A_BIST_"
 #: owner.  The name is verified against the generated netlist by
 #: :func:`netlist_bindings` rather than trusted.
 OWNER_QUALIFIED_SCAN_ENABLE = "test_mode_scan_enable"
+#: The functional chain must shift on the pad signal.  The test-mode
+#: controller's owner-qualified net is itself built from scanned state
+#: (``test_mode_fsm_state``, ``owner_mode``, ``scan_session``), so binding the
+#: chain SCE to it makes the chain stop as soon as those stages are shifted.
+#: The SRAM collar keeps the owner-qualified net in RTL.
+SCAN_ENABLE_PAD = "scan_enable"
 
 #: The module scan insertion is confined to at chip level.  Without
 #: ``DFT_TOP_MODULE`` the chip flow would try to put boundary scan registers on
@@ -166,14 +172,15 @@ def library_cells(process=DEFAULT_PROCESS, root=None):
 
 
 def contract(instances=None, process=DEFAULT_PROCESS, root=None, **kwargs):
-    """The DFT contract, with the scan enable bound to the owner-qualified net.
+    """The DFT contract, with the scan chain bound to the ``scan_enable`` pad.
 
-    ``scan_enable_wire`` defaults to :data:`OWNER_QUALIFIED_SCAN_ENABLE`; pass
-    ``scan_enable_wire=None`` explicitly (via ``scan_enable_wire="scan_enable"``)
-    only for a design where the pad signal really is the shift enable.
+    The chain SCE is the pad signal: the owner-qualified net is a function of
+    scanned controller state, so it cannot stay high while the chain shifts.
+    The SRAM collar keeps the owner-qualified net in RTL; ``scan_enable_wire``
+    can still be overridden for a design without that constraint.
     """
 
-    kwargs.setdefault("scan_enable_wire", OWNER_QUALIFIED_SCAN_ENABLE)
+    kwargs.setdefault("scan_enable_wire", SCAN_ENABLE_PAD)
     # First silicon uses the ATE-driven system clock for both shift and
     # capture: the scan cells keep their functional clock and the tester takes
     # over ``sys_clk``.  There is no separate scan clock pad to declare.
@@ -198,15 +205,14 @@ def contract(instances=None, process=DEFAULT_PROCESS, root=None, **kwargs):
 
 
 def netlist_bindings(netlist, module="vexriscv",
-                     scan_enable_wire=OWNER_QUALIFIED_SCAN_ENABLE,
+                     scan_enable_wire=SCAN_ENABLE_PAD,
                      pad_signal="scan_enable"):
-    """Check that the net Difetto will bind to really is the owner-qualified one.
+    """Check that the net Difetto will bind to really exists.
 
-    Returns ``{"problems": [...], "nets": {...}}``.  An empty ``problems`` list
-    means the net exists in ``module``, is driven by something other than the
-    pad port, and the pad port is not shorted to it.  A synthesised netlist can
-    rename or merge the net, so this is re-run against whatever netlist the flow
-    actually hands to Difetto rather than against the RTL alone.
+    Returns ``{"problems": [...], "nets": {...}}``.  The default binding is the
+    ``scan_enable`` pad itself: the functional chain must not depend on scanned
+    controller state.  When a different (owner-qualified) net is requested, the
+    check additionally requires it to be a separate net from the pad.
     """
 
     text = Path(netlist).read_text(encoding="utf-8", errors="replace")
@@ -226,14 +232,15 @@ def netlist_bindings(netlist, module="vexriscv",
     if pad_signal not in ports:
         problems.append(f"{pad_signal!r} is not a port of {module}")
 
-    # the owner-qualified net must be a *separate* net from the pad signal
-    direct = re.search(
-        rf"assign\s+{re.escape(scan_enable_wire)}\s*=\s*"
-        rf"(?:\{{[^}}]*\}}\s*)?{re.escape(pad_signal)}\s*;", body)
-    if direct:
-        problems.append(
-            f"{scan_enable_wire!r} is a direct alias of the pad signal "
-            f"{pad_signal!r}; the ownership gate is not in the path")
+    # A separate owner-qualified net must not be a direct alias of the pad.
+    if scan_enable_wire != pad_signal:
+        direct = re.search(
+            rf"assign\s+{re.escape(scan_enable_wire)}\s*=\s*"
+            rf"(?:\{{[^}}]*\}}\s*)?{re.escape(pad_signal)}\s*;", body)
+        if direct:
+            problems.append(
+                f"{scan_enable_wire!r} is a direct alias of the pad signal "
+                f"{pad_signal!r}; the ownership gate is not in the path")
     return {
         "problems": problems,
         "nets": {
