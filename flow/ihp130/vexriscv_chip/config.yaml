@@ -39,6 +39,11 @@ GRT_ALLOW_CONGESTION: true
 RUN_CTS: true
 RUN_HEURISTIC_DIODE_INSERTION: false
 MAX_FANOUT_CONSTRAINT: 16
+# Same core and library as flow/ihp130/vexriscv: an unset transition limit
+# falls back to the Liberty maximum (2.5074 ns), which is loose enough that the
+# resizer leaves 1-2 ns slews in place and stacks repeater chains on the shared
+# bus cones.  This chip has not been re-measured with the value yet.
+MAX_TRANSITION_CONSTRAINT: 0.5
 
 # Pad ring
 # PAD_SOUTH/EAST/NORTH/WEST live in pad_ring.yaml, generated from

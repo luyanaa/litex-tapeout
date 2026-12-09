@@ -66,6 +66,21 @@ BIST_CLOCK_PERIOD_NS = 40
 #: bus settles inside one 20 ns sys period before the snapshot registers load.
 BIST_TO_SYS_MAX_DELAY_NS = 15.0
 
+#: Design-wide transition (slew) limit, in ns.  It has to be in the SDC: the
+#: flow's ``MAX_TRANSITION_CONSTRAINT`` is only applied by LibreLane's fallback
+#: SDC, and this design supplies its own, so the variable alone is inert.
+#: Without a limit the resizer works to the Liberty maximum, which for
+#: sg13cmos5l is the slowest index of its own delay tables (2.5074 ns).
+#: The consequence is not cosmetic.  A shared-bus select net driven from one
+#: arbiter flop fanned out across the die came back from repair design as a
+#: 24-deep chain of sg13cmos5l_buf_1 repeaters, ~0.46 ns each at the slow
+#: corner, and the path needed 23.2 ns in a 20 ns period with slews up to
+#: 2.09 ns.  0.5 ns is 2.5 % of the 20 ns sys period and stays inside the
+#: 0.0186-2.5074 ns index range the delay tables actually characterise.
+#: ``flow/ihp130/vexriscv/config.yaml`` must carry the same number for the
+#: chip-level STA script; ``tests/test_vexriscv_soc.py`` compares the two.
+MAX_TRANSITION_NS = 0.5
+
 
 class VexRiscvSoC(SoCCore):
     def __init__(self, platform, clk, rst, with_mbist=False, test_mode=None,
@@ -792,6 +807,7 @@ def main():
     clk = platform.request("sys_clk")
     rst = platform.request("sys_rst")
     platform.add_period_constraint(clk, 20, name="sys")
+    platform.add_max_transition_constraint(MAX_TRANSITION_NS)
     bist_clk = None
     if with_mbist:
         bist_clk = platform.request("bist_clk")
@@ -853,6 +869,17 @@ def main():
         scan_out=platform.request("scan_out") if with_dft else None,
         loader_pads=platform.request("serial_loader") if with_dft else None,
         jtag_pads=jtag_pads)
+    if getattr(soc, "tck_meta", None) is not None:
+        # TCK is unrelated to sys: it is the tester's 100 ns shift clock, and
+        # nothing in the design transfers a value across the boundary except
+        # the clock-gate wake sampler, which samples it through a 2-FF
+        # synchroniser.  The first stage is a deliberate asynchronous capture,
+        # so no delay on that path can make the hold check meaningful --
+        # metastability is the second stage's job, and MTBF is the metric.  The
+        # exception therefore waives hold only.  Setup is still checked against
+        # the 20 ns sys period, so a tck -> sys cone cannot degrade unbounded,
+        # and the JTAG bone's own handshake keeps its setup check.
+        platform.add_hold_false_path_constraint(jtag_pads.tck, clk)
 
     platform.build(soc, build_dir=str(build_dir), build_name="vexriscv", run=False)
     cpu_file = _prepare_cpu(build_dir)

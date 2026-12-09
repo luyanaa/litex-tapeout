@@ -13,6 +13,14 @@ PL_TARGET_DENSITY_PCT: 40
 RUN_CTS: true
 RUN_HEURISTIC_DIODE_INSERTION: false
 MAX_FANOUT_CONSTRAINT: 16
+# Without this the transition limit is whatever the Liberty file says, and
+# sg13cmos5l declares the slowest value its own delay tables index (2.5074 ns).
+# An implementation then passes with 1-2 ns slews and no resizer touches them:
+# on the shared-bus select cones the repair stacked 24-27 buf_1 repeaters and
+# each one cost ~0.5 ns at the slow corner, which left the design 0.4 ns short
+# before clock gating was added.  0.5 ns is 2.5 % of the 20 ns period and well
+# inside the 0.0186-2.5074 ns table range, so the model stays valid.
+MAX_TRANSITION_CONSTRAINT: 0.5
 VDD_NETS:
   - VDD
 GND_NETS:

@@ -54,6 +54,20 @@ class VexRiscvSoCTest(unittest.TestCase):
         self.assertIn("module sg13cmos5l_slgcp_1 (", cells)
         self.assertIn("output wire GCLK", cells)
 
+    def test_the_transition_limit_reaches_the_generated_sdc(self):
+        # LibreLane applies MAX_TRANSITION_CONSTRAINT only inside its fallback
+        # SDC, and this design ships its own, so the limit has to be in the
+        # generated file or the resizer silently works to the Liberty maximum
+        # (2.5074 ns for sg13cmos5l) again.
+        sdc = (self.build_dir / "vexriscv.sdc").read_text(encoding="utf-8")
+        self.assertIn("set_max_transition 0.500 [current_design]", sdc)
+        # The flow configuration feeds the chip-level STA script and synthesis;
+        # it must not drift away from the value the SDC applies.
+        import yaml
+        profile = yaml.safe_load(
+            (ROOT / "flow/ihp130/vexriscv/config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(float(profile["MAX_TRANSITION_CONSTRAINT"]), 0.5)
+
     def test_yosys_maps_the_soc_and_keeps_both_macros(self):
         result = subprocess.run(
             [

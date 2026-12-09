@@ -261,6 +261,23 @@ endmodule
             "set_false_path -hold -from [get_clocks {bist}] "
             "-to [get_clocks {sys}]\n", self.sdc)
 
+    def test_the_tck_wake_sampler_hold_exception_waives_hold_only(self):
+        # TCK is unrelated to sys, and the clock-gate wake sampler samples it
+        # through a 2-FF synchroniser: the first stage is a deliberate
+        # asynchronous capture, so a hold time against the sys edge is not a
+        # protocol requirement (metastability is the second stage's job).  A
+        # net-scoped selector would be tighter but does not survive synthesis
+        # (the alias wire is merged into the launching net and the net at the
+        # register input is renamed), so the exception names the clock pair --
+        # and then it must waive hold only, never the setup check.
+        self.assertIn(
+            "set_false_path -hold -from [get_clocks {tck}] "
+            "-to [get_clocks {sys}]\n", self.sdc)
+        self.assertNotIn("set_false_path -from [get_clocks {tck}]", self.sdc)
+        # The JTAG bone's own crossing and the scan inputs are bist/sys and
+        # sys-domain paths; no other pair may be waived.
+        self.assertNotIn("set_false_path -hold -from [get_clocks {sys}]", self.sdc)
+
     def test_the_tester_pads_reach_the_endpoint(self):
         for pad in ("test_mode", "test_reset", "scan_enable",
                     "scan_capture"):
