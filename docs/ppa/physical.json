@@ -1,0 +1,197 @@
+{
+  "inputs": {
+    "odb": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl/runs/postfix-route-grt020-allow/16-odb-cellfrequencytables/vexriscv.odb",
+    "nl": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl/runs/postfix-route-grt020-allow/14-openroad-fillinsertion/vexriscv.nl.v",
+    "sdc": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl/runs/postfix-route-grt020-allow/14-openroad-fillinsertion/vexriscv.sdc",
+    "spef": {
+      "nom_*": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl/runs/postfix-route-grt020-allow/17-openroad-rcx/nom/vexriscv.nom.spef"
+    },
+    "state": "rtl/runs/postfix-route-grt020-allow/18-openroad-stapostpnr/state_out.json",
+    "files": [
+      {
+        "path": "rtl/runs/postfix-route-grt020-allow/18-openroad-stapostpnr/state_out.json",
+        "bytes": 13008,
+        "sha256": "a51e99cb0d44e70e31fc2ec10cc340e0f5085e878a951cfdf5806e2f1f6af234"
+      },
+      {
+        "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl/runs/postfix-route-grt020-allow/16-odb-cellfrequencytables/vexriscv.odb",
+        "bytes": 50645559,
+        "sha256": "0127662a0cee77fc4a7e5b441b4c80f8dffe4fadfc885a02d5944b25b0f6f5b5"
+      },
+      {
+        "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl/runs/postfix-route-grt020-allow/14-openroad-fillinsertion/vexriscv.nl.v",
+        "bytes": 5892659,
+        "sha256": "f8fd4df129c02694b3757b15cbc6c2eaab92f52c5d63a36bbfee14c36c18f6ee"
+      },
+      {
+        "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl/runs/postfix-route-grt020-allow/14-openroad-fillinsertion/vexriscv.sdc",
+        "bytes": 16465,
+        "sha256": "bfa076b81889dbd68d32e08f7ed5f95dae9f0b92efafb49c34f93cf86820a2e7"
+      },
+      {
+        "path": "/home/yanlu/.ciel/ciel/ihp-sg13/versions/89d42ee6d2fd9b50b86a1aada6fee6673c3e6008/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_typ_1p20V_25C.lib",
+        "bytes": 1720579,
+        "sha256": "34163f3e7de9f854afac57332ba06f1739b78e7ac35660a8a5ddd39c570124ad"
+      },
+      {
+        "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl/runs/postfix-route-grt020-allow/17-openroad-rcx/nom/vexriscv.nom.spef",
+        "bytes": 29312262,
+        "sha256": "96c7e89239c958bba8551aa6f12f5061e6be7ed4ef22544196b1338825157356"
+      }
+    ]
+  },
+  "stage": "post_route_fresh_extraction",
+  "method": "OpenDB master width times height; same named-net/cone attribution as previous baseline. Shared and unattributed remain explicit; not a complete RTL-hierarchy area decomposition.",
+  "die_area_um2": 1430000.0,
+  "core_area_um2": 1378167.4368,
+  "active_including_macros_area_um2": 750848.3807999995,
+  "groups": {
+    "antenna": {
+      "instances": 101,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 549.7631999999996,
+      "ff_area_um2": 0.0
+    },
+    "boot_sram_macro": {
+      "instances": 1,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 140182.6944,
+      "ff_area_um2": 0.0
+    },
+    "clock_reset": {
+      "instances": 10,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 61.689599999999984,
+      "ff_area_um2": 0.0
+    },
+    "clock_tree": {
+      "instances": 478,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 12417.75360000001,
+      "ff_area_um2": 0.0
+    },
+    "cpu_other": {
+      "instances": 4296,
+      "ff": 814,
+      "scan_ff": 814,
+      "area_um2": 86047.92000000038,
+      "ff_area_um2": 51692.25600000055
+    },
+    "cpu_rf": {
+      "instances": 5473,
+      "ff": 1088,
+      "scan_ff": 1088,
+      "area_um2": 120492.48959999684,
+      "ff_area_um2": 69092.35200000077
+    },
+    "csr": {
+      "instances": 545,
+      "ff": 159,
+      "scan_ff": 159,
+      "area_um2": 13575.340800000089,
+      "ff_area_um2": 10097.136000000015
+    },
+    "interconnect": {
+      "instances": 267,
+      "ff": 59,
+      "scan_ff": 59,
+      "area_um2": 5659.113599999989,
+      "ff_area_um2": 3746.7359999999962
+    },
+    "jtag": {
+      "instances": 2449,
+      "ff": 560,
+      "scan_ff": 236,
+      "area_um2": 48282.99839999958,
+      "ff_area_um2": 30859.315199999888
+    },
+    "loader": {
+      "instances": 1337,
+      "ff": 280,
+      "scan_ff": 276,
+      "area_um2": 26978.31360000033,
+      "ff_area_um2": 17723.059200000105
+    },
+    "main_sram_macro": {
+      "instances": 1,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 140182.6944,
+      "ff_area_um2": 0.0
+    },
+    "mbist": {
+      "instances": 1996,
+      "ff": 411,
+      "scan_ff": 182,
+      "area_um2": 37066.37759999949,
+      "ff_area_um2": 22776.163199999894
+    },
+    "physical_only": {
+      "instances": 62805,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 592323.580799757,
+      "ff_area_um2": 0.0
+    },
+    "shared": {
+      "instances": 1277,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 11967.782400000293,
+      "ff_area_um2": 0.0
+    },
+    "sram_bridge": {
+      "instances": 38,
+      "ff": 5,
+      "scan_ff": 5,
+      "area_um2": 714.8736000000007,
+      "ff_area_um2": 317.52
+    },
+    "sram_collar": {
+      "instances": 542,
+      "ff": 115,
+      "scan_ff": 115,
+      "area_um2": 11267.42400000011,
+      "ff_area_um2": 7302.959999999991
+    },
+    "test_control": {
+      "instances": 118,
+      "ff": 22,
+      "scan_ff": 18,
+      "area_um2": 2180.9087999999983,
+      "ff_area_um2": 1339.0271999999995
+    },
+    "tie_cells": {
+      "instances": 4183,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 30358.54080000242,
+      "ff_area_um2": 0.0
+    },
+    "timer": {
+      "instances": 824,
+      "ff": 168,
+      "scan_ff": 168,
+      "area_um2": 16186.262400000154,
+      "ff_area_um2": 10668.672000000022
+    },
+    "uart": {
+      "instances": 1877,
+      "ff": 393,
+      "scan_ff": 393,
+      "area_um2": 38561.4431999999,
+      "ff_area_um2": 24957.072000000204
+    },
+    "unattributed": {
+      "instances": 894,
+      "ff": 15,
+      "scan_ff": 7,
+      "area_um2": 8113.996799999914,
+      "ff_area_um2": 836.4383999999998
+    }
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "repository_head": "ec05e2d978757f23680a279df5ccd244921db7fd",
+  "litex_head": "5609dba7e523064f90c58068682a1a79a5aaa3a5",
+  "working_tree_status": " m deps/litex\n M examples/gen_vexriscv_soc.py\n M litex_tapeout/ip/asic_jtag.py\n M tests/test_asic_jtag.py\n M tests/test_vexriscv_dft_soc.py\n M tests/test_vexriscv_mbist_soc.py\n?? tests/test_shared_wishbone.py\n",
+  "production_sources_unchanged_during_measurement": true,
+  "scope": "Dirty fixed production checkout, not a pristine HEAD-only design; source patches and generated RTL identify the measured design.",
+  "files": [
+    {
+      "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/source/working_tree.patch",
+      "bytes": 19932,
+      "sha256": "3473580d35220ab9d35e134bb01962aa9ce2ee97576fec100996179dc8ddc266"
+    },
+    {
+      "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/source/litex.patch",
+      "bytes": 1754,
+      "sha256": "b8f36de3200c0afd2a1af31b14355b4244ae1aad2f3aad1b1783df06b171a360"
+    },
+    {
+      "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl/vexriscv.v",
+      "bytes": 272988,
+      "sha256": "a288db6ac7338142e4a4e4097afbe2415b27fe1353904ae606f4d008f173b330"
+    },
+    {
+      "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl/VexRiscv_Min.v",
+      "bytes": 208297,
+      "sha256": "b0cc40f28c813b228d766d346c528b99344fe0e2ae98083f435f12f1d6c4a361"
+    },
+    {
+      "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl/vexriscv.sdc",
+      "bytes": 1180,
+      "sha256": "55309ff9f0a54eafc5fdc41897a1f4694f7357aa930c1e1a46eded2f6c28cfdf"
+    },
+    {
+      "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl/dft_inputs.json",
+      "bytes": 65466,
+      "sha256": "25130c29b5ca60e61dec4936575e7bb73c59ae7aae9ccc447b5dec652112a6f1"
+    },
+    {
+      "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/physical_method.json",
+      "bytes": 603,
+      "sha256": "5e8d5f35c1643fe7f15328e318c4f13aaf51bc803f7a7aa0775571fb8cb46d8d"
+    },
+    {
+      "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/models/projection.json",
+      "bytes": 2236,
+      "sha256": "5f24b873dfaeeef02df1775480b275bf2f0667652e5e871cf5a5b09c39fb1216"
+    },
+    {
+      "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/reset_fixture.json",
+      "bytes": 1652,
+      "sha256": "3920ffce17f561aec4269acba03f5cd540205370be2af30b3a8a407b1e416b70"
+    },
+    {
+      "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/workload_reset_tb.v",
+      "bytes": 7719,
+      "sha256": "2c4c4914646ef8d3a5751359d1d3719a6c9dc1c2164bef109c8314e29322a9e5"
+    },
+    {
+      "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/raw_reset_workloads/results.json",
+      "bytes": 4331,
+      "sha256": "939e7a88abd6b463688d6dd782990557e5934a4f4a58730d988a83ec37d0bcd8"
+    },
+    {
+      "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/chain_reset_workloads/results.json",
+      "bytes": 4391,
+      "sha256": "b841101709e61e82b6e917b56092c028239c738c23dc30046da66c5718567728"
+    },
+    {
+      "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/activity_audit_selftest.json",
+      "bytes": 599,
+      "sha256": "311a77d86e23e9c27e0daf5e87460f45d66b8e2ee7e1b78bb5166f73cb483aa3"
+    }
+  ],
+  "artifact_root": "/var/tmp/litex_postfix_ppa_GNU7IVNg"
+}

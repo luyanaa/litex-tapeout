@@ -1,0 +1,21 @@
+{
+  "original_testbench": "/var/tmp/litex_postfix_ppa_GNU7IVNg/workloads/workload_tb.v",
+  "original_sha256": "873322408925b35ce90e8952ea978ae22a12d19d51b89c96d334873a7362b1bd",
+  "testbench": "/var/tmp/litex_postfix_ppa_GNU7IVNg/workload_reset_tb.v",
+  "sha256": "2c4c4914646ef8d3a5751359d1d3719a6c9dc1c2164bef109c8314e29322a9e5",
+  "change": "Apply 12 TCK cycles at 34 ns period and 16 BIST cycles at 26 ns period while external resets are asserted; both clocks stop low by 416 ns, before reset release at 640 ns. Clock rates apply only to zero-delay reset preparation, not timing signoff or workload ROI.",
+  "reason": "Mapped synchronous-reset test-domain registers do not retain RTL declaration initial values. Stopped clocks throughout reset cause unknown state to reach CPU reset and SRAM ownership after SYS reset release.",
+  "measurement": "Same firmware, SRAM marker boundaries and SYS 50 MHz during ROI. No internal state forcing; JTAG/BIST stopped throughout every ROI.",
+  "production_rtl_changed": false,
+  "diagnostic_evidence": {
+    "jtag_only": {
+      "log": "/var/tmp/litex_postfix_ppa_GNU7IVNg/reports/reset_jtag_only.log",
+      "result": "Known instruction fetch continues through the bounded diagnostic; the run ends only at its intentional 2000-cycle watchdog."
+    },
+    "bist_only": {
+      "log": "/var/tmp/litex_postfix_ppa_GNU7IVNg/reports/reset_bist_only.log",
+      "result": "Macro controls become unknown at tick 37 and cpu_rst at tick 38."
+    }
+  },
+  "reset_contract_caveat": "Boot without reset-phase test-domain clock pulses is not established by this baseline; initial stopped-clock gate simulation failed."
+}

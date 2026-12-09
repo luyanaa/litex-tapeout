@@ -1,0 +1,28 @@
+{
+  "state": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-chain/39-difetto-chain/state_out.json",
+  "netlist": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-chain/39-difetto-chain/vexriscv.nl.v",
+  "chain_yaml": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-chain/39-difetto-chain/vexriscv.chain.yml",
+  "comparisons": 3552,
+  "mismatches": 0,
+  "pad_scan_enable_no_internal_force": true,
+  "chain_cells": 3552,
+  "chain_clocks": [
+    "sys"
+  ],
+  "compile_command": [
+    "iverilog",
+    "-g2012",
+    "-DFUNCTIONAL",
+    "-s",
+    "tb",
+    "-o",
+    "/var/tmp/litex_postfix_ppa_GNU7IVNg/scan_check_icg.vvp",
+    "/var/tmp/litex_postfix_ppa_GNU7IVNg/scan_check_icg_tb.v",
+    "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-chain/39-difetto-chain/vexriscv.nl.v",
+    "/var/tmp/litex_postfix_ppa_GNU7IVNg/models/sg13cmos5l_stdcell.v",
+    "/var/tmp/litex_postfix_ppa_GNU7IVNg/models/sg13cmos5l_udp.v",
+    "/var/tmp/litex_postfix_ppa_GNU7IVNg/models/RM_IHPSG13_1P_1024x32_c2_bm_bist.v",
+    "/var/tmp/litex_postfix_ppa_GNU7IVNg/models/RM_IHPSG13_1P_core_behavioral_bm_bist.v"
+  ],
+  "scope": "Whole-chain functional shift, not ATPG replay or at-speed scan timing."
+}

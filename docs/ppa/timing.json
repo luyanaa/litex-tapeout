@@ -1,0 +1,480 @@
+{
+  "state": "rtl/runs/postfix-route-grt020-allow/18-openroad-stapostpnr/state_out.json",
+  "stage": "fresh_post_route_rcx_sta",
+  "worst_reported_setup_paths_by_group": {
+    "nom_fast_1p32V_m40C": {
+      "asynchronous": {
+        "corner": "nom_fast_1p32V_m40C",
+        "group": "asynchronous",
+        "startpoint": "_36670_ (rising edge-triggered flip-flop clocked by tck)",
+        "endpoint": "_36673_ (recovery check against rising-edge clock sys)",
+        "launch_net": "_00172_",
+        "slack_ns": 18.84437,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.13183,
+          "net_and_input_arc": 0.065952,
+          "buffer": 0.788268,
+          "inverter": 0.143445,
+          "logic": 0.094106
+        },
+        "data_path_cell_counts": {
+          "buffer": 3,
+          "inverter": 1,
+          "logic": 1
+        }
+      },
+      "bist": {
+        "corner": "nom_fast_1p32V_m40C",
+        "group": "bist",
+        "startpoint": "_36324_ (rising edge-triggered flip-flop clocked by bist)",
+        "endpoint": "_36302_ (rising edge-triggered flip-flop clocked by bist)",
+        "launch_net": "mbist_ram_phase[2]",
+        "slack_ns": 36.676994,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.226246,
+          "net_and_input_arc": 0.257252,
+          "logic": 1.8801809999999999,
+          "buffer": 0.853226,
+          "inverter": 0.026572
+        },
+        "data_path_cell_counts": {
+          "logic": 7,
+          "buffer": 6,
+          "inverter": 1
+        }
+      },
+      "path delay": {
+        "corner": "nom_fast_1p32V_m40C",
+        "group": "path delay",
+        "startpoint": "_35326_ (rising edge-triggered flip-flop clocked by sys)",
+        "endpoint": "u_rom (rising edge-triggered flip-flop clocked by bist)",
+        "launch_net": "mbist_rom_bist_grant",
+        "slack_ns": 1.350315,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.337173,
+          "net_and_input_arc": 0.040442,
+          "logic": 0.328708
+        },
+        "data_path_cell_counts": {
+          "logic": 2
+        }
+      },
+      "sys": {
+        "corner": "nom_fast_1p32V_m40C",
+        "group": "sys",
+        "startpoint": "_36423_ (rising edge-triggered flip-flop clocked by sys)",
+        "endpoint": "_36461_ (rising edge-triggered flip-flop clocked by sys)",
+        "launch_net": "grant[2]",
+        "slack_ns": 12.139804,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.144089,
+          "net_and_input_arc": 0.195823,
+          "buffer": 4.371604,
+          "logic": 2.4767609999999998,
+          "inverter": 0.517065
+        },
+        "data_path_cell_counts": {
+          "buffer": 24,
+          "logic": 13,
+          "inverter": 2
+        }
+      },
+      "tck": {
+        "corner": "nom_fast_1p32V_m40C",
+        "group": "tck",
+        "startpoint": "_35158_ (rising edge-triggered flip-flop clocked by sys)",
+        "endpoint": "_36206_ (rising edge-triggered flip-flop clocked by tck)",
+        "launch_net": "control_cdc_last_accepted_sequence[0]",
+        "slack_ns": 19.159025,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.354795,
+          "net_and_input_arc": 0.003438,
+          "logic": 0.148049
+        },
+        "data_path_cell_counts": {
+          "logic": 2
+        }
+      }
+    },
+    "nom_typ_1p20V_25C": {
+      "asynchronous": {
+        "corner": "nom_typ_1p20V_25C",
+        "group": "asynchronous",
+        "startpoint": "_36670_ (rising edge-triggered flip-flop clocked by tck)",
+        "endpoint": "_36673_ (recovery check against rising-edge clock sys)",
+        "launch_net": "_00172_",
+        "slack_ns": 18.213697,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.20291,
+          "net_and_input_arc": 0.065539,
+          "buffer": 1.24389,
+          "inverter": 0.225131,
+          "logic": 0.147921
+        },
+        "data_path_cell_counts": {
+          "buffer": 3,
+          "inverter": 1,
+          "logic": 1
+        }
+      },
+      "bist": {
+        "corner": "nom_typ_1p20V_25C",
+        "group": "bist",
+        "startpoint": "_36324_ (rising edge-triggered flip-flop clocked by bist)",
+        "endpoint": "_36302_ (rising edge-triggered flip-flop clocked by bist)",
+        "launch_net": "mbist_ram_phase[2]",
+        "slack_ns": 35.000225,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.343995,
+          "net_and_input_arc": 0.25872999999999996,
+          "logic": 2.918911,
+          "buffer": 1.312122,
+          "inverter": 0.045463
+        },
+        "data_path_cell_counts": {
+          "logic": 7,
+          "buffer": 6,
+          "inverter": 1
+        }
+      },
+      "path delay": {
+        "corner": "nom_typ_1p20V_25C",
+        "group": "path delay",
+        "startpoint": "_35326_ (rising edge-triggered flip-flop clocked by sys)",
+        "endpoint": "u_rom (rising edge-triggered flip-flop clocked by bist)",
+        "launch_net": "mbist_rom_bist_grant",
+        "slack_ns": 0.703613,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.530405,
+          "net_and_input_arc": 0.040122,
+          "logic": 0.515916
+        },
+        "data_path_cell_counts": {
+          "logic": 2
+        }
+      },
+      "sys": {
+        "corner": "nom_typ_1p20V_25C",
+        "group": "sys",
+        "startpoint": "_36423_ (rising edge-triggered flip-flop clocked by sys)",
+        "endpoint": "_36461_ (rising edge-triggered flip-flop clocked by sys)",
+        "launch_net": "grant[2]",
+        "slack_ns": 7.809472,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.217159,
+          "net_and_input_arc": 0.19172799999999998,
+          "buffer": 6.792527000000001,
+          "logic": 3.893894,
+          "inverter": 0.832201
+        },
+        "data_path_cell_counts": {
+          "buffer": 24,
+          "logic": 13,
+          "inverter": 2
+        }
+      },
+      "tck": {
+        "corner": "nom_typ_1p20V_25C",
+        "group": "tck",
+        "startpoint": "_35158_ (rising edge-triggered flip-flop clocked by sys)",
+        "endpoint": "_36206_ (rising edge-triggered flip-flop clocked by tck)",
+        "launch_net": "control_cdc_last_accepted_sequence[0]",
+        "slack_ns": 18.716778,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.553932,
+          "net_and_input_arc": 0.0033819999999999996,
+          "logic": 0.24266500000000002
+        },
+        "data_path_cell_counts": {
+          "logic": 2
+        }
+      }
+    },
+    "nom_slow_1p08V_125C": {
+      "asynchronous": {
+        "corner": "nom_slow_1p08V_125C",
+        "group": "asynchronous",
+        "startpoint": "_36670_ (rising edge-triggered flip-flop clocked by tck)",
+        "endpoint": "_36673_ (recovery check against rising-edge clock sys)",
+        "launch_net": "_00172_",
+        "slack_ns": 17.0987,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.322718,
+          "net_and_input_arc": 0.06510600000000001,
+          "buffer": 2.027587,
+          "inverter": 0.365393,
+          "logic": 0.247757
+        },
+        "data_path_cell_counts": {
+          "buffer": 3,
+          "inverter": 1,
+          "logic": 1
+        }
+      },
+      "bist": {
+        "corner": "nom_slow_1p08V_125C",
+        "group": "bist",
+        "startpoint": "_36324_ (rising edge-triggered flip-flop clocked by bist)",
+        "endpoint": "_36302_ (rising edge-triggered flip-flop clocked by bist)",
+        "launch_net": "mbist_ram_phase[2]",
+        "slack_ns": 31.845568,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.534834,
+          "net_and_input_arc": 0.25995500000000005,
+          "logic": 4.92915,
+          "buffer": 2.149472,
+          "inverter": 0.074687
+        },
+        "data_path_cell_counts": {
+          "logic": 7,
+          "buffer": 6,
+          "inverter": 1
+        }
+      },
+      "path delay": {
+        "corner": "nom_slow_1p08V_125C",
+        "group": "path delay",
+        "startpoint": "_35326_ (rising edge-triggered flip-flop clocked by sys)",
+        "endpoint": "u_rom (rising edge-triggered flip-flop clocked by bist)",
+        "launch_net": "mbist_rom_bist_grant",
+        "slack_ns": -0.352245,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.838323,
+          "net_and_input_arc": 0.03978,
+          "logic": 0.830145
+        },
+        "data_path_cell_counts": {
+          "logic": 2
+        }
+      },
+      "sys": {
+        "corner": "nom_slow_1p08V_125C",
+        "group": "sys",
+        "startpoint": "_36423_ (rising edge-triggered flip-flop clocked by sys)",
+        "endpoint": "_36461_ (rising edge-triggered flip-flop clocked by sys)",
+        "launch_net": "grant[2]",
+        "slack_ns": 0.328717,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.344183,
+          "net_and_input_arc": 0.18834500000000004,
+          "buffer": 11.053063999999997,
+          "logic": 6.257047999999999,
+          "inverter": 1.378496
+        },
+        "data_path_cell_counts": {
+          "buffer": 24,
+          "logic": 13,
+          "inverter": 2
+        }
+      },
+      "tck": {
+        "corner": "nom_slow_1p08V_125C",
+        "group": "tck",
+        "startpoint": "_35158_ (rising edge-triggered flip-flop clocked by sys)",
+        "endpoint": "_36206_ (rising edge-triggered flip-flop clocked by tck)",
+        "launch_net": "control_cdc_last_accepted_sequence[0]",
+        "slack_ns": 17.958334,
+        "data_path_delay_ns": {
+          "clock_to_q": 0.883674,
+          "net_and_input_arc": 0.003332,
+          "logic": 0.403254
+        },
+        "data_path_cell_counts": {
+          "logic": 2
+        }
+      }
+    }
+  },
+  "metrics": {
+    "design__lint_error__count": 0,
+    "design__lint_timing_construct__count": 0,
+    "design__lint_warning__count": 901,
+    "design__inferred_latch__count": 0,
+    "design__instance__count": 89512,
+    "design__instance__area": 1343170,
+    "design__instance_unmapped__count": 0,
+    "synthesis__check_error__count": 0,
+    "design__max_slew_violation__count__corner:nom_fast_1p32V_m40C": 34,
+    "design__max_fanout_violation__count__corner:nom_fast_1p32V_m40C": 334,
+    "design__max_cap_violation__count__corner:nom_fast_1p32V_m40C": 27,
+    "power__internal__total": 0.016968168318271637,
+    "power__switching__total": 0.006519952788949013,
+    "power__leakage__total": 4.0123730286723e-05,
+    "power__total": 0.023528244346380234,
+    "clock__skew__worst_hold__corner:nom_fast_1p32V_m40C": -0.166573204389067,
+    "clock__skew__worst_setup__corner:nom_fast_1p32V_m40C": 0.1876825414870927,
+    "timing__hold__ws__corner:nom_fast_1p32V_m40C": 0.04790218357560436,
+    "timing__setup__ws__corner:nom_fast_1p32V_m40C": 1.3503146760718843,
+    "timing__hold__tns__corner:nom_fast_1p32V_m40C": 0,
+    "timing__setup__tns__corner:nom_fast_1p32V_m40C": 0,
+    "timing__hold__wns__corner:nom_fast_1p32V_m40C": 0,
+    "timing__setup__wns__corner:nom_fast_1p32V_m40C": 0,
+    "timing__hold_vio__count__corner:nom_fast_1p32V_m40C": 0,
+    "timing__hold_r2r__ws__corner:nom_fast_1p32V_m40C": 0.047902,
+    "timing__hold_r2r_vio__count__corner:nom_fast_1p32V_m40C": 0,
+    "timing__setup_vio__count__corner:nom_fast_1p32V_m40C": 0,
+    "timing__setup_r2r__ws__corner:nom_fast_1p32V_m40C": 1.350315,
+    "timing__setup_r2r_vio__count__corner:nom_fast_1p32V_m40C": 0,
+    "design__max_slew_violation__count__corner:nom_slow_1p08V_125C": 64,
+    "design__max_fanout_violation__count__corner:nom_slow_1p08V_125C": 334,
+    "design__max_cap_violation__count__corner:nom_slow_1p08V_125C": 23,
+    "clock__skew__worst_hold__corner:nom_slow_1p08V_125C": 0.25673469632457324,
+    "clock__skew__worst_setup__corner:nom_slow_1p08V_125C": 0.3020919711000057,
+    "timing__hold__ws__corner:nom_slow_1p08V_125C": 0.19027219227642245,
+    "timing__setup__ws__corner:nom_slow_1p08V_125C": -0.35224513192169954,
+    "timing__hold__tns__corner:nom_slow_1p08V_125C": 0,
+    "timing__setup__tns__corner:nom_slow_1p08V_125C": -0.35224513192169954,
+    "timing__hold__wns__corner:nom_slow_1p08V_125C": 0,
+    "timing__setup__wns__corner:nom_slow_1p08V_125C": -0.35224513192169954,
+    "timing__hold_vio__count__corner:nom_slow_1p08V_125C": 0,
+    "timing__hold_r2r__ws__corner:nom_slow_1p08V_125C": 0.190272,
+    "timing__hold_r2r_vio__count__corner:nom_slow_1p08V_125C": 0,
+    "timing__setup_vio__count__corner:nom_slow_1p08V_125C": 1,
+    "timing__setup_r2r__ws__corner:nom_slow_1p08V_125C": -0.352245,
+    "timing__setup_r2r_vio__count__corner:nom_slow_1p08V_125C": 1,
+    "design__max_slew_violation__count__corner:nom_typ_1p20V_25C": 39,
+    "design__max_fanout_violation__count__corner:nom_typ_1p20V_25C": 334,
+    "design__max_cap_violation__count__corner:nom_typ_1p20V_25C": 24,
+    "clock__skew__worst_hold__corner:nom_typ_1p20V_25C": 0.20382524023284043,
+    "clock__skew__worst_setup__corner:nom_typ_1p20V_25C": 0.24097663435658523,
+    "timing__hold__ws__corner:nom_typ_1p20V_25C": 0.09888756760009411,
+    "timing__setup__ws__corner:nom_typ_1p20V_25C": 0.7036125214953062,
+    "timing__hold__tns__corner:nom_typ_1p20V_25C": 0,
+    "timing__setup__tns__corner:nom_typ_1p20V_25C": 0,
+    "timing__hold__wns__corner:nom_typ_1p20V_25C": 0,
+    "timing__setup__wns__corner:nom_typ_1p20V_25C": 0,
+    "timing__hold_vio__count__corner:nom_typ_1p20V_25C": 0,
+    "timing__hold_r2r__ws__corner:nom_typ_1p20V_25C": 0.098888,
+    "timing__hold_r2r_vio__count__corner:nom_typ_1p20V_25C": 0,
+    "timing__setup_vio__count__corner:nom_typ_1p20V_25C": 0,
+    "timing__setup_r2r__ws__corner:nom_typ_1p20V_25C": 0.703613,
+    "timing__setup_r2r_vio__count__corner:nom_typ_1p20V_25C": 0,
+    "design__max_slew_violation__count": 64,
+    "design__max_fanout_violation__count": 334,
+    "design__max_cap_violation__count": 27,
+    "clock__skew__worst_hold": 0.25673469632457324,
+    "clock__skew__worst_setup": 0.1876825414870927,
+    "timing__hold__ws": 0.04790218357560436,
+    "timing__setup__ws": -0.35224513192169954,
+    "timing__hold__tns": 0,
+    "timing__setup__tns": -0.35224513192169954,
+    "timing__hold__wns": 0,
+    "timing__setup__wns": -0.35224513192169954,
+    "timing__hold_vio__count": 0,
+    "timing__hold_r2r__ws": 0.047902,
+    "timing__hold_r2r_vio__count": 0,
+    "timing__setup_vio__count": 1,
+    "timing__setup_r2r__ws": -0.352245,
+    "timing__setup_r2r_vio__count": 1,
+    "design__die__bbox": "0.0 0.0 1300.0 1100.0",
+    "design__core__bbox": "5.76 15.12 1294.08 1084.86",
+    "design__io": 22,
+    "design__die__area": 1430000,
+    "design__core__area": 1378170,
+    "design__instance__count__stdcell": 26705,
+    "design__instance__area__stdcell": 470483,
+    "design__instance__count__macros": 2,
+    "design__instance__area__macros": 280365,
+    "design__instance__count__padcells": 0,
+    "design__instance__area__padcells": 0,
+    "design__instance__count__cover": 0,
+    "design__instance__area__cover": 0,
+    "design__instance__utilization": 0.544817,
+    "design__instance__utilization__stdcell": 0.428568,
+    "design__rows": 474,
+    "design__rows:CoreSite": 474,
+    "design__sites": 585762,
+    "design__sites:CoreSite": 585762,
+    "design__instance__count__class:macro": 2,
+    "design__instance__area__class:macro": 280365,
+    "design__instance__count__class:buffer": 103,
+    "design__instance__area__class:buffer": 747.533,
+    "design__instance__count__class:inverter": 950,
+    "design__instance__area__class:inverter": 5171.04,
+    "design__instance__count__class:sequential_cell": 4089,
+    "design__instance__area__class:sequential_cell": 251409,
+    "design__instance__count__class:multi_input_combinational_cell": 17593,
+    "design__instance__area__class:multi_input_combinational_cell": 173667,
+    "flow__warnings__count": 1,
+    "flow__errors__count": 0,
+    "flow__warnings__type_count": 1,
+    "flow__warnings__count:ORD-0039": 1,
+    "flow__warnings__count:PDN-0195": 6,
+    "design__power_grid_violation__count__net:VSS": 0,
+    "design__power_grid_violation__count__net:VDD": 0,
+    "design__power_grid_violation__count": 0,
+    "flow__warnings__count:GPL-0302": 1,
+    "floorplan__design__io": 20,
+    "design__io__hpwl": 15204800,
+    "flow__warnings__count:GRT-0281": 1,
+    "timing__drv__floating__nets": 0,
+    "timing__drv__floating__pins": 0,
+    "design__instance__displacement__total": 290.889,
+    "design__instance__displacement__mean": 0.01,
+    "design__instance__displacement__max": 9.226,
+    "route__wirelength__estimated": 1228920,
+    "design__violations": 0,
+    "design__instance__count__class:timing_repair_buffer": 3149,
+    "design__instance__area__class:timing_repair_buffer": 23879.3,
+    "flow__warnings__count:RSZ-0095": 1,
+    "flow__warnings__count:DFT-0007": 1001,
+    "flow__warnings__count:DFT-0014": 1,
+    "design__dft__scan_chains": 1,
+    "design__dft__scan_cells": 3520,
+    "design__instance__count__class:clock_buffer": 525,
+    "design__instance__area__class:clock_buffer": 13689.6,
+    "design__instance__count__class:clock_inverter": 195,
+    "design__instance__area__class:clock_inverter": 1369.87,
+    "flow__warnings__count:CTS-0041": 9,
+    "design__instance__count__setup_buffer": 0,
+    "design__instance__count__hold_buffer": 49,
+    "global_route__vias": 28,
+    "global_route__wirelength": 1940061,
+    "antenna__violating__nets": 0,
+    "antenna__violating__pins": 0,
+    "route__antenna_violation__count": 0,
+    "antenna_diodes_count": 63,
+    "design__instance__count__class:antenna_cell": 101,
+    "design__instance__area__class:antenna_cell": 549.763,
+    "route__net": 26441,
+    "route__net__special": 2,
+    "route__drc_errors__iter:0": 108,
+    "route__wirelength__iter:0": 1471421,
+    "route__drc_errors__iter:1": 36,
+    "route__wirelength__iter:1": 1471406,
+    "route__drc_errors__iter:2": 15,
+    "route__wirelength__iter:2": 1471409,
+    "route__drc_errors__iter:3": 0,
+    "route__wirelength__iter:3": 1471383,
+    "route__drc_errors__iter:4": 3,
+    "route__wirelength__iter:4": 1471415,
+    "route__drc_errors": 0,
+    "route__wirelength": 1471383,
+    "route__vias": 184377,
+    "route__vias__singlecut": 184377,
+    "route__vias__multicut": 0,
+    "route__drc_errors__iter:5": 3,
+    "route__wirelength__iter:5": 1471415,
+    "route__drc_errors__iter:6": 0,
+    "route__wirelength__iter:6": 1471411,
+    "flow__warnings__count:DRT-0349": 7,
+    "flow__warnings__count:DRT-0418": 87,
+    "design__disconnected_pin__count": 0,
+    "design__critical_disconnected_pin__count": 0,
+    "route__wirelength__max": 2290.4,
+    "design__instance__count__class:fill_cell": 62805,
+    "design__instance__area__class:fill_cell": 592324,
+    "timing__unannotated_net__count__corner:nom_fast_1p32V_m40C": 349,
+    "timing__unannotated_net_filtered__count__corner:nom_fast_1p32V_m40C": 0,
+    "timing__unannotated_net__count__corner:nom_slow_1p08V_125C": 349,
+    "timing__unannotated_net_filtered__count__corner:nom_slow_1p08V_125C": 0,
+    "timing__unannotated_net__count__corner:nom_typ_1p20V_25C": 349,
+    "timing__unannotated_net_filtered__count__corner:nom_typ_1p20V_25C": 0,
+    "timing__unannotated_net__count": 349,
+    "timing__unannotated_net_filtered__count": 0
+  },
+  "limitations": [
+    "Functional/DFT generated SDC as provided to production flow, not independent exhaustive multimode signoff.",
+    "No SDF waveform or silicon frequency validation."
+  ]
+}

@@ -2359,16 +2359,40 @@ drop `scan_enable` for the capture cycle(s), then shift out.  Doing this require
 glitch-free clock mux because the tester replaces, rather than adds to, the system clock
 during the scan session.
 
-### 23.4 ICG research (not used)
+### 23.4 ICG: `sg13cmos5l_slgcp_1` on the `dft` and `uart` domains
 
 The IHP SG13CMOS5L standard-cell library has two relevant cells:
 
 * `sg13cmos5l_lgcp_1`: `CLK`, `GATE`, `GCLK`; the Liberty marks it `dont_use`.
-* `sg13cmos5l_slgcp_1`: the same plus `SCE`; Liberty marks it `dont_touch`.
+* `sg13cmos5l_slgcp_1`: the same plus `SCE`; Liberty marks it `dont_touch` **and**
+  `dont_use`, so it is only ever used as an explicitly instantiated gate.
 
-They remain an option if a future revision needs to gate a clock inside the chip.  First
-silicon does not: the ATE controls `sys_clk` directly, so there is no on-chip gate to
-characterise and no clock-switching protocol to prove.
+A power revision now uses the second cell: `IntegratedClockGate` in
+`litex_tapeout/ip/clocking.py` gates the `dft` domain (test endpoint, test-mode
+controller, loader UART, test-status and MBIST CSR banks, JTAG bone) and the
+console `uart` domain.  `SCE` is tied to the raw `test_mode` pad, so scan shift,
+capture and every test mode still see the ungated clock and the gated flops stay
+on the chain (3 552 cells, 0 mismatches).  `GATE` is `activity_hold | reset`,
+where the 13-bit hold counter lives on the ungated clock, and every event that
+can change a gated block appears as an activity source (RX synchroniser, TCK
+edges, gated stream levels, gated CSR bank decode).
+
+Two flow consequences are recorded here because they are not obvious:
+
+* The Verilog attribute `(* dont_touch *)` must **not** be put on the instance.
+  This OpenROAD build (dcf36133) throws `std::stoi` from `link_design` on any
+  instance carrying it, which aborts floorplan before placement.  The Liberty
+  `dont_touch`/`dont_use` on the cell itself protects the gate instead.
+* A route resumed with `--from OpenROAD.GlobalRouting` on the chain state skips
+  `RepairDesign`, CTS and post-CTS resizing.  Resume at `OpenROAD.RepairDesign`
+  like `physical_route_command.json`; without CTS the gated clock nets are
+  unrouted, GRT reports them as large-fanout signal nets, and antenna repair
+  spends 20+ minutes in `grt::RepairAntennas::checkNetViolations`
+  (`ant::wiresToPolygonSetMap`) instead of 3.
+
+Area, timing and functional-power deltas against the post-fix baseline are in
+`docs/ppa_progress.md`.  The gated domains were measured idle in the CRC
+workloads, so the measured saving is the idle-domain case only.
 
 ### 23.5 ASIC TAP: reuse `JTAGTAPFSM`, add `ASICJTAGTAP`
 
@@ -2740,6 +2764,11 @@ OpenSTA **2.7.0**、`klayout`、`magic`、`netgen` 和 `librelane` **v3.0.17**
   package、pad LVS）没有经过验证。
 * 独立 scan clock 路径已删除（ATE 直接驱动 `sys_clk`），因此 `sg13cmos5l_slgcp_1`
   的 `dont_touch` 保留和 clock mux 切换不再是首版阻塞项。
+* ICG 电源修订（§23.4）已插入并在 DFT/sim 上验证，但**尚未时序闭合**：
+  post-route 慢角 setup −4.678 ns（86 条违例全部从同一个 `grant[2]` 扇出锥出发），
+  hold 上 `jtag_tck → sys` 的 TCK 唤醒同步器没有 SDC 例外。数字见
+  `docs/ppa_progress.md`。此外 event/SCE 的时钟门控检查仍未显式约束：本 flow 依靠
+  Liberty 的 `clock_gating_integrated_cell` 语义，未额外写 `set_clock_gating_check`。
 * 真实 TDI/TMS 端到端 TAP fixture 仍缺；status epoch 的 "TRST 后强制重发" 仍缺
   时钟停止 / 任意相位 / 任意事务阶段独立 reset 的测试。
 * session owner 与 operation owner 的分离仍未建模（现在靠 `request.mode` 变化

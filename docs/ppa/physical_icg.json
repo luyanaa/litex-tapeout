@@ -1,0 +1,197 @@
+{
+  "inputs": {
+    "odb": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-grt020-allow/21-odb-cellfrequencytables/vexriscv.odb",
+    "nl": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-grt020-allow/19-openroad-fillinsertion/vexriscv.nl.v",
+    "sdc": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-grt020-allow/19-openroad-fillinsertion/vexriscv.sdc",
+    "spef": {
+      "nom_*": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-grt020-allow/22-openroad-rcx/nom/vexriscv.nom.spef"
+    },
+    "state": "rtl_icg/runs/icg-route-grt020-allow/23-openroad-stapostpnr/state_out.json",
+    "files": [
+      {
+        "path": "rtl_icg/runs/icg-route-grt020-allow/23-openroad-stapostpnr/state_out.json",
+        "bytes": 13409,
+        "sha256": "be9d8c09d46089cd45b967fb16e912dac7027708fdb453c711faf0db249b8d5f"
+      },
+      {
+        "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-grt020-allow/21-odb-cellfrequencytables/vexriscv.odb",
+        "bytes": 50808759,
+        "sha256": "667d6dd545160ecb5446d0c02c0c791a276b8f594dc2e18cd7e8c0e9a94ae468"
+      },
+      {
+        "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-grt020-allow/19-openroad-fillinsertion/vexriscv.nl.v",
+        "bytes": 5891081,
+        "sha256": "7f11b6118d368018841e983e5c4ef374769cff441b57db984b922519110e704d"
+      },
+      {
+        "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-grt020-allow/19-openroad-fillinsertion/vexriscv.sdc",
+        "bytes": 16465,
+        "sha256": "5ede68064da5ede06d2d6cb32f7fd70f4843c65389d0ca35e8860180fe80f703"
+      },
+      {
+        "path": "/home/yanlu/.ciel/ciel/ihp-sg13/versions/89d42ee6d2fd9b50b86a1aada6fee6673c3e6008/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_typ_1p20V_25C.lib",
+        "bytes": 1720579,
+        "sha256": "34163f3e7de9f854afac57332ba06f1739b78e7ac35660a8a5ddd39c570124ad"
+      },
+      {
+        "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-grt020-allow/22-openroad-rcx/nom/vexriscv.nom.spef",
+        "bytes": 29349969,
+        "sha256": "5e6d25749618afa790771c5635e73c0ecbb32dadbb698e8f35b144dea492d917"
+      }
+    ]
+  },
+  "stage": "post_route_fresh_extraction",
+  "method": "OpenDB master width times height; same named-net/cone attribution as the post-fix baseline, with the sg13cmos5l_slgcp_1 clock-gate cells counted as clock_tree. Shared and unattributed remain explicit; not a complete RTL-hierarchy area decomposition.",
+  "die_area_um2": 1430000.0,
+  "core_area_um2": 1378167.4368,
+  "active_including_macros_area_um2": 756084.7391999995,
+  "groups": {
+    "antenna": {
+      "instances": 71,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 386.4671999999996,
+      "ff_area_um2": 0.0
+    },
+    "boot_sram_macro": {
+      "instances": 1,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 140182.6944,
+      "ff_area_um2": 0.0
+    },
+    "clock_reset": {
+      "instances": 10,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 61.689599999999984,
+      "ff_area_um2": 0.0
+    },
+    "clock_tree": {
+      "instances": 491,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 14110.588800000016,
+      "ff_area_um2": 0.0
+    },
+    "cpu_other": {
+      "instances": 4282,
+      "ff": 814,
+      "scan_ff": 814,
+      "area_um2": 85931.79840000038,
+      "ff_area_um2": 51692.25600000055
+    },
+    "cpu_rf": {
+      "instances": 5521,
+      "ff": 1088,
+      "scan_ff": 1088,
+      "area_um2": 120579.58079999687,
+      "ff_area_um2": 69092.35200000077
+    },
+    "csr": {
+      "instances": 553,
+      "ff": 159,
+      "scan_ff": 159,
+      "area_um2": 13631.587200000093,
+      "ff_area_um2": 10097.136000000015
+    },
+    "interconnect": {
+      "instances": 264,
+      "ff": 59,
+      "scan_ff": 59,
+      "area_um2": 5675.443199999989,
+      "ff_area_um2": 3746.7359999999962
+    },
+    "jtag": {
+      "instances": 2478,
+      "ff": 561,
+      "scan_ff": 237,
+      "area_um2": 48791.03039999949,
+      "ff_area_um2": 30922.819199999893
+    },
+    "loader": {
+      "instances": 1318,
+      "ff": 278,
+      "scan_ff": 274,
+      "area_um2": 26746.07040000034,
+      "ff_area_um2": 17596.051200000104
+    },
+    "main_sram_macro": {
+      "instances": 1,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 140182.6944,
+      "ff_area_um2": 0.0
+    },
+    "mbist": {
+      "instances": 1963,
+      "ff": 409,
+      "scan_ff": 182,
+      "area_um2": 36794.2175999995,
+      "ff_area_um2": 22678.1855999999
+    },
+    "physical_only": {
+      "instances": 62160,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 587087.2223997567,
+      "ff_area_um2": 0.0
+    },
+    "shared": {
+      "instances": 1232,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 11819.00160000028,
+      "ff_area_um2": 0.0
+    },
+    "sram_bridge": {
+      "instances": 52,
+      "ff": 5,
+      "scan_ff": 5,
+      "area_um2": 680.4000000000003,
+      "ff_area_um2": 317.52
+    },
+    "sram_collar": {
+      "instances": 536,
+      "ff": 115,
+      "scan_ff": 115,
+      "area_um2": 11242.022400000105,
+      "ff_area_um2": 7302.959999999991
+    },
+    "test_control": {
+      "instances": 182,
+      "ff": 35,
+      "scan_ff": 31,
+      "area_um2": 3498.163199999995,
+      "ff_area_um2": 2164.579199999999
+    },
+    "tie_cells": {
+      "instances": 4215,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 30590.784000002448,
+      "ff_area_um2": 0.0
+    },
+    "timer": {
+      "instances": 842,
+      "ff": 168,
+      "scan_ff": 168,
+      "area_um2": 16369.516800000169,
+      "ff_area_um2": 10668.672000000022
+    },
+    "uart": {
+      "instances": 1913,
+      "ff": 406,
+      "scan_ff": 406,
+      "area_um2": 39689.99999999989,
+      "ff_area_um2": 25782.624000000214
+    },
+    "unattributed": {
+      "instances": 955,
+      "ff": 24,
+      "scan_ff": 14,
+      "area_um2": 9120.988799999926,
+      "ff_area_um2": 1378.9440000000002
+    }
+  }
+}

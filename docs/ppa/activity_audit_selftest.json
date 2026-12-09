@@ -1,0 +1,20 @@
+{
+  "status": "PASS",
+  "artifacts": "/var/tmp/litex_postfix_ppa_GNU7IVNg/activity_audit_selftest_pkgxlaay",
+  "opensta_raw_abbreviated_vector_mismatches": [
+    "known[1]",
+    "known[2]",
+    "known[3]"
+  ],
+  "checks": [
+    "scalar and vector aliases",
+    "ascending and descending ranges",
+    "VCD zero/X/Z extension",
+    "scalar/vector X/Z tool weighting",
+    "high and unknown durations",
+    "half-open endpoint",
+    "missing initial FF rejection",
+    "raw abbreviated vectors expose OpenSTA mismatch",
+    "normalized full-width vectors match OpenSTA including unknown aliases"
+  ]
+}
