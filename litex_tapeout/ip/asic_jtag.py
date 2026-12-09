@@ -530,7 +530,8 @@ class ASICJTAGTAP(Module):
         ]
         if getattr(endpoint, "tdi", None) is not self.tdi:
             self.comb += endpoint.tdi.eq(self.tdi)
-        if hasattr(endpoint, "reset"):
+        if (hasattr(endpoint, "reset")
+                and endpoint.reset is not self.tap.TEST_LOGIC_RESET):
             self.comb += endpoint.reset.eq(self.tap.TEST_LOGIC_RESET)
         if hasattr(endpoint, "sel"):
             self.comb += endpoint.sel.eq(select_expr)

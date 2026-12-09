@@ -11,6 +11,7 @@ rather than the raw pad.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,35 @@ from litex_tapeout.pdk import DEFAULT_PROCESS, pdk_root
 ROOT = Path(__file__).resolve().parents[1]
 STDCELL_LIB = (pdk_root() / DEFAULT_PROCESS / "libs.ref/sg13cmos5l_stdcell/lib"
                / "sg13cmos5l_stdcell_typ_1p20V_25C.lib")
+
+
+def _simulatable_icg_model(libraries, build_dir):
+    """Write a stdcell model whose clock gate Icarus can simulate.
+
+    The sg13cmos5l Verilog of ``sg13cmos5l_slgcp_1`` leaves its ``delayed_*``
+    wires to the specify block (``$setuphold (posedge CLK, ... delayed_CLK,
+    ...)``).  Icarus does not implement that idiom, so the internal latch sees
+    undriven inputs, ``GCLK`` stays X and the gated domain never clocks -- the
+    CPU then hangs in reset before the first fetch.  The three assigns below
+    are what the timing block drives in a simulator that supports it; they
+    change no logic, and only this cell is touched.
+    """
+    source = libraries / "sg13cmos5l_stdcell/verilog/sg13cmos5l_stdcell.v"
+    text = source.read_text(encoding="utf-8")
+    start = text.index("module sg13cmos5l_slgcp_1 (")
+    end = text.index("endmodule", start)
+    declaration = "\twire delayed_GATE, delayed_SCE, delayed_CLK;\n"
+    block = text[start:end]
+    if declaration not in block:
+        raise AssertionError("sg13cmos5l_slgcp_1 model changed; re-check the "
+                             "Icarus workaround")
+    block = block.replace(declaration, declaration + (
+        "\tassign delayed_GATE = GATE;\n"
+        "\tassign delayed_SCE = SCE;\n"
+        "\tassign delayed_CLK = CLK;\n"))
+    patched = build_dir / "sg13cmos5l_stdcell_icg.v"
+    patched.write_text(text[:start] + block + text[end:], encoding="utf-8")
+    return patched
 
 
 class VexRiscvDftSoCTest(unittest.TestCase):
@@ -49,6 +79,128 @@ class VexRiscvDftSoCTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls._temporary.cleanup()
+
+    def test_raw_cpu_boot_sram_execution_and_posted_store_progress(self):
+        if not shutil.which("iverilog") or not shutil.which("vvp"):
+            self.skipTest("Icarus Verilog is required")
+        libraries = pdk_root() / DEFAULT_PROCESS / "libs.ref"
+        sources = [
+            libraries / "sg13cmos5l_sram/verilog/RM_IHPSG13_1P_1024x32_c2_bm_bist.v",
+            libraries / "sg13cmos5l_sram/verilog/RM_IHPSG13_1P_core_behavioral_bm_bist.v",
+            _simulatable_icg_model(libraries, self.build_dir),
+            libraries / "sg13cmos5l_stdcell/verilog/sg13cmos5l_udp.v",
+        ]
+        for path in sources:
+            self.assertTrue(path.is_file(), str(path))
+        boot = [
+            0x100000b7, 0x20000113, 0x00008193, 0x01800213,
+            0x00012283, 0x0051a023, 0x00410113, 0x00418193,
+            0xfff20213, 0xfe0216e3, 0x00008067,
+        ]
+        body = [
+            0x10000537, 0x10002583, 0x00000613, 0x02000693,
+            0x00b60633, 0x00158593, 0xfff68693, 0xfe069ae3,
+            0x30c52023, 0x30052703, 0x02e61663, 0x05a00793,
+            0x30f500a3, 0x30154803, 0x01079e63, 0xf00008b7,
+            0x0008a903, 0x600d09b7, 0x12398993, 0x3f352823,
+            0x0000006f, 0xfff00993, 0x3f352823, 0x0000006f,
+        ]
+        # No readback/fence between the posted signature store and the tight JAL loop.
+        self.assertEqual(body[19:21], [0x3f352823, 0x0000006f])
+        image = [0x00000013] * 1024
+        image[:len(boot)] = boot
+        image[64] = 0x12345678
+        image[128:128 + len(body)] = body
+        (self.build_dir / "firmware.hex").write_text(
+            "".join(f"{word:08x}\n" for word in image))
+        (self.build_dir / "cpu_tb.v").write_text(r"""
+`timescale 1ns/1ps
+module tb;
+  reg clk = 0, rst = 1, tck = 0, trst_n = 0;
+  always #10 clk = ~clk;
+  always #50 tck = ~tck;
+  vexriscv dut (
+    .sys_clk(clk), .sys_rst(rst), .bist_clk(1'b0),
+    .jtag_tck(tck), .jtag_tms(1'b1), .jtag_tdi(1'b0), .jtag_trst_n(trst_n),
+    .jtag_tdo(), .jtag_tdo_oe(),
+    .test_mode(1'b0), .test_reset(1'b0), .mbist_start(1'b0),
+    .scan_capture(1'b0), .scan_enable(1'b0), .scan_in(1'b0), .scan_out(),
+    .serial_rx(1'b1), .serial_tx(), .serial_loader_rx(1'b1), .serial_loader_tx()
+  );
+  integer cycles = 0, retired = 0, started = 0;
+  integer done_seen = 0, signature_seen = 0, signature_wait = 0;
+  integer ibus_rom = 0, ibus_sram = 0, dbus_rom = 0, dbus_sram = 0, dbus_csr = 0;
+  integer index;
+  reg [31:0] expected_rom [0:1023];
+  initial begin
+    $readmemh("firmware.hex", expected_rom);
+    $readmemh("firmware.hex", dut.u_rom.i_SRAM_1P_behavioral_bm_bist.memory);
+    repeat (12) @(negedge clk);
+    rst = 0;
+    trst_n = 1;
+  end
+  always @(posedge clk) begin
+    if (!rst) begin
+      if (dut.ibus_ack && dut.ibus_cyc && dut.ibus_stb) begin
+        if ((^dut.ibus_dat_r) === 1'bx) $fatal(1, "Unknown instruction response");
+        if (dut.ibus_adr < 1024) ibus_rom = ibus_rom + 1;
+        if (dut.ibus_adr >= 30'h04000000 && dut.ibus_adr < 30'h04000400) ibus_sram = ibus_sram + 1;
+      end
+      if (dut.dbus_ack && dut.dbus_cyc && dut.dbus_stb) begin
+        if (!dut.dbus_we && (^dut.dbus_dat_r) === 1'bx) $fatal(1, "Unknown data response");
+        if (dut.dbus_adr < 1024) dbus_rom = dbus_rom + 1;
+        if (dut.dbus_adr >= 30'h04000000 && dut.dbus_adr < 30'h04000400) dbus_sram = dbus_sram + 1;
+        if (dut.dbus_adr >= 30'h3c000000) dbus_csr = dbus_csr + 1;
+      end
+      if (dut.dbus_we && dut.dbus_cyc && dut.dbus_stb && dut.dbus_adr == 30'h040000fc) begin
+        signature_wait = signature_wait + 1;
+        if (signature_wait > 32) $fatal(1, "Posted DBus store starved by instruction fetch");
+        if (dut.dbus_ack) begin
+          if (dut.dbus_dat_w !== 32'h600d0123 || dut.dbus_sel !== 4'hf) $fatal(1, "Bad signature transaction");
+          signature_seen = 1;
+        end
+      end
+      if (dut.ibus_err || dut.dbus_err) $fatal(1, "Unexpected CPU bus error");
+      if (!done_seen && dut.VexRiscv.writeBack_arbitration_isFiring) begin
+        if (!started) begin
+          if (dut.VexRiscv.writeBack_PC !== 0) $fatal(1, "Unexpected reset vector");
+          started = 1;
+        end
+        retired = retired + 1;
+        if (dut.VexRiscv.writeBack_PC == 32'h10000050) done_seen = 1;
+      end
+      if (started) cycles = cycles + 1;
+    end
+  end
+  always @(negedge clk) begin
+    if (done_seen && signature_seen) begin
+      if (dut.u_ram.i_SRAM_1P_behavioral_bm_bist.memory[252] !== 32'h600d0123) $fatal(1, "Bad signature");
+      if (dut.u_ram.i_SRAM_1P_behavioral_bm_bist.memory[192] !== 32'h468a5af0) $fatal(1, "Bad arithmetic/byte-store result");
+      for (index = 0; index < 24; index = index + 1)
+        if (dut.u_ram.i_SRAM_1P_behavioral_bm_bist.memory[index] !== expected_rom[128 + index]) $fatal(1, "CPU code copy mismatch");
+      if (!ibus_rom || !ibus_sram || !dbus_rom || !dbus_sram || !dbus_csr) $fatal(1, "Missing access path");
+      if (retired != 294) $fatal(1, "Wrong retired instruction count %0d", retired);
+      $display("CPU_RAW_PASS cycles=%0d retired=%0d signature_wait=%0d", cycles, retired, signature_wait);
+      $finish;
+    end
+  end
+  initial begin
+    repeat (20000) @(negedge clk);
+    $fatal(1, "CPU simulated-time timeout");
+  end
+endmodule
+""")
+        result = subprocess.run(
+            ["iverilog", "-g2012", "-DFUNCTIONAL", "-s", "tb", "-o", "cpu.vvp",
+             "cpu_tb.v", "vexriscv.v", "VexRiscv_Min.v", *map(str, sources)],
+            cwd=self.build_dir, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = subprocess.run(
+            ["vvp", "-n", "cpu.vvp"], cwd=self.build_dir,
+            text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CPU_RAW_PASS", result.stdout)
+        print(result.stdout.strip())
 
     def test_the_jtag_command_cdc_samples_the_shift_register(self):
         # Update-DR and update_value are updated on the same TCK edge; the

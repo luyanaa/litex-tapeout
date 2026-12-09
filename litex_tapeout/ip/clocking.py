@@ -25,6 +25,82 @@ class ScanProtected(ModuleTransformer):
             rename_clock_domain(fragment, old, new)
 
 
+class ActivityHold(Module):
+    """Keep a clock gate open for a fixed number of cycles after activity.
+
+    The counter lives on the ungated clock, so it can close the gate again
+    only after the gated block has finished what the event started.  Without
+    it a byte handed to the UART would open the gate for a single cycle and the
+    transmitter would stop in the middle of a frame.
+    """
+
+    def __init__(self, bits=13):
+        self.activity = Signal()
+        self.active = Signal()
+        self.count = Signal(bits, name="activity_hold_count")
+        self.sync += [
+            If(self.activity,
+               self.count.eq(2**bits - 1),
+               ).Elif(self.count != 0,
+                      self.count.eq(self.count - 1),
+                      )
+        ]
+        self.comb += self.active.eq(self.activity | (self.count != 0))
+
+
+#: Library cells instantiated below, with their logical (non-power) ports.
+#: Kept here so ``blackbox_verilog`` and the RTL cannot drift apart.
+_LIBRARY_CELLS = (
+    ("sg13cmos5l_slgcp_1", (("input", "CLK"), ("input", "GATE"),
+                            ("input", "SCE"), ("output", "GCLK"))),
+    ("sg13cmos5l_inv_1", (("input", "A"), ("output", "Y"))),
+)
+
+
+def blackbox_verilog():
+    """Synthesis stubs for the library cells this module instantiates.
+
+    A flow that reads the generated RTL without the sg13cmos5l cell library
+    (Yosys unit tests, lint) otherwise fails in ``hierarchy`` with "module ...
+    referenced ... is not part of the design".  Power pins are LEF-only and
+    stay implicit, as in :func:`litex_tapeout.ip.ihp_sram.blackbox_verilog`.
+    """
+    blocks = []
+    for cell, ports in _LIBRARY_CELLS:
+        names = ", ".join(port for _, port in ports)
+        body = ";\n".join(f"    {direction} wire {port}"
+                          for direction, port in ports)
+        blocks.append(f"(* blackbox *)\nmodule {cell} ({names});\n"
+                      f"{body};\nendmodule\n")
+    return "\n".join(blocks)
+
+
+class IntegratedClockGate(Module):
+    """sg13cmos5l_slgcp_1 driving a gated clock domain, with a test bypass.
+
+    ``SCE`` is the scan/test bypass of the cell: while it is high the gate is
+    transparent, so scan shift, capture and every test mode see the ungated
+    source clock and the gated flops stay usable on the scan chain.  ``GATE``
+    is the functional enable and has to include the reset, because a gated
+    domain cannot release a synchronous reset without a clock edge.
+
+    The instance carries ``no_scan`` only.  A ``dont_touch`` attribute in the
+    Verilog is not usable in this flow: this OpenROAD build (dcf36133) throws
+    ``std::stoi`` from ``link_design`` on any instance that has one, which
+    aborted the ICG floorplan.  The cell does not need it -- the sg13cmos5l
+    liberty marks ``sg13cmos5l_slgcp_1`` ``dont_touch`` and ``dont_use``
+    already, so placement, CTS and resizing leave the gate alone.
+    """
+
+    def __init__(self, source, gated, enable, test_enable,
+                 cell="sg13cmos5l_slgcp_1", name="icg"):
+        self.gclk = Signal(name=name + "_gclk")
+        self.specials += Instance(cell,
+            i_CLK=source.clk, i_GATE=enable, i_SCE=test_enable, o_GCLK=self.gclk,
+            attr={"no_scan"})
+        self.comb += gated.clk.eq(self.gclk)
+
+
 class AcknowledgedClockGate(Module):
     def __init__(self, clk, request, output):
         self.enabled = Signal(name="clock_gate_enabled")

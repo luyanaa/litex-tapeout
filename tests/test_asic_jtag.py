@@ -1,17 +1,8 @@
-"""Protocol tests for the ASIC JTAG TAP backend.
-
-The TAP is assembled from the LiteX state machine but the IR/DR semantics are
-new.  These tests assert the two properties that are easy to get wrong and
-expensive to discover on silicon:
-
-* Capture-IR loads ``...01`` while the active instruction stays unchanged.
-* Shifting an IR value does not select a DR until Update-IR commits it.
-
-The TAP-level falling-edge and TCK-domain behaviour is checked at elaboration
-time; a full pad-level testbench belongs with the silicon test plan.
-"""
+"""Protocol and raw-RTL simulation tests for the ASIC JTAG TAP backend."""
 
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -20,13 +11,14 @@ sys.path.insert(0, str(ROOT))
 
 import pytest  # noqa: E402
 
-from migen import (ClockDomain, ClockDomainsRenamer, ClockSignal, Module,  # noqa: E402
-                   Record, Signal)
+from migen import (ClockDomain, ClockDomainsRenamer, ClockSignal, Constant,  # noqa: E402
+                   If, Module, Record, Signal)
 from migen.sim import run_simulation  # noqa: E402
 from litex.gen.fhdl import verilog  # noqa: E402
 
 from litex_tapeout.build.asic import (  # noqa: E402
     ASIC_ATTR_TRANSLATE,
+    _RESET_SYNC_MODULE,
     asic_special_overrides,
 )
 from litex_tapeout.ip.asic_jtag import (  # noqa: E402
@@ -418,20 +410,16 @@ def test_external_endpoints_are_gated_and_dr_select_is_one_hot():
     assert tap.dr_selects[0x0a] is not tap.dr_selects[0x0b]
     assert len(tap.dr_registry) == 6  # IDCODE, TEST_CONTROL, MBIST_STATUS, TEST_CONTROL_STATUS + two
 
-    source = _convert_tap(tap, pads, "endpoint_probe")
-    # The router itself qualifies the endpoint strobes; a caller cannot forget
-    # the select and let an unselected DR consume another scan.
-    for prefix, code in (("endpoint_a_asicjtagtap", "tap_dr_select_10"),
-                         ("endpoint_b_asicjtagtap", "tap_dr_select_11")):
-        capture_line = next(line for line in source.splitlines()
-                            if f"{prefix}0 = (ongoing3" in line)
-        shift_line = next(line for line in source.splitlines()
-                          if f"{prefix}1 = (ongoing4" in line)
-        update_line = next(line for line in source.splitlines()
-                           if f"{prefix}2 = (ongoing8" in line)
-        assert code in capture_line
-        assert code in shift_line
-        assert code in update_line
+    out = verilog.convert(
+        tap, ios={pads.tck, pads.tms, pads.tdi, pads.trst_n, pads.tdo, pads.tdo_oe},
+        special_overrides=asic_special_overrides, name="endpoint_probe")
+    source = out.main_source
+    for endpoint, opcode in ((endpoint_a, 0x0a), (endpoint_b, 0x0b)):
+        select = out.ns.get_name(tap.dr_selects[opcode])
+        for stroke in ("capture", "shift", "update"):
+            target = out.ns.get_name(getattr(endpoint, stroke))
+            state = out.ns.get_name(getattr(tap.tap, stroke.upper() + "_DR"))
+            assert f"assign {target} = ({state} & {select});" in source
 
     # The one-hot check covers every registered select and the BYPASS default.
     onehot_lines = [line for line in source.splitlines()
@@ -441,6 +429,181 @@ def test_external_endpoints_are_gated_and_dr_select_is_one_hot():
     for code in tap.dr_selects:
         assert f"tap_dr_select_{code}" in final_onehot
     assert "tap_bypass_select" in final_onehot
+
+
+@pytest.mark.parametrize("endpoint_count", [1, 2])
+def test_endpoint_reset_alias_does_not_create_a_combinatorial_cycle(endpoint_count):
+    pads = Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("trst_n", 1),
+        ("tdo", 1), ("tdo_oe", 1),
+    ])
+    tap = ASICJTAGTAP(pads)
+    for opcode in range(0x0a, 0x0a + endpoint_count):
+        endpoint = tap.add_endpoint(opcode)
+        assert endpoint.reset is tap.tap.TEST_LOGIC_RESET
+        tap.comb += endpoint.tdo.eq(0)
+    verilog.convert(
+        tap, ios={pads.tck, pads.tms, pads.tdi, pads.trst_n, pads.tdo, pads.tdo_oe},
+        special_overrides=asic_special_overrides, comb_cycle_policy="error",
+        name="endpoint_reset_probe")
+
+
+def test_raw_tap_clock_progress_reset_and_endpoint_isolation(tmp_path):
+    if not shutil.which("iverilog") or not shutil.which("vvp"):
+        pytest.skip("Icarus Verilog is required")
+    pads = Record([
+        ("tck", 1), ("tms", 1), ("tdi", 1), ("trst_n", 1),
+        ("tdo", 1), ("tdo_oe", 1),
+    ])
+
+    class Probe(JtagDataRegister):
+        def __init__(self, value):
+            super().__init__(8, capture_value=Constant(value, 8))
+            self.reset = Signal()
+            self.captures = Signal(8)
+            self.shifts = Signal(8)
+            self.updates = Signal(8)
+            self.sync += If(self.reset,
+                self.captures.eq(0), self.shifts.eq(0), self.updates.eq(0),
+            ).Else(
+                If(self.capture, self.captures.eq(self.captures + 1)),
+                If(self.shift, self.shifts.eq(self.shifts + 1)),
+                If(self.update, self.updates.eq(self.updates + 1)),
+            )
+
+    tap = ASICJTAGTAP(pads)
+    alias = tap.add_endpoint(IR_LITEX_STREAM)
+    tap.comb += alias.tdo.eq(0)
+    a = ClockDomainsRenamer("jtag")(Probe(0xa5))
+    b = ClockDomainsRenamer("jtag")(Probe(0x3c))
+    tap.submodules.probe_a = a
+    tap.submodules.probe_b = b
+    tap.register_dr(0x0a, a)
+    tap.register_dr(0x0b, b)
+    out = verilog.convert(
+        tap, ios={pads.tck, pads.tms, pads.tdi, pads.trst_n, pads.tdo, pads.tdo_oe},
+        special_overrides=asic_special_overrides, regs_init=False, name="tap_raw")
+    (tmp_path / "tap.v").write_text(out.main_source + _RESET_SYNC_MODULE)
+    name = out.ns.get_name
+    (tmp_path / "tb.v").write_text(f"""
+`timescale 1ns/1ps
+module tb;
+  reg tck = 0, tms = 1, tdi = 0, trst_n = 0;
+  wire tdo, tdo_oe;
+  reg [31:0] value;
+  tap_raw dut (
+    .{name(pads.tck)}(tck), .{name(pads.tms)}(tms),
+    .{name(pads.tdi)}(tdi), .{name(pads.trst_n)}(trst_n),
+    .{name(pads.tdo)}(tdo), .{name(pads.tdo_oe)}(tdo_oe)
+  );
+  task step(input mode, input data);
+    begin
+      tms = mode; tdi = data;
+      #5 tck = 1;
+      #5 tck = 0;
+      #1;
+    end
+  endtask
+  task instruction(input [4:0] opcode);
+    reg [4:0] previous_ir;
+    integer bit_index;
+    begin
+      previous_ir = dut.{name(tap.active_ir)};
+      step(1, 0); step(1, 0); step(0, 0); step(0, 0);
+      if (tdo !== 1'b1) $fatal(1, "Capture-IR bit zero");
+      for (bit_index = 0; bit_index < 5; bit_index = bit_index + 1) begin
+        if (bit_index == 1 && tdo !== 1'b0) $fatal(1, "Capture-IR bit one");
+        step(bit_index == 4, opcode[bit_index]);
+        if (dut.{name(tap.active_ir)} !== previous_ir) $fatal(1, "Early IR commit");
+      end
+      tms = 1;
+      #5 tck = 1;
+      #1;
+      if (dut.{name(tap.active_ir)} !== previous_ir) $fatal(1, "IR committed on rising edge");
+      #4 tck = 0;
+      #1;
+      if (dut.{name(tap.active_ir)} !== opcode) $fatal(1, "Missing falling-edge IR commit");
+      step(0, 0);
+    end
+  endtask
+  task data_register(input integer width, input [31:0] data, output [31:0] result);
+    integer bit_index;
+    begin
+      result = 0;
+      step(1, 0); step(0, 0); step(0, 0);
+      for (bit_index = 0; bit_index < width; bit_index = bit_index + 1) begin
+        if (tdo_oe !== 1'b1) $fatal(1, "Missing shift output enable");
+        result[bit_index] = tdo;
+        step(bit_index == width - 1, data[bit_index]);
+      end
+      step(1, 0); step(0, 0);
+      if (tdo_oe !== 1'b0) $fatal(1, "Output enabled outside shift");
+    end
+  endtask
+  initial begin
+    repeat (4) step(1, 0);
+    trst_n = 1;
+    repeat (6) step(1, 0);
+    if (dut.{name(a.reset)} !== 1 || dut.{name(b.reset)} !== 1)
+      $fatal(1, "Independent endpoint reset not asserted");
+    step(0, 0);
+    if (dut.{name(a.reset)} !== 0 || dut.{name(b.reset)} !== 0)
+      $fatal(1, "Independent endpoint reset not released");
+    data_register(32, 0, value);
+    if (value !== 32'h{DEFAULT_IDCODE:08x}) $fatal(1, "IDCODE mismatch");
+    instruction(5'h0a);
+    data_register(8, 32'h69, value);
+    if (value !== 32'ha5 || dut.{name(a.update_value)} !== 8'h69)
+      $fatal(1, "Endpoint A payload");
+    if (dut.{name(a.captures)} !== 1 || dut.{name(a.shifts)} !== 8 || dut.{name(a.updates)} !== 1)
+      $fatal(1, "Endpoint A strokes");
+    if (dut.{name(b.captures)} !== 0 || dut.{name(b.shifts)} !== 0 || dut.{name(b.updates)} !== 0)
+      $fatal(1, "Endpoint B changed during A scan");
+    instruction(5'h0b);
+    data_register(8, 32'h96, value);
+    if (value !== 32'h3c || dut.{name(b.update_value)} !== 8'h96)
+      $fatal(1, "Endpoint B payload");
+    if (dut.{name(b.captures)} !== 1 || dut.{name(b.shifts)} !== 8 || dut.{name(b.updates)} !== 1)
+      $fatal(1, "Endpoint B strokes");
+    if (dut.{name(a.captures)} !== 1 || dut.{name(a.shifts)} !== 8 || dut.{name(a.updates)} !== 1)
+      $fatal(1, "Endpoint A changed during B scan");
+    instruction(5'h1f);
+    data_register(2, 1, value);
+    if (value !== 2) $fatal(1, "BYPASS mismatch");
+    step(1, 0); step(0, 0); step(0, 0);
+    repeat (5) step(1, 0);
+    if (dut.{name(a.reset)} !== 1 || dut.{name(b.reset)} !== 1)
+      $fatal(1, "Five-TMS recovery");
+    step(0, 0);
+    step(1, 0); step(0, 0); step(0, 0);
+    if (tdo_oe !== 1) $fatal(1, "No active shift before TRST");
+    trst_n = 0;
+    #1;
+    if (tdo !== 0 || tdo_oe !== 0) $fatal(1, "Stopped-clock TRST pad safety");
+    repeat (4) step(1, 0);
+    trst_n = 1;
+    repeat (6) step(1, 0);
+    step(0, 0);
+    data_register(32, 0, value);
+    if (value !== 32'h{DEFAULT_IDCODE:08x}) $fatal(1, "IDCODE after TRST");
+    $display("TAP_RAW_PASS");
+    $finish;
+  end
+  initial begin
+    #20000;
+    $fatal(1, "TAP simulated-time timeout");
+  end
+endmodule
+""")
+    result = subprocess.run(
+        ["iverilog", "-g2012", "-s", "tb", "-o", "tap.vvp", "tb.v", "tap.v"],
+        cwd=tmp_path, text=True, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    result = subprocess.run(
+        ["vvp", "-n", "tap.vvp"], cwd=tmp_path,
+        text=True, capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "TAP_RAW_PASS" in result.stdout
 
 
 def test_trst_is_required_for_the_first_asic_tap_version():

@@ -10,12 +10,16 @@ signoff checks.
 
 import os
 import sys
+from functools import reduce
+from operator import or_
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from migen import Cat, ClockDomain, Constant, If, Mux, Signal
+from migen.fhdl.decorators import ClockDomainsRenamer
 from migen.genlib.resetsync import AsyncResetSynchronizer
+from migen.fhdl.bitcontainer import log2_int
 from litex import get_data_mod
 from litex.build.generic_platform import Pins, Subsignal
 from litex.soc.integration.soc import SoCCore, SoCRegion
@@ -36,6 +40,9 @@ from litex_tapeout.ip.asic_dft import (
     TestStatusCSR,
 )
 from litex_tapeout.ip.test_access import TestControlCDC, TestStatusCDC
+from litex_tapeout.ip.clocking import (
+    ActivityHold, IntegratedClockGate,
+    blackbox_verilog as clocking_blackbox_verilog)
 from litex_tapeout.ip.ihp_sram import WishboneSRAM, blackbox_verilog
 from litex_tapeout.ip.mbist import MbistCSR
 
@@ -89,7 +96,47 @@ class VexRiscvSoC(SoCCore):
             # that has no edge to sample it; the synchroniser asserts rst
             # asynchronously and releases it on two edges of the test clock.
             self.specials += AsyncResetSynchronizer(self.cd_bist, rst)
+        # ---- clock gating ---------------------------------------------------
+        # The console UART and the whole DFT/test-access logic are idle in
+        # functional mode, so both move to a gated system clock.  The gate is a
+        # real sg13cmos5l_slgcp_1 cell: SCE is the scan/test bypass, so scan
+        # shift, capture and every test mode keep the ungated clock and the
+        # gated flops stay on the scan chain; GATE is forced open while the
+        # reset pad is asserted, because a gated domain cannot release a
+        # synchronous reset without a clock edge.
+        self.clock_gate_test_enable = Signal(name="clock_gate_test_enable")
+        self.comb += self.clock_gate_test_enable.eq(
+            test_mode if test_mode is not None else Constant(0))
+        self.dft_activity = Signal(name="dft_activity")
+        self.uart_activity = Signal(name="uart_activity")
+        self.dft_csr_activity = Signal(name="dft_csr_activity")
+        self.uart_csr_activity = Signal(name="uart_csr_activity")
+        self.dft_gate_enable = Signal(name="dft_gate_enable")
+        self.uart_gate_enable = Signal(name="uart_gate_enable")
+        self.clock_domains.cd_dft = ClockDomain("dft")
+        self.clock_domains.cd_uart = ClockDomain("uart")
+        for cd in (self.cd_dft, self.cd_uart):
+            self.comb += cd.rst.eq(rst)
+        self.submodules.dft_activity_hold = ActivityHold()
+        self.submodules.uart_activity_hold = ActivityHold()
+        self.comb += [
+            self.dft_activity_hold.activity.eq(self.dft_activity),
+            self.uart_activity_hold.activity.eq(self.uart_activity),
+            self.dft_gate_enable.eq(self.dft_activity_hold.active | rst),
+            self.uart_gate_enable.eq(self.uart_activity_hold.active | rst),
+        ]
+        self.submodules.icg_dft = IntegratedClockGate(
+            self.cd_sys, self.cd_dft, self.dft_gate_enable,
+            self.clock_gate_test_enable, name="icg_dft")
+        self.submodules.icg_uart = IntegratedClockGate(
+            self.cd_sys, self.cd_uart, self.uart_gate_enable,
+            self.clock_gate_test_enable, name="icg_uart")
+        #: CSR banks whose registers live on a gated clock.  A write to one of
+        #: them has to open its gate in the same cycle or the write is lost.
+        self.gated_csr_banks = {"uart", "mbist_rom", "mbist_ram", "test_status"}
+        # IBus can hold CYC across classic transfers; arbitrate at completion.
         SoCCore.__init__(self, platform, int(50e6),
+            bus_interconnect="shared", bus_arbiter="transaction",
             cpu_type="vexriscv", cpu_variant=VARIANT,
             integrated_rom_size=0, integrated_sram_size=0,
             uart_name="serial", uart_baudrate=115200,
@@ -535,6 +582,91 @@ class VexRiscvSoC(SoCCore):
             self.uart.rx_fifo.fifo.fifo.replace.eq(0),
         ]
 
+        # ---- clock gate activity --------------------------------------------
+        # A gated block cannot observe an event it is not clocked for, so every
+        # event that can change its state has to appear here.  The hold
+        # counters then keep the gate open long enough for a serial frame to
+        # finish after the last observed event.
+        serial_pads = None
+        for resource, obj in self.platform.constraint_manager.matched:
+            if resource[0] == "serial":
+                serial_pads = obj
+        if serial_pads is None:
+            raise RuntimeError(
+                "the UART clock gate needs the serial pads to wake on RX")
+        self.uart_rx_meta = Signal(name="uart_rx_meta")
+        self.uart_rx_sync = Signal(name="uart_rx_sync")
+        for signal in (self.uart_rx_meta, self.uart_rx_sync):
+            signal.attr.add("async_reg")
+            signal.attr.add("keep")
+        self.sync += [
+            self.uart_rx_meta.eq(serial_pads.rx),
+            self.uart_rx_sync.eq(self.uart_rx_meta),
+        ]
+        # The gated PHY has its own synchroniser on the same pad; this one only
+        # has to notice the start bit a few cycles before the PHY's phase
+        # accumulator reaches its first sample point.
+        self.comb += self.uart_activity.eq(
+            ~self.uart_rx_sync
+            | self.uart.source.valid
+            | self.uart_csr_activity)
+
+        dft_terms = [self.dft_csr_activity]
+        if with_dft:
+            dft_terms.append(self.jtag_request.test_mode)
+        if getattr(self, "jtag_tap", None) is not None:
+            # JTAGBone runs in functional mode too, so the bone cannot be
+            # gated on test mode alone: any TCK edge opens the gate.
+            self.tck_meta = Signal(name="tck_meta")
+            self.tck_sync = Signal(name="tck_sync")
+            self.tck_prev = Signal(name="tck_prev")
+            for signal in (self.tck_meta, self.tck_sync):
+                signal.attr.add("async_reg")
+            self.sync += [
+                self.tck_meta.eq(self.jtag_tap.tck),
+                self.tck_sync.eq(self.tck_meta),
+                self.tck_prev.eq(self.tck_sync),
+            ]
+            dft_terms.append(self.tck_sync ^ self.tck_prev)
+        if with_mbist:
+            dft_terms += [self.mbist_rom.run_active, self.mbist_ram.run_active]
+            if mbist_start is not None:
+                dft_terms.append(mbist_start_sync)
+        self.comb += self.dft_activity.eq(reduce(or_, dft_terms))
+
+        # ---- move the gated blocks onto their gated clock -------------------
+        for name in ("dft", "test_mode", "loader_uart", "test_status",
+                     "mbist_rom", "mbist_ram", "jtagbone"):
+            module = getattr(self, name, None)
+            if module is not None:
+                ClockDomainsRenamer("dft")(module)
+        ClockDomainsRenamer("uart")(self.uart)
+
+    def _finalize_csr(self):
+        super()._finalize_csr()
+        # Mirror the bank's own address decode: a CSR access to a gated bank
+        # has to open that block's clock gate in the same cycle, otherwise the
+        # write strobe arrives while the register has no clock.
+        paging_bits = log2_int(self.csr.paging // 4)
+        uart_sel = Constant(0)
+        dft_terms = []
+        for name, _csrs, mapaddr, rmap in self.csr_bankarray.banks:
+            if name not in self.gated_csr_banks:
+                continue
+            bus = rmap.bus
+            sel = Signal(name=f"csr_gate_{name}")
+            self.comb += sel.eq(
+                (bus.adr[paging_bits:] == mapaddr) & (bus.re | bus.we))
+            if name == "uart":
+                uart_sel = sel
+            else:
+                dft_terms.append(sel)
+        self.comb += [
+            self.uart_csr_activity.eq(uart_sel),
+            self.dft_csr_activity.eq(
+                reduce(or_, dft_terms) if dft_terms else Constant(0)),
+        ]
+
     def _finalize_bus(self):
         # Wishbone2CSR does not drive ERR; the CSR bridge is created during
         # finalization, so tie it here rather than before SoCCore.__init__.
@@ -725,9 +857,14 @@ def main():
     platform.build(soc, build_dir=str(build_dir), build_name="vexriscv", run=False)
     cpu_file = _prepare_cpu(build_dir)
     (build_dir / "sram_bb.v").write_text(blackbox_verilog(), encoding="utf-8")
+    # The SoC instantiates real sg13cmos5l cells (clock gate, TCK inverter),
+    # so a flow that reads the RTL without the cell library needs stubs.
+    (build_dir / "cells_bb.v").write_text(clocking_blackbox_verilog(),
+                                          encoding="utf-8")
     print(f"generated {build_dir / 'vexriscv.v'}")
     print(f"generated {cpu_file}")
     print(f"generated {build_dir / 'sram_bb.v'}")
+    print(f"generated {build_dir / 'cells_bb.v'}")
     if with_mbist:
         print(f"generated {_write_mbist_summary(soc, build_dir)}")
 

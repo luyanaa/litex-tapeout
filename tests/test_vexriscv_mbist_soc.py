@@ -263,7 +263,7 @@ class VexRiscvMbistSoCTest(unittest.TestCase):
         # keyword there, and an unknown flag aborts ``read_sdc`` and the whole
         # PnR run rather than being ignored.  ``-ignore_clock_latency`` is
         # OpenSTA's data-path-only form.
-        self.assertIn("set_max_delay -ignore_clock_latency 2.000 "
+        self.assertIn("set_max_delay -ignore_clock_latency 2.500 "
                       "-from [get_clocks {sys}] -to [get_clocks {bist}]", sdc)
         # The result snapshot is quasi-static: it is copied after run_done has
         # crossed the 2-FF synchroniser, so the bus has a whole sys period.
@@ -286,6 +286,7 @@ class VexRiscvMbistSoCTest(unittest.TestCase):
             [
                 "yosys", "-p",
                 "read_verilog -sv sram_bb.v; "
+                "read_verilog -sv cells_bb.v; "
                 "read_verilog VexRiscv_Min.v; "
                 "read_verilog -sv vexriscv.v; "
                 "synth -top vexriscv; stat",

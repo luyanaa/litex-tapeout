@@ -47,12 +47,19 @@ class VexRiscvSoCTest(unittest.TestCase):
         self.assertIn("(* blackbox *)", blackbox)
         self.assertIn("module RM_IHPSG13_1P_1024x32_c2_bm_bist", blackbox)
         self.assertIn("output wire [31:0] A_DOUT", blackbox)
+        # The SoC gated its UART and DFT domains onto a real library cell, so
+        # the build has to emit a stub for a flow without the cell library.
+        cells = (self.build_dir / "cells_bb.v").read_text(encoding="utf-8")
+        self.assertIn("(* blackbox *)", cells)
+        self.assertIn("module sg13cmos5l_slgcp_1 (", cells)
+        self.assertIn("output wire GCLK", cells)
 
     def test_yosys_maps_the_soc_and_keeps_both_macros(self):
         result = subprocess.run(
             [
                 "yosys", "-p",
                 "read_verilog -sv sram_bb.v; "
+                "read_verilog -sv cells_bb.v; "
                 "read_verilog VexRiscv_Min.v; "
                 "read_verilog -sv vexriscv.v; "
                 "synth -top vexriscv; stat",
