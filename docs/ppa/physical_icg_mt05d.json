@@ -1,0 +1,197 @@
+{
+  "inputs": {
+    "odb": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-mt05d/22-odb-cellfrequencytables/vexriscv.odb",
+    "nl": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-mt05d/20-openroad-fillinsertion/vexriscv.nl.v",
+    "sdc": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-mt05d/20-openroad-fillinsertion/vexriscv.sdc",
+    "spef": {
+      "nom_*": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-mt05d/23-openroad-rcx/nom/vexriscv.nom.spef"
+    },
+    "state": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-mt05d/24-openroad-stapostpnr/state_out.json",
+    "files": [
+      {
+        "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-mt05d/24-openroad-stapostpnr/state_out.json",
+        "bytes": 13115,
+        "sha256": "2c2c42012ee0ac09d2b31f329b499ace558fca6a3537b1fa49cf5b00e66669f9"
+      },
+      {
+        "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-mt05d/22-odb-cellfrequencytables/vexriscv.odb",
+        "bytes": 51792678,
+        "sha256": "b634e24c7922c7604834db82663e524fb5478e1edeba5d52a27a0bf5e68aeed4"
+      },
+      {
+        "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-mt05d/20-openroad-fillinsertion/vexriscv.nl.v",
+        "bytes": 5955120,
+        "sha256": "23d418404e69772dd37d42b8e34a49bbf568d7556dea70e5ffeed10e112da469"
+      },
+      {
+        "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-mt05d/20-openroad-fillinsertion/vexriscv.sdc",
+        "bytes": 16587,
+        "sha256": "a0dace86aca4fa65f2f8b40046bcd3def7cc2b04acfe676fd5b7b5b153189e56"
+      },
+      {
+        "path": "/home/yanlu/.ciel/ciel/ihp-sg13/versions/89d42ee6d2fd9b50b86a1aada6fee6673c3e6008/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_typ_1p20V_25C.lib",
+        "bytes": 1720579,
+        "sha256": "34163f3e7de9f854afac57332ba06f1739b78e7ac35660a8a5ddd39c570124ad"
+      },
+      {
+        "path": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/icg-route-mt05d/23-openroad-rcx/nom/vexriscv.nom.spef",
+        "bytes": 30121235,
+        "sha256": "5d85399b1db7e88eccb78f5fd326ca1629604f8bf8f5f762eb28124696ee2739"
+      }
+    ]
+  },
+  "stage": "post_route_fresh_extraction",
+  "method": "OpenDB master width times height; same named-net/cone attribution as the post-fix baseline, with the sg13cmos5l_slgcp_1 clock-gate cells counted as clock_tree. Shared and unattributed remain explicit; not a complete RTL-hierarchy area decomposition.",
+  "die_area_um2": 1430000.0,
+  "core_area_um2": 1378167.4368,
+  "active_including_macros_area_um2": 767691.455999998,
+  "groups": {
+    "antenna": {
+      "instances": 35,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 190.51199999999992,
+      "ff_area_um2": 0.0
+    },
+    "boot_sram_macro": {
+      "instances": 1,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 140182.6944,
+      "ff_area_um2": 0.0
+    },
+    "clock_reset": {
+      "instances": 10,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 61.689599999999984,
+      "ff_area_um2": 0.0
+    },
+    "clock_tree": {
+      "instances": 492,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 14134.176000000016,
+      "ff_area_um2": 0.0
+    },
+    "cpu_other": {
+      "instances": 4456,
+      "ff": 814,
+      "scan_ff": 814,
+      "area_um2": 87945.78239999992,
+      "ff_area_um2": 51692.25600000055
+    },
+    "cpu_rf": {
+      "instances": 5841,
+      "ff": 1088,
+      "scan_ff": 1088,
+      "area_um2": 124957.7279999956,
+      "ff_area_um2": 69092.35200000077
+    },
+    "csr": {
+      "instances": 560,
+      "ff": 159,
+      "scan_ff": 159,
+      "area_um2": 13709.606400000093,
+      "ff_area_um2": 10097.136000000015
+    },
+    "interconnect": {
+      "instances": 267,
+      "ff": 59,
+      "scan_ff": 59,
+      "area_um2": 5708.102399999989,
+      "ff_area_um2": 3746.7359999999962
+    },
+    "jtag": {
+      "instances": 2461,
+      "ff": 561,
+      "scan_ff": 237,
+      "area_um2": 48373.71839999961,
+      "ff_area_um2": 30922.819199999893
+    },
+    "loader": {
+      "instances": 1352,
+      "ff": 278,
+      "scan_ff": 274,
+      "area_um2": 27112.579200000368,
+      "ff_area_um2": 17596.051200000104
+    },
+    "main_sram_macro": {
+      "instances": 1,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 140182.6944,
+      "ff_area_um2": 0.0
+    },
+    "mbist": {
+      "instances": 1986,
+      "ff": 409,
+      "scan_ff": 182,
+      "area_um2": 37073.6351999995,
+      "ff_area_um2": 22681.8143999999
+    },
+    "physical_only": {
+      "instances": 61843,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 575480.5055997641,
+      "ff_area_um2": 0.0
+    },
+    "shared": {
+      "instances": 1638,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 15520.37760000042,
+      "ff_area_um2": 0.0
+    },
+    "sram_bridge": {
+      "instances": 77,
+      "ff": 5,
+      "scan_ff": 5,
+      "area_um2": 881.7984000000006,
+      "ff_area_um2": 317.52
+    },
+    "sram_collar": {
+      "instances": 570,
+      "ff": 115,
+      "scan_ff": 115,
+      "area_um2": 11564.98560000012,
+      "ff_area_um2": 7302.959999999991
+    },
+    "test_control": {
+      "instances": 188,
+      "ff": 35,
+      "scan_ff": 31,
+      "area_um2": 3579.8111999999946,
+      "ff_area_um2": 2164.579199999999
+    },
+    "tie_cells": {
+      "instances": 4215,
+      "ff": 0,
+      "scan_ff": 0,
+      "area_um2": 30590.784000002448,
+      "ff_area_um2": 0.0
+    },
+    "timer": {
+      "instances": 854,
+      "ff": 168,
+      "scan_ff": 168,
+      "area_um2": 16478.380800000174,
+      "ff_area_um2": 10668.672000000022
+    },
+    "uart": {
+      "instances": 1940,
+      "ff": 406,
+      "scan_ff": 406,
+      "area_um2": 39983.93279999987,
+      "ff_area_um2": 25786.252800000213
+    },
+    "unattributed": {
+      "instances": 966,
+      "ff": 24,
+      "scan_ff": 14,
+      "area_um2": 9458.467199999935,
+      "ff_area_um2": 1378.9440000000002
+    }
+  }
+}

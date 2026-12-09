@@ -1,0 +1,153 @@
+{
+  "baseline": {
+    "chain": {
+      "stdcell_instances": 25850,
+      "stdcell_area_um2": 737255,
+      "sequential_cells": 4089
+    },
+    "route": {
+      "stdcell_instances": 27708,
+      "stdcell_area_um2": 482777,
+      "die_area_um2": 1430000,
+      "utilization_pct": 33.76,
+      "drc_errors": 0,
+      "wirelength_um": 1475370,
+      "antenna_violating_nets": 0,
+      "max_slew_violations": {
+        "nom_fast_1p32V_m40C": 46,
+        "nom_slow_1p08V_125C": 2103,
+        "nom_typ_1p20V_25C": 101
+      },
+      "max_cap_violations": 22,
+      "max_fanout_violations": 326
+    },
+    "timing_worst_setup_by_group": {
+      "nom_fast_1p32V_m40C": {
+        "asynchronous": 19.036,
+        "bist": 37.016,
+        "path delay": 1.568,
+        "sys": 13.457,
+        "tck": 19.354
+      },
+      "nom_typ_1p20V_25C": {
+        "asynchronous": 18.505,
+        "bist": 35.434,
+        "path delay": 1.077,
+        "sys": 9.952,
+        "tck": 19.003
+      },
+      "nom_slow_1p08V_125C": {
+        "asynchronous": 17.568,
+        "bist": 32.695,
+        "path delay": 0.248,
+        "sys": 3.822,
+        "tck": 18.435
+      }
+    },
+    "metrics": {
+      "nom_fast_1p32V_m40C": {
+        "timing__setup__ws": 1.568,
+        "timing__setup__tns": 0,
+        "timing__setup_vio__count": 0,
+        "timing__hold__ws": -0.148,
+        "timing__hold__tns": -0.404,
+        "timing__hold_vio__count": 3
+      },
+      "nom_typ_1p20V_25C": {
+        "timing__setup__ws": 1.077,
+        "timing__setup__tns": 0,
+        "timing__setup_vio__count": 0,
+        "timing__hold__ws": -0.078,
+        "timing__hold__tns": -0.18,
+        "timing__hold_vio__count": 3
+      },
+      "nom_slow_1p08V_125C": {
+        "timing__setup__ws": 0.248,
+        "timing__setup__tns": 0,
+        "timing__setup_vio__count": 0,
+        "timing__hold__ws": 0.07,
+        "timing__hold__tns": 0,
+        "timing__hold_vio__count": 0
+      }
+    }
+  },
+  "icg": {
+    "chain": {
+      "stdcell_instances": 26087,
+      "stdcell_area_um2": 740401,
+      "sequential_cells": 4121
+    },
+    "route": {
+      "stdcell_instances": 27908,
+      "stdcell_area_um2": 487326,
+      "die_area_um2": 1430000,
+      "utilization_pct": 34.08,
+      "drc_errors": 0,
+      "wirelength_um": 1459141,
+      "antenna_violating_nets": 0,
+      "max_slew_violations": {
+        "nom_fast_1p32V_m40C": 85,
+        "nom_slow_1p08V_125C": 2339,
+        "nom_typ_1p20V_25C": 162
+      },
+      "max_cap_violations": 26,
+      "max_fanout_violations": 307
+    },
+    "timing_worst_setup_by_group": {
+      "nom_fast_1p32V_m40C": {
+        "asynchronous": 19.449,
+        "bist": 37.478,
+        "path delay": 1.547,
+        "sys": 10.282,
+        "tck": 19.227
+      },
+      "nom_typ_1p20V_25C": {
+        "asynchronous": 19.125,
+        "bist": 36.122,
+        "path delay": 1.02,
+        "sys": 7.607,
+        "tck": 18.864
+      },
+      "nom_slow_1p08V_125C": {
+        "asynchronous": 18.543,
+        "bist": 33.793,
+        "path delay": 0.156,
+        "sys": 0.047,
+        "tck": 18.229
+      }
+    },
+    "metrics": {
+      "nom_fast_1p32V_m40C": {
+        "timing__setup__ws": 1.547,
+        "timing__setup__tns": 0,
+        "timing__setup_vio__count": 0,
+        "timing__hold__ws": 0.125,
+        "timing__hold__tns": 0,
+        "timing__hold_vio__count": 0
+      },
+      "nom_typ_1p20V_25C": {
+        "timing__setup__ws": 1.02,
+        "timing__setup__tns": 0,
+        "timing__setup_vio__count": 0,
+        "timing__hold__ws": 0.19,
+        "timing__hold__tns": 0,
+        "timing__hold_vio__count": 0
+      },
+      "nom_slow_1p08V_125C": {
+        "timing__setup__ws": 0.047,
+        "timing__setup__tns": 0,
+        "timing__setup_vio__count": 0,
+        "timing__hold__ws": 0.298,
+        "timing__hold__tns": 0,
+        "timing__hold_vio__count": 0
+      }
+    }
+  },
+  "delta": {
+    "route_stdcell_area_pct": 0.942,
+    "route_stdcell_area_um2": 4549,
+    "route_stdcell_instances": 200,
+    "wirelength_pct": -1.1
+  },
+  "method": "Baseline and ICG RTL implemented with the same flow, floorplan (1300 x 1100 um), global-routing overrides, 0.5 ns design-wide transition limit and post-GRT design repair. Standard-cell library sg13cmos5l, three corners, post-route RCX STA."
+}

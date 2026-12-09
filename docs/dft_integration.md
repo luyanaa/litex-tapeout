@@ -2764,11 +2764,16 @@ OpenSTA **2.7.0**、`klayout`、`magic`、`netgen` 和 `librelane` **v3.0.17**
   package、pad LVS）没有经过验证。
 * 独立 scan clock 路径已删除（ATE 直接驱动 `sys_clk`），因此 `sg13cmos5l_slgcp_1`
   的 `dont_touch` 保留和 clock mux 切换不再是首版阻塞项。
-* ICG 电源修订（§23.4）已插入并在 DFT/sim 上验证，但**尚未时序闭合**：
-  post-route 慢角 setup −4.678 ns（86 条违例全部从同一个 `grant[2]` 扇出锥出发），
-  hold 上 `jtag_tck → sys` 的 TCK 唤醒同步器没有 SDC 例外。数字见
-  `docs/ppa_progress.md`。此外 event/SCE 的时钟门控检查仍未显式约束：本 flow 依靠
-  Liberty 的 `clock_gating_integrated_cell` 语义，未额外写 `set_clock_gating_check`。
+* ICG 电源修订（§23.4）已插入并在 DFT/sim 上验证，**时序已闭合**（round 3：
+  三角 setup +1.547 / +1.020 / +0.047、hold +0.125 / +0.190 / +0.298，TNS 全 0，
+  DRC 0，全链 shift 3 552 cell / 0 mismatch）。闭合靠两条流程修复而不是改 RTL：
+  design-wide `set_max_transition 0.500` 写进生成的 SDC（Liberty 把
+  `max_transition` 写成自己 delay 表的最后一个 index，等于不设限），以及打开
+  post-GRT design repair。TCK 唤醒同步器的 hold 例外写成 clock-pair
+  `set_false_path -hold`（mapped 之后仍成立的最窄形式）。数字与三轮过程见
+  `docs/ppa_progress.md` §4.4/§4.5。此外 event/SCE 的时钟门控检查仍未显式约束：
+  本 flow 依靠 Liberty 的 `clock_gating_integrated_cell` 语义，未额外写
+  `set_clock_gating_check`。
 * 真实 TDI/TMS 端到端 TAP fixture 仍缺；status epoch 的 "TRST 后强制重发" 仍缺
   时钟停止 / 任意相位 / 任意事务阶段独立 reset 的测试。
 * session owner 与 operation owner 的分离仍未建模（现在靠 `request.mode` 变化

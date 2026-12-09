@@ -1,8 +1,9 @@
 # PPA 优化进度：post-fix 基线 + ICG 时钟门控对比
 
-日期：2026-12-09
+日期：2026-12-09（round 1）／2026-12-10（round 2、3 与同 QoR 基线重跑）
 范围：`ec05e2d` 的 post-fix RTL（shared bus + transaction arbiter）与新 ICG 电源修订，
 同一 1300 × 1100 µm 版图、同一工艺角、同一组全局布线 override。
+round 2/3 只改约束与流程开关（§4.4），没有改 RTL 结构。
 **这不是签核报告**：没有封装/板级负载模型、没有 SDF 毛刺功耗、没有硅验证、没有
 完整多模式 STA。
 
@@ -15,17 +16,30 @@
 |---|---|---|---|---|
 | post-fix 基线（shared bus + transaction arbiter） | 1.430 mm² die，stdcell 0.4705 mm² | fast/typ 正，slow −0.352 ns（1 条 MBIST max-delay 路径） | 11.72–12.35 mW（ROI） | 已量化，作为对比基线 |
 | sparse / local-return 互连 | +1.47 % / +0.54 % | cell-only 诊断明显更差 | 未测 | **否决**，保留 shared bus |
-| ICG 时钟门控（`dft` + `uart` 域） | +0.70 %（active incl. macros），stdcell +1.11 % | **慢角 setup −4.678 ns（86 条）**，hold 1 条 TCK 同步器违例 | **−25.9 … −26.3 %**（门控域 idle） | 功能/DFT/功耗已验证，**时序未闭合** |
+| ICG 时钟门控（`dft` + `uart` 域），round 1 | +0.70 %（active incl. macros），stdcell +1.11 % | **慢角 setup −4.678 ns（86 条）**，hold 1 条 TCK 同步器违例 | **−25.9 … −26.3 %**（门控域 idle） | 功能/DFT/功耗已验证，时序未闭合 |
+| ICG + QoR 修复，round 3 | 同 QoR 基线 +0.94 %（+4 549 µm² / +200 cell），wirelength −1.1 % | **三角收敛**：setup +1.547 / +1.020 / **+0.047**，hold +0.125 / +0.190 / +0.298，TNS 全 0 | 待同 QoR 重测（round 1 为 −26 %） | **时序可闭合**，建议采纳，功耗需按新网表复测 |
 
-一句话：基线可用；两个面积/互连想法里 sparse 被判负；ICG 方向功能正确、面积代价
-`<1 %`、门控域 idle 时功能功耗降约 26 %，但**当前实现没通过慢角时序**——86 条 setup
-违例全部来自同一个 `grant[2]` 扇出锥，另有一条未约束的 TCK→sys 采样路径。时序修复
-之前这一版不能替代基线。
+一句话：sparse 互连被判负；ICG 方向的功能/DFT 早已验证，真正的阻塞点是 QoR 约束缺失
+而不是门控逻辑本身——把 design-wide transition 限值放进 SDC 并打开 post-GRT design
+repair 后，同一套 QoR 下 ICG 与基线都在三个角收敛，ICG 付 +0.94 % 面积换来门控域
+idle 时约 −26 % 的功能功耗（round 1 实测，网表已变，需复测），并且 wirelength 反而
+少 1.1 %。
+
+### 1.1 三轮实现对照（同一 floorplan、同一组 GRT override）
+
+| 轮次 | 约束/流程差异 | 慢角 setup WS | 慢角 setup 违例 | hold 最差 | stdcell 面积 |
+|---|---|---:|---:|---:|---:|
+| round 1 | 无 transition 限值（Liberty 2.5074 ns），无 post-GRT repair | −4.678 | 86 | −0.648 | 475 719 µm² |
+| round 2 | SDC `set_max_transition 0.500` | −2.597 | 3 | −0.024 | 487 021 µm² |
+| round 3 | round 2 + `RUN_POST_GRT_DESIGN_REPAIR=true` + TCK hold 例外 | **+0.047** | **0** | +0.298 | 487 326 µm² |
+| 基线（同 round 3 QoR） | 同上，无 ICG | +0.248 | 0 | −0.148 | 482 777 µm² |
 
 ## 2. post-fix 基线
 
 物理视图：`rtl/runs/postfix-route-grt020-allow`（fresh routing + fresh RCX），
 完整记录见 `docs/ppa/ppa_baseline_report.md` 与 `docs/ppa/{physical,timing}.json`。
+本节数字是**旧约束**下的冻结基线（没有 design-wide transition 限值、没有 post-GRT
+repair）；同 QoR 重跑的基线在 §4.5（`rtl/runs/base-route-mt05`，面积 482 777 µm²）。
 
 | 指标 | 值 |
 |---|---|
@@ -89,6 +103,8 @@ CYC-held arbiter，只改可达性和返回数据局部化）：
 
 ### 4.3 时序（post-route，fresh RCX）
 
+round 1（无 transition 限值、无 post-GRT repair）：
+
 | 角 | Setup WS 基线 → ICG | Setup 违例 | Hold WS 基线 → ICG | Hold 违例 |
 |---|---:|---:|---:|---:|
 | nom_fast_1p32V_m40C | +1.350 → **+1.513** | 0 → 0 | +0.048 → −0.320 | 0 → 1 |
@@ -105,9 +121,72 @@ CYC-held arbiter，只改可达性和返回数据局部化）：
   1 条的 `jtag_tck → _35588_/D`（TCK 唤醒同步器把 TCK 当数据采进 sys 域，SDC 没有
   对应例外），不是门控时钟本身的 skew 问题。
 
-结论：ICG 本身的代价是面积 `<1 %`，不是慢角失败的直接原因；慢角失败来自被 ICG
-新增 CSR 解码/活动逻辑加深的同一条 `grant` 扇出锥，以及一条未约束的 TCK 采样路径。
-两者都需要一轮 QoR/约束修复，见 §8。
+结论（round 1 当时）：ICG 本身的代价是面积 `<1 %`，不是慢角失败的直接原因；慢角失败
+来自被 ICG 新增 CSR 解码/活动逻辑加深的同一条 `grant` 扇出锥，以及一条未约束的 TCK
+采样路径。两者都需要一轮 QoR/约束修复。三轮修复后的结果见 §4.4，最终对照见 §4.5。
+
+### 4.4 QoR 修复：三轮才闭合（round 2 / 3）
+
+这一节记录的是**流程质量问题**，不是门控逻辑问题。三个根因依次暴露：
+
+**(1) design-wide transition 限值从未生效。**
+`MAX_TRANSITION_CONSTRAINT` 在 LibreLane 里只被写进它的 fallback SDC；本设计自带
+`PNR_SDC_FILE`/`SIGNOFF_SDC_FILE`，`_SDC_IN = PNR_SDC_FILE or FALLBACK_SDC` 只会
+读设计自己的文件，于是该变量**完全空转**（run 的 `config.json` 里是 0.5，STA 里没有
+任何 `set_max_transition`）。此时 resizer 只能按 Liberty 的 `max_transition` 工作，
+而 sg13cmos5l 把它写成自己 delay 表的**最后一个 index（2.5074 ns）**——等于不设限。
+后果不是"少修几条"，而是拓扑变了：`grant[2]` 这种跨 die 的高扇出控制网被 repair
+拉成 24 级 `sg13cmos5l_buf_1` 串（慢角每级约 0.46 ns，输出 slew 0.3–2.1 ns），
+`grant[2]` 锥在 20 ns 周期里要 23.2 ns。
+修复：由生成的 SDC 发 `set_max_transition 0.500 [current_design]`
+（`ASICPlatform.add_max_transition_constraint`），设计侧的数值单点在
+`gen_vexriscv_soc.MAX_TRANSITION_NS`，profile config 的
+`MAX_TRANSITION_CONSTRAINT` 由 `tests/test_vexriscv_soc.py` 比对防止漂移。
+0.5 ns = 20 ns 周期的 2.5 %，仍落在 Liberty 0.0186–2.5074 ns 的表内。
+效果：repair design 从"43 条 slew 违例 / 655 buffer 分在 69 个网"变成
+"822 条 / 3 231 buffer 分在 918 个网"（不再堆长链）；慢角 setup 违例 86 → 3。
+
+**(2) 剩下 3 条不在 reg-to-reg，而在宏控制脚。**
+违例全在 `path delay` 组（sys→bist 2.5 ns 预算）：
+`mbist_ram_bist_grant` → `u_ram/A_BIST_WEN|A_BIST_EN|A_BIST_REN`。根因是 post-route
+寄生：一条约 1.5 mm 的控制线带 0.30 pF 负载，宏脚 slew 2.66 ns，而 SRAM liberty 在
+该 slew 下的 setup time 外推到 −2.70 ns——slack 由 slew 主导，不是逻辑级数。
+pre-route 的 `repair_design` 用 placement 估计看不到真实长线，修不掉。
+修复：打开 `RUN_POST_GRT_DESIGN_REPAIR=true`（`DifettoPNR` 继承 `Classic`，该步默认
+关；`run_physical*.py` 已有 `--override` 通道）。效果：慢角 3 → 0，三角全收敛。
+
+**(3) TCK→sys hold 例外不能靠网名闭包。**
+round 1 的 `jtag_tck → tck_meta` 同步器是 2-FF 结构，第一级是**有意的异步采样**，hold
+不是协议要求（MTBF 是第二级的事）。但用 `-through [get_nets {tck_meta_d}]` 之类的
+网名选不中：合成会把 alias wire 并进 launch 网、寄存器输入网被重命名
+（实际路径落在 `_02751_`），例外静默失效。最终写成 clock-pair
+`set_false_path -hold -from [get_clocks {tck}] -to [get_clocks {sys}]`：只豁免 hold，
+setup 与任何 `set_max_delay` 仍然生效，这也是映射后仍成立的最窄形式。
+
+### 4.5 同 QoR 的 ICG 与基线对照（round 3）
+
+两者同一 floorplan、同一组 GRT override、同一 `set_max_transition 0.500`、同样打开
+post-GRT design repair；差异只有 ICG 本身。数据见 `docs/ppa/ppa_comparison_mt05.json`。
+
+| 指标 | 基线 | ICG | 差 |
+|---|---:|---:|---:|
+| stdcell 面积（route） | 482 777 µm² | 487 326 µm² | **+0.94 %**（+4 549 µm²） |
+| stdcell 实例 | 27 708 | 27 908 | +200 |
+| wirelength | 1 475 370 µm | 1 459 141 µm | **−1.10 %** |
+| DRC / 天线违例 | 0 / 0 | 0 / 0 | — |
+| setup WS fast / typ / slow | +1.568 / +1.077 / +0.248 | +1.547 / +1.020 / +0.047 | −0.02 / −0.06 / −0.20 ns |
+| hold WS fast / typ / slow | −0.148 / −0.078 / +0.070 | +0.125 / +0.190 / +0.298 | ICG 更松 |
+| 最差组（slow） | `path delay` +0.248 | `sys` +0.047 | — |
+
+两点必须说清：
+
+- ICG 的真实时序代价在 `sys` 组（arbiter grant → CSR 解码 → bank 写使能）：
+  基线 3.822 ns → ICG 0.047 ns，少了 3.8 ns 余量；这是门控唤醒解码（每 bank 一个
+  地址比较 + `re|we`）挂在同一条高扇出控制锥上的结果，不是面积换来的。
+- 基线在 fast/typ 有 3 条 **hold** 违例（`_36317_`/`_36318_` → `_35284_`/`_35290_`，
+  以及一条到 `SCD` 的扫描路径），ICG 没有。这与门控无关：两轮都没打开 post-GRT 的
+  **timing resizer**（`RUN_POST_GRT_RESIZER_TIMING`），post-CTS 的 hold 修复在真实
+  RCX 下不够。要宣称"同 QoR 双方都干净"，还得把这一步也打开重跑。
 
 ## 5. 功能功耗（routed ODB + 同轮 SPEF，ROI VCD）
 
@@ -158,9 +237,24 @@ python run_physical_icg.py chain
 # 3) repair design → CTS → post-CTS resize → GRT/DRT → fill → RCX → STAPostPNR
 python run_physical_icg.py route --state rtl_icg/runs/icg-chain/39-difetto-chain/state_out.json
 
-# 4) 物理/时序记录
+# 3b) round 3：同一条命令加 tag 与 post-GRT design repair（见 §4.4）
+python run_physical_icg.py chain --tag icg-chain-mt05e
+python run_physical_icg.py route --tag icg-route-mt05d \
+    --state rtl_icg/runs/icg-chain-mt05e/39-difetto-chain/state_out.json \
+    --override RUN_POST_GRT_DESIGN_REPAIR=true
+
+# 3c) 同 QoR 的基线（无 ICG）：同一 recipe，只是设计目录换成 rtl/
+python run_physical.py chain --tag base-chain-mt05
+python run_physical.py route_mt05 --tag base-route-mt05 \
+    --state rtl/runs/base-chain-mt05/39-difetto-chain/state_out.json
+
+# 4) 物理/时序记录（round 3 的 STA 步编号变成 24，因为多了 post-GRT repair 一步）
 python collect_physical_icg.py --state \
     rtl_icg/runs/icg-route-grt020-allow/23-openroad-stapostpnr/state_out.json
+python collect_physical_icg.py --state \
+    rtl_icg/runs/icg-route-mt05d/24-openroad-stapostpnr/state_out.json
+python collect_physical.py --state \
+    rtl/runs/base-route-mt05/24-openroad-stapostpnr/state_out.json
 
 # 5) 全链 scan shift 检查
 python scan_check_icg.py
@@ -178,10 +272,16 @@ python compare_ppa.py        # → ppa_comparison.json / ppa_comparison_report.m
 
 ## 7. 测试状态
 
-全量 `python -m pytest tests -q`：**666 passed, 10 skipped, 2 errors**。
-两个 error 都在 `tests/test_dft_scan_insertion.py` 的 setup：`yosys-config --build`
-在 nix-shell 里链接失败（`/usr/bin/ld: cannot find -ledit`），属环境/工具链问题，
-与本修订无关（单独跑同样失败），不是断言失败。
+全量 `python -m pytest tests -q`（round 3 后）：**668 passed, 10 skipped, 2 errors,
+86 subtests passed**。两个 error 仍在 `tests/test_dft_scan_insertion.py` 的 setup：
+`yosys-config --build` 在 nix-shell 里链接失败（`/usr/bin/ld: cannot find -ledit`），
+属环境/工具链问题，与本修订无关（单独跑同样失败），不是断言失败。
+
+本轮新增的约束有测试兜住：`tests/test_vexriscv_soc.py` 断言生成的 SDC 里有
+`set_max_transition 0.500 [current_design]` 并把它和 profile config 的
+`MAX_TRANSITION_CONSTRAINT` 对比（防住"配置有、SDC 没有"这种空转）；
+`tests/test_vexriscv_dft_soc.py` 断言 TCK 采样例外写成 clock-pair hold-only、
+并且不存在 blanket 的 `set_false_path -from [get_clocks {tck}]`。
 
 本轮修好的 3 个失败项（ICG 引入）：
 
@@ -195,11 +295,20 @@ python compare_ppa.py        # → ppa_comparison.json / ppa_comparison_report.m
 
 ## 8. 未覆盖 / 下一步
 
-1. **慢角收敛**：`grant[2]` 扇出锥需要 QoR 修复（更强的 buffer/size 组合、放松
-   `MAX_FANOUT` 或把 ICG 的 CSR 解码从该锥上挪走），然后再跑一轮 route 验证。
-2. **TCK 采样约束**：`tck_meta/tck_sync/tck_prev` 这条 TCK→sys 采样路径需要
-   scoped `set_false_path`（或 `set_max_delay -datapath_only`），否则每角 1 条 hold
-   违例。
+1. ~~慢角收敛~~：已由 §4.4 的 transition 限值 + post-GRT design repair 闭合
+   （ICG 慢角 setup +0.047、hold +0.298，TNS 全 0）。**剩余**：ICG 的 `sys` 组余量
+   只有 47 ps，任何一个新的组合逻辑都会把它推回去；下一步应当把门控唤醒解码从
+   高扇出 grant 锥上挪走（例如在 CSR bank 内部用已有的 `csrbankN_sel` 复用，或把
+   唤醒项做一次寄存），而不是继续压 repair。
+2. ~~TCK 采样约束~~：已改为 clock-pair `set_false_path -hold`（只豁免 hold，
+   见 §4.4(3)）。**剩余**：这条例外是 clock-pair 级而不是 pin 级，理由与限制都写在
+   注释里；如果将来出现第二条 TCK→sys 数据通路，它不再被单独约束，需要重新审视。
+3. **功能功耗要按新网表复测**：§5 的 −26 % 是 round 1 网表（`icg-route-grt020-allow`）
+   的实测；round 3 网表多了约 2 700 个 buffer（transition 修复的代价），动态功耗会
+   上升，净收益需要重跑 `power_chain_icg_fixed.sh` 与基线同一口径后才能引用。
+4. **基线的 hold**：同 QoR 下基线在 fast/typ 各有 3 条 hold 违例（−0.148 /
+   −0.078 ns），ICG 没有。这不是门控问题；两轮都没开 `RUN_POST_GRT_RESIZER_TIMING`。
+   要给出"双方都干净"的对照，需要把该步也打开重跑两侧。
 3. **时钟门控检查**：flow 目前依赖 Liberty 的 `clock_gating_integrated_cell`
    语义，没有显式 `set_clock_gating_check`；门控 enable 的 setup/hold 需要单独确认。
 4. **功耗口径限制**（沿用基线）：零延迟功能库投影，无 SDF/毛刺；四个 CRC kernel
