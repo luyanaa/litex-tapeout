@@ -44,6 +44,12 @@ MAX_FANOUT_CONSTRAINT: 16
 # resizer leaves 1-2 ns slews in place and stacks repeater chains on the shared
 # bus cones.  This chip has not been re-measured with the value yet.
 MAX_TRANSITION_CONSTRAINT: 0.5
+# Same repair steps as flow/ihp130/vexriscv; this wrapper has not been
+# re-measured since they were enabled.
+RUN_POST_GRT_DESIGN_REPAIR: true
+# See flow/ihp130/vexriscv/config.yaml: the timing resizer trades slow-corner
+# setup for fast-corner hold and is off until that is fixed properly.
+RUN_POST_GRT_RESIZER_TIMING: false
 
 # Pad ring
 # PAD_SOUTH/EAST/NORTH/WEST live in pad_ring.yaml, generated from

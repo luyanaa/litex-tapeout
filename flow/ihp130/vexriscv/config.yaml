@@ -21,6 +21,20 @@ MAX_FANOUT_CONSTRAINT: 16
 # before clock gating was added.  0.5 ns is 2.5 % of the 20 ns period and well
 # inside the 0.0186-2.5074 ns table range, so the model stays valid.
 MAX_TRANSITION_CONSTRAINT: 0.5
+# The shared flow leaves both post-global-routing repair steps off, and the
+# measured design needs them: repair design runs on placement-estimated
+# parasitics, so a net that is fine before routing (a 1.5 mm memory control
+# line, 0.30 pF) comes back after routing with a 2.66 ns slew at the macro pin
+# and a SRAM setup time extrapolated to -2.70 ns.  The timing resizer is the
+# only step that can fix hold with real parasitics; without it the fast corner
+# keeps -0.148 ns on three short sys paths while setup looks clean.
+RUN_POST_GRT_DESIGN_REPAIR: true
+# The post-GRT timing resizer is deliberately off.  It fixes hold (fast corner
+# -0.148 -> +0.161 ns on the gated variant) but pays for it with the binding
+# corner: slow setup went +0.047 -> -0.594 ns, because the pass resizes and
+# removes buffers against a 0.05 ns margin at the corner it analyses and adds
+# 234 cells.  Re-enable it only together with a per-corner recipe.
+RUN_POST_GRT_RESIZER_TIMING: false
 VDD_NETS:
   - VDD
 GND_NETS:

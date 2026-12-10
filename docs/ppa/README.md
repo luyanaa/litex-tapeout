@@ -27,6 +27,7 @@
 | `timing_base_mt05.json` / `physical_base_mt05.json` | 同 QoR 基线（`base-route-mt05`）的同一口径记录 |
 | `round2_summary.json` | round 2（只有 transition 限值、没有 post-GRT repair）的三角指标；该轮 ODB 已在授权后删除 |
 | `power_mt05.json` | **同 QoR 网表的四 workload 功能功耗对比**（两个 Liberty 视图、逐组增量）；VCD 迹线用完即删，每 case 只留 activity JSON 与功耗报告 |
+| `timing_resizer_experiment_mt05f.json` | 负结果记录：打开 post-GRT timing resizer 后的三角指标（hold 修好、慢角 setup −0.594 ns），以及否决理由 |
 
 除本目录之外，`/var/tmp/litex_postfix_ppa_GNU7IVNg` 里还有 `ppa_baseline.json`
 （聚合全量逐实例数据）、`functional_power_*.json`（每视图 2.7 MB）与

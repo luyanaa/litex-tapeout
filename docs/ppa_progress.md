@@ -164,6 +164,23 @@ round 1 的 `jtag_tck → tck_meta` 同步器是 2-FF 结构，第一级是**有
 `set_false_path -hold -from [get_clocks {tck}] -to [get_clocks {sys}]`：只豁免 hold，
 setup 与任何 `set_max_delay` 仍然生效，这也是映射后仍成立的最窄形式。
 
+**(4) 两个后续实验的负结果（round 4）。**
+
+*post-GRT timing resizer*（`RUN_POST_GRT_RESIZER_TIMING=true`，hold margin 0.2 ns、
+setup margin 0.05 ns）：hold 确实修好了（fast/typ/slow +0.161/+0.272/+0.448，原来
++0.125/+0.190/+0.298），但**绑定角被打穿**：慢角 setup 从 +0.047 掉到 **−0.594 ns**
+（typ +1.020 → +0.469），cell 数 +234。原因是这一步在它分析的那个角上按 0.05 ns 边距
+重定尺寸并删 buffer，删掉的正是慢角需要的那部分。这个 20 ns 周期里慢角才是约束角，
+所以该步在 profile 里显式关掉（`RUN_POST_GRT_RESIZER_TIMING: false`），理由写在
+`flow/ihp130/vexriscv/config.yaml`。基线侧的 3 条 hold 违例因此仍留作 open item。
+
+*`MAX_FANOUT_CONSTRAINT` 16 → 32*：netlist 统计完全相同（3 874 buffer / 2 993
+`fanout*`，`grant[1]` 主干 3 级、`grant[2]` 4 级），说明 repair 在这条锥上不是被
+fanout 驱动的。顺带纠正 round 1 的一个假设：那 37 个 `buf_1` **不是一条 30 级以上的
+主干**，而是沿这条 16 级逻辑路径分布的 **2–4 级短串**（repair 之后的净表里
+`grant[1]` 主干只有 2–3 级）。也就是说 ICG 的 3.8 ns 代价是"锥上多挂了 7 个
+repeater"，不是"链变长"，旋钮调不回来。
+
 ### 4.5 同 QoR 的 ICG 与基线对照（round 3）
 
 两者同一 floorplan、同一组 GRT override、同一 `set_max_transition 0.500`、同样打开
@@ -322,9 +339,12 @@ python compare_ppa.py        # → ppa_comparison.json / ppa_comparison_report.m
 
 1. ~~慢角收敛~~：已由 §4.4 的 transition 限值 + post-GRT design repair 闭合
    （ICG 慢角 setup +0.047、hold +0.298，TNS 全 0）。**剩余**：ICG 的 `sys` 组余量
-   只有 47 ps，任何一个新的组合逻辑都会把它推回去；下一步应当把门控唤醒解码从
-   高扇出 grant 锥上挪走（例如在 CSR bank 内部用已有的 `csrbankN_sel` 复用，或把
-   唤醒项做一次寄存），而不是继续压 repair。
+   只有 47 ps。§4.4(4) 已排除旋钮路线（fanout 16→32 无变化、timing resizer 亏慢角），
+   所以下一步只能改结构：把 CSR 从机端口寄存一级（`wishbone.Register` 或等价的
+   registered-select），让"grant → CSR 解码 → bank 写使能"这条单周期锥变成两段。
+   代价是每次 CSR 访问多一个总线周期，而四个 CRC workload 的 ROI 里 CSR 访问几乎为
+   零（§5 的 `uart` 分组在 ROI 内只有 0.038 mW），因此对 IPC/功耗影响可忽略；
+   这需要一轮新的链/RTL 验证，不能只看 STA。
 2. ~~TCK 采样约束~~：已改为 clock-pair `set_false_path -hold`（只豁免 hold，
    见 §4.4(3)）。**剩余**：这条例外是 clock-pair 级而不是 pin 级，理由与限制都写在
    注释里；如果将来出现第二条 TCK→sys 数据通路，它不再被单独约束，需要重新审视。
@@ -333,8 +353,11 @@ python compare_ppa.py        # → ppa_comparison.json / ppa_comparison_report.m
    见 §4.5。**剩余**：VCD 迹线（每 case 1.5–3.6 GB）用完即删，只保留每 case 的
    activity JSON 与功耗报告；要重跑必须重新回放。
 4. **基线的 hold**：同 QoR 下基线在 fast/typ 各有 3 条 hold 违例（−0.148 /
-   −0.078 ns），ICG 没有。这不是门控问题；两轮都没开 `RUN_POST_GRT_RESIZER_TIMING`。
-   要给出"双方都干净"的对照，需要把该步也打开重跑两侧。
+   −0.078 ns），ICG 没有。这不是门控问题。§4.4(4) 试过打开
+   `RUN_POST_GRT_RESIZER_TIMING`：hold 修好了，但 ICG 侧慢角 setup 从 +0.047 掉到
+   −0.594，属于亏本交易，已回退。**剩余**：需要一个只在 fast 角做 hold 修复、且不动
+   setup 的配方（例如单独一轮 `repair_timing -hold` 只针对 fast 角，或把 hold 边距
+   加在 post-CTS 那一步而不是 post-GRT）。
 3. **时钟门控检查**：flow 目前依赖 Liberty 的 `clock_gating_integrated_cell`
    语义，没有显式 `set_clock_gating_check`；门控 enable 的 setup/hold 需要单独确认。
 4. **功耗口径限制**（沿用基线）：零延迟功能库投影，无 SDF/毛刺；四个 CRC kernel
