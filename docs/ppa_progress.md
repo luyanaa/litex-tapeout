@@ -18,7 +18,7 @@ round 2/3 只改约束与流程开关（§4.4），没有改 RTL 结构。
 | sparse / local-return 互连 | +1.47 % / +0.54 % | cell-only 诊断明显更差 | 未测 | **否决**，保留 shared bus |
 | ICG 时钟门控（`dft` + `uart` 域），round 1 | +0.70 %（active incl. macros），stdcell +1.11 % | **慢角 setup −4.678 ns（86 条）**，hold 1 条 TCK 同步器违例 | **−25.9 … −26.3 %**（门控域 idle） | 功能/DFT/功耗已验证，时序未闭合 |
 | ICG + QoR 修复，round 3 | 同 QoR 基线 +0.94 %（+4 549 µm² / +200 cell），wirelength −1.1 % | **三角收敛**：setup +1.547 / +1.020 / **+0.047**，hold +0.125 / +0.190 / +0.298，TNS 全 0 | **−26.06 … −26.51 %**（同 QoR 重测，四个 workload） | **建议采纳**：时序闭合、面积 +0.94 %、功能功耗降约 26 % |
-| ICG + 寄存 CSR 桥，round 5 | 同 QoR 基线 +2.03 %（+9 863 µm² / +353 cell），wirelength +0.43 % | setup +1.593 / +1.113 / **+0.311**，hold +0.093 / +0.181 / +0.288，TNS 全 0；`sys` 组 +0.047 → **+1.431** | 未重测 | **采纳**：把唯一一天几十 ps 的临界组换掉，代价 +1.09 % 面积（见 §4.6） |
+| ICG + 寄存 CSR 桥，round 5 | 同 QoR 基线 +2.03 %（+9 863 µm² / +353 cell），wirelength +0.43 % | setup +1.593 / +1.113 / **+0.311**，hold +0.093 / +0.181 / +0.288，TNS 全 0；`sys` 组 +0.047 → **+1.431** | **−25.11 … −25.61 %**（四个 workload 重测；比 round 3 高 1.2–1.3 %） | **采纳**：把唯一一天几十 ps 的临界组换掉，代价 +1.09 % 面积 / +1.2 % 功耗（见 §4.6） |
 
 一句话：sparse 互连被判负；ICG 方向的功能/DFT 早已验证，真正的阻塞点是 QoR 约束缺失
 而不是门控逻辑本身——把 design-wide transition 限值放进 SDC 并打开 post-GRT design
@@ -280,13 +280,17 @@ SPEF，routed VCD → activity → OpenSTA，两个 Liberty 视图）：
 | workload | 视图 | round 3 | round 5 | Δ |
 |---|---|---:|---:|---:|
 | crc16_sram_seed1 | original | 8.6171 mW | 8.7226 mW | **+1.22 %** |
-| crc16_sram_seed2 | original | 8.6113 mW | 8.7168 mW | +1.22 % |
+| crc16_sram_seed2 | original | 8.6113 mW | 8.7168 mW | +1.23 % |
+| crc32_rom_seed1 | original | 8.8084 mW | 8.9224 mW | +1.29 % |
+| crc32_rom_seed2 | original | 8.8140 mW | 8.9278 mW | +1.29 % |
 | crc16_sram_seed1 | measured_ties | 8.9182 mW | 9.0274 mW | +1.22 % |
 | crc16_sram_seed2 | measured_ties | 8.9203 mW | 9.0295 mW | +1.22 % |
+| crc32_rom_seed1 | measured_ties | 9.0747 mW | 9.1919 mW | +1.29 % |
+| crc32_rom_seed2 | measured_ties | 9.0765 mW | 9.1934 mW | +1.29 % |
 
-对基线仍是 **−25.6 %**（crc16_sram_seed2：11.7182 → 8.7168 mW）。+1.22 % 比面积 +1.09 % 略高，
-符合"多出来的 50 个 sys 触发器每个周期都在跳"的预期。**两个 crc32 workload 还没测**（每个
-17–21 min 回放、1.5–3.6 GB VCD），所以这一行在 §1 里仍记为"未重测"。
+对基线仍是 **−25.11 … −25.61 %**（original）/ −25.16 … −25.55 %（measured_ties）。+1.2–1.3 %
+比面积 +1.09 % 略高，符合"多出来的 50 个 sys 触发器每个周期都在跳"的预期；这部分代价与
+§4.5 的 −26 % 收益相比可以接受，但它确实把门控收益压缩了约 1 个百分点。
 
 round 5 的净收益是余量：慢角 setup +0.047 → +0.311，`sys` 组 +0.047 → +1.431，设计不再有
 一天几十 ps 的临界组。
@@ -379,6 +383,11 @@ python scan_check_icg.py
 # 7) 汇总
 python compare_ppa.py        # → ppa_comparison.json / ppa_comparison_report.md
 ```
+
+每轮结束后要立刻把 `collect_physical_icg.py` 的输出另存：它固定写
+`physical_icg.json` / `timing_icg.json` / `physical_cells_icg.csv`，下一次收集会覆盖上一轮，
+而 `summarize_functional_power_icg.py` 依赖那份 CSV 的实例清单——round 5 的收集覆盖 CSV 后，
+round 3 的功耗汇总就无法再重算（只能引用已入库的 `docs/ppa/power_mt05.json`）。
 
 `scan_check_icg.py` 现在读 `SCAN_STATE` 环境变量指定 chain 目录（默认仍是 round 3 的
 `icg-chain-mt05e`）。`replay_workloads.py` 增加了 `--allow-existing`，`scan_check_icg.py`、

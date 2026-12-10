@@ -583,36 +583,73 @@
   },
   "functional_power": {
     "method": "same recipe as docs/ppa/power_mt05.json: routed ODB + same-round SPEF, routed VCD activity, OpenSTA power, original and measured_ties Liberty views",
+    "scope": "round-5 netlist (registered CSR bridge); all four CRC workloads, both views",
     "cases": {
-      "original": {
-        "crc16_sram_seed1": {
+      "crc16_sram_seed1": {
+        "original": {
           "round3_mw": 8.6171,
           "round5_mw": 8.7226,
-          "delta_pct": 1.22
+          "delta_pct_vs_round3": 1.22,
+          "delta_pct_vs_baseline": -25.6,
+          "baseline_mw": 11.7235
         },
-        "crc16_sram_seed2": {
-          "round3_mw": 8.6113,
-          "round5_mw": 8.7168,
-          "delta_pct": 1.23
-        }
-      },
-      "measured_ties": {
-        "crc16_sram_seed1": {
+        "measured_ties": {
           "round3_mw": 8.9182,
           "round5_mw": 9.0274,
-          "delta_pct": 1.22
+          "delta_pct_vs_round3": 1.22,
+          "delta_pct_vs_baseline": -25.55,
+          "baseline_mw": 12.1249
+        }
+      },
+      "crc16_sram_seed2": {
+        "original": {
+          "round3_mw": 8.6113,
+          "round5_mw": 8.7168,
+          "delta_pct_vs_round3": 1.23,
+          "delta_pct_vs_baseline": -25.61,
+          "baseline_mw": 11.7182
         },
-        "crc16_sram_seed2": {
+        "measured_ties": {
           "round3_mw": 8.9203,
           "round5_mw": 9.0295,
-          "delta_pct": 1.22
+          "delta_pct_vs_round3": 1.22,
+          "delta_pct_vs_baseline": -25.55,
+          "baseline_mw": 12.1275
+        }
+      },
+      "crc32_rom_seed1": {
+        "original": {
+          "round3_mw": 8.8084,
+          "round5_mw": 8.9224,
+          "delta_pct_vs_round3": 1.29,
+          "delta_pct_vs_baseline": -25.12,
+          "baseline_mw": 11.9154
+        },
+        "measured_ties": {
+          "round3_mw": 9.0747,
+          "round5_mw": 9.1919,
+          "delta_pct_vs_round3": 1.29,
+          "delta_pct_vs_baseline": -25.16,
+          "baseline_mw": 12.282
+        }
+      },
+      "crc32_rom_seed2": {
+        "original": {
+          "round3_mw": 8.814,
+          "round5_mw": 8.9278,
+          "delta_pct_vs_round3": 1.29,
+          "delta_pct_vs_baseline": -25.11,
+          "baseline_mw": 11.9212
+        },
+        "measured_ties": {
+          "round3_mw": 9.0765,
+          "round5_mw": 9.1934,
+          "delta_pct_vs_round3": 1.29,
+          "delta_pct_vs_baseline": -25.16,
+          "baseline_mw": 12.2839
         }
       }
     },
-    "missing_cases": [
-      "crc32_rom_seed1",
-      "crc32_rom_seed2"
-    ],
-    "note": "two of four workloads measured; the crc32 replays were not run when this record was written"
+    "missing_cases": []
   }
 }
