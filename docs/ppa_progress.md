@@ -17,13 +17,13 @@ round 2/3 只改约束与流程开关（§4.4），没有改 RTL 结构。
 | post-fix 基线（shared bus + transaction arbiter） | 1.430 mm² die，stdcell 0.4705 mm² | fast/typ 正，slow −0.352 ns（1 条 MBIST max-delay 路径） | 11.72–12.35 mW（ROI） | 已量化，作为对比基线 |
 | sparse / local-return 互连 | +1.47 % / +0.54 % | cell-only 诊断明显更差 | 未测 | **否决**，保留 shared bus |
 | ICG 时钟门控（`dft` + `uart` 域），round 1 | +0.70 %（active incl. macros），stdcell +1.11 % | **慢角 setup −4.678 ns（86 条）**，hold 1 条 TCK 同步器违例 | **−25.9 … −26.3 %**（门控域 idle） | 功能/DFT/功耗已验证，时序未闭合 |
-| ICG + QoR 修复，round 3 | 同 QoR 基线 +0.94 %（+4 549 µm² / +200 cell），wirelength −1.1 % | **三角收敛**：setup +1.547 / +1.020 / **+0.047**，hold +0.125 / +0.190 / +0.298，TNS 全 0 | 待同 QoR 重测（round 1 为 −26 %） | **时序可闭合**，建议采纳，功耗需按新网表复测 |
+| ICG + QoR 修复，round 3 | 同 QoR 基线 +0.94 %（+4 549 µm² / +200 cell），wirelength −1.1 % | **三角收敛**：setup +1.547 / +1.020 / **+0.047**，hold +0.125 / +0.190 / +0.298，TNS 全 0 | **−26.06 … −26.51 %**（同 QoR 重测，四个 workload） | **建议采纳**：时序闭合、面积 +0.94 %、功能功耗降约 26 % |
 
 一句话：sparse 互连被判负；ICG 方向的功能/DFT 早已验证，真正的阻塞点是 QoR 约束缺失
 而不是门控逻辑本身——把 design-wide transition 限值放进 SDC 并打开 post-GRT design
-repair 后，同一套 QoR 下 ICG 与基线都在三个角收敛，ICG 付 +0.94 % 面积换来门控域
-idle 时约 −26 % 的功能功耗（round 1 实测，网表已变，需复测），并且 wirelength 反而
-少 1.1 %。
+repair 后，同一套 QoR 下 ICG 与基线都在三个角收敛；ICG 付 +0.94 % 面积换来门控域
+idle 时 **−26.06 … −26.51 %** 的功能功耗（同 QoR 网表实测，四个 workload、两个
+Liberty 视图），wirelength 反而少 1.1 %。
 
 ### 1.1 三轮实现对照（同一 floorplan、同一组 GRT override）
 
@@ -178,6 +178,27 @@ post-GRT design repair；差异只有 ICG 本身。数据见 `docs/ppa/ppa_compa
 | hold WS fast / typ / slow | −0.148 / −0.078 / +0.070 | +0.125 / +0.190 / +0.298 | ICG 更松 |
 | 最差组（slow） | `path delay` +0.248 | `sys` +0.047 | — |
 
+同一套网表的四个 CRC workload 功能功耗（`docs/ppa/power_mt05.json`，口径与 §5
+完全一致：routed VCD → activity → OpenSTA）：
+
+| 视图 | workload | 基线 | ICG | Δ |
+|---|---|---:|---:|---:|
+| original | crc16_sram_seed1 | 11.724 mW | 8.617 mW | **−26.50 %** |
+| original | crc16_sram_seed2 | 11.718 mW | 8.611 mW | −26.51 % |
+| original | crc32_rom_seed1 | 11.915 mW | 8.808 mW | −26.08 % |
+| original | crc32_rom_seed2 | 11.921 mW | 8.814 mW | −26.06 % |
+| measured_ties | crc16_sram_seed1 | 12.125 mW | 8.918 mW | −26.45 % |
+| measured_ties | crc32_rom_seed2 | 12.284 mW | 9.076 mW | −26.11 % |
+
+crc16_sram_seed1 的分组增量（original，ΔmW）：`clock_tree` −0.818、`uart` −0.767、
+`loader` −0.570、`mbist` −0.492、`jtag` −0.377、`unattributed` −0.070、
+`test_control` −0.013；反向只有 `shared` +0.007、`cpu_rf` +0.002。合计 −3.106 mW。
+
+把 round 1 与 round 3 放在一起看：QoR 修复让**两侧**都变慢一点也变耗一点
+（基线 11.630 → 11.724 mW，ICG 8.574 → 8.617 mW），因为多了约 2 000–2 700 个
+buffer；但比值几乎没变（−26.3 % → −26.5 %），也就是说 §5 的收益不是靠"少修 slew"
+换来的。
+
 两点必须说清：
 
 - ICG 的真实时序代价在 `sys` 组（arbiter grant → CSR 解码 → bank 写使能）：
@@ -189,6 +210,9 @@ post-GRT design repair；差异只有 ICG 本身。数据见 `docs/ppa/ppa_compa
   RCX 下不够。要宣称"同 QoR 双方都干净"，还得把这一步也打开重跑。
 
 ## 5. 功能功耗（routed ODB + 同轮 SPEF，ROI VCD）
+
+本节数字来自 **round 1 网表**（`icg-route-grt020-allow`）。同 QoR 网表的复测在 §4.5，
+两者差 0.1–0.2 %，量级一致。
 
 基线四个 CRC workload 的 ROI 功耗见 §2。ICG 变体用同一 ODB/SPEF 流程、同一 VCD
 窗口口径重跑（`compare_ppa.py`，单位 mW，stdcell 活动功耗；macro 模型两项都
@@ -303,9 +327,10 @@ python compare_ppa.py        # → ppa_comparison.json / ppa_comparison_report.m
 2. ~~TCK 采样约束~~：已改为 clock-pair `set_false_path -hold`（只豁免 hold，
    见 §4.4(3)）。**剩余**：这条例外是 clock-pair 级而不是 pin 级，理由与限制都写在
    注释里；如果将来出现第二条 TCK→sys 数据通路，它不再被单独约束，需要重新审视。
-3. **功能功耗要按新网表复测**：§5 的 −26 % 是 round 1 网表（`icg-route-grt020-allow`）
-   的实测；round 3 网表多了约 2 700 个 buffer（transition 修复的代价），动态功耗会
-   上升，净收益需要重跑 `power_chain_icg_fixed.sh` 与基线同一口径后才能引用。
+3. ~~功能功耗要按新网表复测~~：已按同 QoR 网表重测（`power_chain_mt05.sh base|icg`），
+   收益 **−26.06 … −26.51 %**（original）／−26.11 … −26.45 %（measured_ties），
+   见 §4.5。**剩余**：VCD 迹线（每 case 1.5–3.6 GB）用完即删，只保留每 case 的
+   activity JSON 与功耗报告；要重跑必须重新回放。
 4. **基线的 hold**：同 QoR 下基线在 fast/typ 各有 3 条 hold 违例（−0.148 /
    −0.078 ns），ICG 没有。这不是门控问题；两轮都没开 `RUN_POST_GRT_RESIZER_TIMING`。
    要给出"双方都干净"的对照，需要把该步也打开重跑两侧。

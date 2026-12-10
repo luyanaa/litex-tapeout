@@ -1,0 +1,1025 @@
+{
+  "scope": "Same-QoR baseline (base-route-mt05) and ICG (icg-route-mt05d) netlists, routed-VCD activity, OpenSTA power in the original and measured_ties Liberty views. Activity-based estimate, not signoff.",
+  "views": {
+    "original": [
+      {
+        "case": "crc16_sram_seed1",
+        "status_baseline": "activity_based_estimate_constant_duty_tool_bug",
+        "status_icg": "activity_based_estimate_constant_duty_tool_bug",
+        "active_standard_cell_total_mw": {
+          "baseline": 11.723505506222578,
+          "icg": 8.61706272728114,
+          "delta": -3.106442778941437,
+          "delta_percent": -26.49755891949388
+        },
+        "macro_model_total_mw": {
+          "baseline": 0.0647643049699,
+          "icg": 0.0647643049699,
+          "delta": 0.0,
+          "delta_percent": 0.0
+        },
+        "all_instance_total_mw": {
+          "baseline": 11.82112005,
+          "icg": 8.714371361,
+          "delta": -3.106748689,
+          "delta_percent": -26.281339465797913
+        },
+        "active_standard_cell_window_energy_nj": {
+          "baseline": 1611.0441266651067,
+          "icg": 1184.1567599829743,
+          "delta": -426.8873666821323,
+          "delta_percent": -26.49755891949388
+        },
+        "active_standard_cell_energy_per_retired_instruction_pj": {
+          "baseline": 1828.6539462714038,
+          "icg": 1344.1052894244883,
+          "delta": -484.5486568469155,
+          "delta_percent": -26.4975589194939
+        },
+        "group_power_changes": {
+          "antenna": {
+            "baseline_mw": 3.234036916384e-07,
+            "icg_mw": 1.39278886819e-07,
+            "delta_mw": -1.841248048194e-07
+          },
+          "clock_tree": {
+            "baseline_mw": 3.648638721886989,
+            "icg_mw": 2.8302312947043227,
+            "delta_mw": -0.8184074271826662
+          },
+          "cpu_other": {
+            "baseline_mw": 1.8379155358742207,
+            "icg_mw": 1.8352300155889312,
+            "delta_mw": -0.0026855202852895665
+          },
+          "cpu_rf": {
+            "baseline_mw": 2.4311795810436014,
+            "icg_mw": 2.4335552840713435,
+            "delta_mw": 0.0023757030277420377
+          },
+          "csr": {
+            "baseline_mw": 0.3200381933137976,
+            "icg_mw": 0.3139610391694523,
+            "delta_mw": -0.0060771541443453425
+          },
+          "interconnect": {
+            "baseline_mw": 0.12551681650692523,
+            "icg_mw": 0.12650563444197854,
+            "delta_mw": 0.0009888179350533155
+          },
+          "jtag": {
+            "baseline_mw": 0.5006711297879145,
+            "icg_mw": 0.12356812428138374,
+            "delta_mw": -0.37710300550653075
+          },
+          "loader": {
+            "baseline_mw": 0.5719978130066006,
+            "icg_mw": 0.0015148402406954433,
+            "delta_mw": -0.5704829727659051
+          },
+          "mbist": {
+            "baseline_mw": 0.5082315365227117,
+            "icg_mw": 0.016395910748142135,
+            "delta_mw": -0.4918356257745696
+          },
+          "physical_only": {
+            "baseline_mw": 0.03288133336114727,
+            "icg_mw": 0.032580678590294905,
+            "delta_mw": -0.00030065477085236547
+          },
+          "shared": {
+            "baseline_mw": 0.06666714823353809,
+            "icg_mw": 0.07372598076770238,
+            "delta_mw": 0.007058832534164297
+          },
+          "sram_bridge": {
+            "baseline_mw": 0.016999817525567937,
+            "icg_mw": 0.015223974059227327,
+            "delta_mw": -0.0017758434663406094
+          },
+          "sram_collar": {
+            "baseline_mw": 0.24662411199005205,
+            "icg_mw": 0.2478024060564263,
+            "delta_mw": 0.0011782940663742636
+          },
+          "test_control": {
+            "baseline_mw": 0.04876603226745236,
+            "icg_mw": 0.03598799017850011,
+            "delta_mw": -0.012778042088952252
+          },
+          "tie_cells": {
+            "baseline_mw": 0.00024288330126408472,
+            "icg_mw": 0.00024474141648136473,
+            "delta_mw": 1.8581152172800067e-06
+          },
+          "timer": {
+            "baseline_mw": 0.3498632289932617,
+            "icg_mw": 0.35067971616359156,
+            "delta_mw": 0.0008164871703298382
+          },
+          "uart": {
+            "baseline_mw": 0.8057961825261266,
+            "icg_mw": 0.038370862760320555,
+            "delta_mw": -0.7674253197658061
+          },
+          "unattributed": {
+            "baseline_mw": 0.2443557622344723,
+            "icg_mw": 0.1740640855493648,
+            "delta_mw": -0.0702916766851075
+          }
+        }
+      },
+      {
+        "case": "crc16_sram_seed2",
+        "status_baseline": "activity_based_estimate_constant_duty_tool_bug",
+        "status_icg": "activity_based_estimate_constant_duty_tool_bug",
+        "active_standard_cell_total_mw": {
+          "baseline": 11.718195981638466,
+          "icg": 8.611250352204019,
+          "delta": -3.1069456294344473,
+          "delta_percent": -26.513856179763483
+        },
+        "macro_model_total_mw": {
+          "baseline": 0.0632047788795,
+          "icg": 0.0632047788795,
+          "delta": 0.0,
+          "delta_percent": 0.0
+        },
+        "all_instance_total_mw": {
+          "baseline": 11.81424968,
+          "icg": 8.706997149,
+          "delta": -3.1072525310000003,
+          "delta_percent": -26.300887615911638
+        },
+        "active_standard_cell_window_energy_nj": {
+          "baseline": 6148.537431565703,
+          "icg": 4518.323059801449,
+          "delta": -1630.2143717642539,
+          "delta_percent": -26.513856179763483
+        },
+        "active_standard_cell_energy_per_retired_instruction_pj": {
+          "baseline": 1849.1841899445724,
+          "icg": 1358.8941533237441,
+          "delta": -490.29003662082823,
+          "delta_percent": -26.513856179763483
+        },
+        "group_power_changes": {
+          "antenna": {
+            "baseline_mw": 3.240007132001998e-07,
+            "icg_mw": 1.3932662142300004e-07,
+            "delta_mw": -1.8467409177719978e-07
+          },
+          "clock_tree": {
+            "baseline_mw": 3.648638721886989,
+            "icg_mw": 2.8302312947043227,
+            "delta_mw": -0.8184074271826662
+          },
+          "cpu_other": {
+            "baseline_mw": 1.8383509450039432,
+            "icg_mw": 1.8353672697334102,
+            "delta_mw": -0.002983675270533004
+          },
+          "cpu_rf": {
+            "baseline_mw": 2.4261318270489745,
+            "icg_mw": 2.4283101119234214,
+            "delta_mw": 0.002178284874446934
+          },
+          "csr": {
+            "baseline_mw": 0.32003226486553954,
+            "icg_mw": 0.31396314061542585,
+            "delta_mw": -0.006069124250113689
+          },
+          "interconnect": {
+            "baseline_mw": 0.1253863580395703,
+            "icg_mw": 0.12636168063394876,
+            "delta_mw": 0.0009753225943784638
+          },
+          "jtag": {
+            "baseline_mw": 0.5006842087516526,
+            "icg_mw": 0.12356449214097168,
+            "delta_mw": -0.377119716610681
+          },
+          "loader": {
+            "baseline_mw": 0.5719854098262003,
+            "icg_mw": 0.0015163576442947138,
+            "delta_mw": -0.5704690521819056
+          },
+          "mbist": {
+            "baseline_mw": 0.5082165884924417,
+            "icg_mw": 0.016386199771647417,
+            "delta_mw": -0.49183038872079426
+          },
+          "physical_only": {
+            "baseline_mw": 0.03288133336114727,
+            "icg_mw": 0.032580678590294905,
+            "delta_mw": -0.00030065477085236547
+          },
+          "shared": {
+            "baseline_mw": 0.06622272717795831,
+            "icg_mw": 0.07348412621224694,
+            "delta_mw": 0.007261399034288629
+          },
+          "sram_bridge": {
+            "baseline_mw": 0.01687482181650844,
+            "icg_mw": 0.014868925555813022,
+            "delta_mw": -0.0020058962606954167
+          },
+          "sram_collar": {
+            "baseline_mw": 0.24666639146684433,
+            "icg_mw": 0.24784550344317402,
+            "delta_mw": 0.0011791119763296942
+          },
+          "test_control": {
+            "baseline_mw": 0.048768439376126814,
+            "icg_mw": 0.035990450713630905,
+            "delta_mw": -0.01277798866249591
+          },
+          "tie_cells": {
+            "baseline_mw": 0.00024288330126408472,
+            "icg_mw": 0.00024474141648136473,
+            "delta_mw": 1.8581152172800067e-06
+          },
+          "timer": {
+            "baseline_mw": 0.34985903608754265,
+            "icg_mw": 0.35069173304415613,
+            "delta_mw": 0.0008326969566134768
+          },
+          "uart": {
+            "baseline_mw": 0.8057785844573352,
+            "icg_mw": 0.03835941197069744,
+            "delta_mw": -0.7674191724866377
+          },
+          "unattributed": {
+            "baseline_mw": 0.2443557622344723,
+            "icg_mw": 0.1740640855493648,
+            "delta_mw": -0.0702916766851075
+          }
+        }
+      },
+      {
+        "case": "crc32_rom_seed1",
+        "status_baseline": "activity_based_estimate_constant_duty_tool_bug",
+        "status_icg": "activity_based_estimate_constant_duty_tool_bug",
+        "active_standard_cell_total_mw": {
+          "baseline": 11.91541379412704,
+          "icg": 8.80839197637942,
+          "delta": -3.1070218177476203,
+          "delta_percent": -26.075651852552806
+        },
+        "macro_model_total_mw": {
+          "baseline": 0.14202742703800003,
+          "icg": 0.14202742703800003,
+          "delta": 0.0,
+          "delta_percent": 0.0
+        },
+        "all_instance_total_mw": {
+          "baseline": 12.09028903,
+          "icg": 8.982972242,
+          "delta": -3.1073167879999986,
+          "delta_percent": -25.70093055914312
+        },
+        "active_standard_cell_window_energy_nj": {
+          "baseline": 14264.89508605301,
+          "icg": 10545.230706281915,
+          "delta": -3719.664379771095,
+          "delta_percent": -26.075651852552795
+        },
+        "active_standard_cell_energy_per_retired_instruction_pj": {
+          "baseline": 1284.5470586270158,
+          "icg": 949.5930397372279,
+          "delta": -334.9540188897879,
+          "delta_percent": -26.075651852552795
+        },
+        "group_power_changes": {
+          "antenna": {
+            "baseline_mw": 3.253337428052e-07,
+            "icg_mw": 1.356122417063e-07,
+            "delta_mw": -1.897215010989e-07
+          },
+          "clock_tree": {
+            "baseline_mw": 3.648638721886989,
+            "icg_mw": 2.8302312947043227,
+            "delta_mw": -0.8184074271826662
+          },
+          "cpu_other": {
+            "baseline_mw": 1.904097168390541,
+            "icg_mw": 1.9021732357256778,
+            "delta_mw": -0.001923932664863237
+          },
+          "cpu_rf": {
+            "baseline_mw": 2.49223076659108,
+            "icg_mw": 2.494713041187263,
+            "delta_mw": 0.0024822745961827763
+          },
+          "csr": {
+            "baseline_mw": 0.31985517017355897,
+            "icg_mw": 0.31404453261862103,
+            "delta_mw": -0.005810637554937936
+          },
+          "interconnect": {
+            "baseline_mw": 0.1324325145161455,
+            "icg_mw": 0.13406362870150806,
+            "delta_mw": 0.0016311141853625755
+          },
+          "jtag": {
+            "baseline_mw": 0.5009011217122346,
+            "icg_mw": 0.12376885160044986,
+            "delta_mw": -0.3771322701117847
+          },
+          "loader": {
+            "baseline_mw": 0.5726524366053851,
+            "icg_mw": 0.0021638824883550914,
+            "delta_mw": -0.57048855411703
+          },
+          "mbist": {
+            "baseline_mw": 0.5097640178952036,
+            "icg_mw": 0.01682567162761078,
+            "delta_mw": -0.49293834626759286
+          },
+          "physical_only": {
+            "baseline_mw": 0.03288133336114727,
+            "icg_mw": 0.032580678590294905,
+            "delta_mw": -0.00030065477085236547
+          },
+          "shared": {
+            "baseline_mw": 0.11408901807587007,
+            "icg_mw": 0.11685259243437456,
+            "delta_mw": 0.002763574358504481
+          },
+          "sram_bridge": {
+            "baseline_mw": 0.020054428147780308,
+            "icg_mw": 0.020620268945239297,
+            "delta_mw": 0.0005658407974589892
+          },
+          "sram_collar": {
+            "baseline_mw": 0.25056309969826057,
+            "icg_mw": 0.2521869379038513,
+            "delta_mw": 0.0016238382055907552
+          },
+          "test_control": {
+            "baseline_mw": 0.048814361851086785,
+            "icg_mw": 0.03650225146146781,
+            "delta_mw": -0.012312110389618977
+          },
+          "tie_cells": {
+            "baseline_mw": 0.00024288330126408472,
+            "icg_mw": 0.00024474141648136473,
+            "delta_mw": 1.8581152172800067e-06
+          },
+          "timer": {
+            "baseline_mw": 0.3499931934715233,
+            "icg_mw": 0.350812212137084,
+            "delta_mw": 0.0008190186655607223
+          },
+          "uart": {
+            "baseline_mw": 0.8067281164375125,
+            "icg_mw": 0.039123924461116955,
+            "delta_mw": -0.7676041919763956
+          },
+          "unattributed": {
+            "baseline_mw": 0.2443557622344723,
+            "icg_mw": 0.1740640855493648,
+            "delta_mw": -0.0702916766851075
+          }
+        }
+      },
+      {
+        "case": "crc32_rom_seed2",
+        "status_baseline": "activity_based_estimate_constant_duty_tool_bug",
+        "status_icg": "activity_based_estimate_constant_duty_tool_bug",
+        "active_standard_cell_total_mw": {
+          "baseline": 11.921231306836143,
+          "icg": 8.814035619539512,
+          "delta": -3.107195687296631,
+          "delta_percent": -26.064385526307444
+        },
+        "macro_model_total_mw": {
+          "baseline": 0.141999748895,
+          "icg": 0.141999748895,
+          "delta": 0.0,
+          "delta_percent": 0.0
+        },
+        "all_instance_total_mw": {
+          "baseline": 12.0960772,
+          "icg": 8.988575079,
+          "delta": -3.1075021209999996,
+          "delta_percent": -25.69016441958555
+        },
+        "active_standard_cell_window_energy_nj": {
+          "baseline": 19049.650779071882,
+          "icg": 14084.476358599357,
+          "delta": -4965.1744204725255,
+          "delta_percent": -26.064385526307444
+        },
+        "active_standard_cell_energy_per_retired_instruction_pj": {
+          "baseline": 1285.3148086547387,
+          "icg": 950.3054017002468,
+          "delta": -335.00940695449196,
+          "delta_percent": -26.064385526307444
+        },
+        "group_power_changes": {
+          "antenna": {
+            "baseline_mw": 3.2523059094320007e-07,
+            "icg_mw": 1.3564700730030002e-07,
+            "delta_mw": -1.8958358364290005e-07
+          },
+          "clock_tree": {
+            "baseline_mw": 3.648638721886989,
+            "icg_mw": 2.8302312947043227,
+            "delta_mw": -0.8184074271826662
+          },
+          "cpu_other": {
+            "baseline_mw": 1.9068454736214442,
+            "icg_mw": 1.9047284778241245,
+            "delta_mw": -0.0021169957973197207
+          },
+          "cpu_rf": {
+            "baseline_mw": 2.495023054243069,
+            "icg_mw": 2.4974482396659137,
+            "delta_mw": 0.0024251854228447556
+          },
+          "csr": {
+            "baseline_mw": 0.31988586984675466,
+            "icg_mw": 0.3140783380506945,
+            "delta_mw": -0.005807531796060139
+          },
+          "interconnect": {
+            "baseline_mw": 0.1324308320805619,
+            "icg_mw": 0.13406167831400784,
+            "delta_mw": 0.0016308462334459484
+          },
+          "jtag": {
+            "baseline_mw": 0.5009289350674564,
+            "icg_mw": 0.12376776809888171,
+            "delta_mw": -0.3771611669685747
+          },
+          "loader": {
+            "baseline_mw": 0.5727048009701932,
+            "icg_mw": 0.002238470939133968,
+            "delta_mw": -0.5704663300310592
+          },
+          "mbist": {
+            "baseline_mw": 0.5097471973374414,
+            "icg_mw": 0.01682288276541846,
+            "delta_mw": -0.492924314572023
+          },
+          "physical_only": {
+            "baseline_mw": 0.03288133336114727,
+            "icg_mw": 0.032580678590294905,
+            "delta_mw": -0.00030065477085236547
+          },
+          "shared": {
+            "baseline_mw": 0.11422843645764659,
+            "icg_mw": 0.1170714166791277,
+            "delta_mw": 0.002842980221481106
+          },
+          "sram_bridge": {
+            "baseline_mw": 0.02007539182258291,
+            "icg_mw": 0.020619109234163893,
+            "delta_mw": 0.0005437174115809837
+          },
+          "sram_collar": {
+            "baseline_mw": 0.25057008376773915,
+            "icg_mw": 0.2521860671627303,
+            "delta_mw": 0.0016159833949911384
+          },
+          "test_control": {
+            "baseline_mw": 0.04881456708114348,
+            "icg_mw": 0.03650241204387641,
+            "delta_mw": -0.01231215503726707
+          },
+          "tie_cells": {
+            "baseline_mw": 0.00024288330126408472,
+            "icg_mw": 0.00024474141648136473,
+            "delta_mw": 1.8581152172800067e-06
+          },
+          "timer": {
+            "baseline_mw": 0.35000998797278077,
+            "icg_mw": 0.35083498312146155,
+            "delta_mw": 0.0008249951486807849
+          },
+          "uart": {
+            "baseline_mw": 0.8067282961096225,
+            "icg_mw": 0.03913483051841125,
+            "delta_mw": -0.7675934655912112
+          },
+          "unattributed": {
+            "baseline_mw": 0.2443557622344723,
+            "icg_mw": 0.1740640855493648,
+            "delta_mw": -0.0702916766851075
+          }
+        }
+      }
+    ],
+    "measured_ties": [
+      {
+        "case": "crc16_sram_seed1",
+        "status_baseline": "activity_based_estimate_with_unannotated_pins",
+        "status_icg": "activity_based_estimate_with_unannotated_pins",
+        "active_standard_cell_total_mw": {
+          "baseline": 12.1249057720726,
+          "icg": 8.918228542894278,
+          "delta": -3.2066772291783217,
+          "delta_percent": -26.447028038471764
+        },
+        "macro_model_total_mw": {
+          "baseline": 0.0647643049699,
+          "icg": 0.0647643049699,
+          "delta": 0.0,
+          "delta_percent": 0.0
+        },
+        "all_instance_total_mw": {
+          "baseline": 12.22250424,
+          "icg": 9.015543386000001,
+          "delta": -3.2069608539999983,
+          "delta_percent": -26.238165199441966
+        },
+        "active_standard_cell_window_energy_nj": {
+          "baseline": 1666.2045511982167,
+          "icg": 1225.5429663645318,
+          "delta": -440.66158483368486,
+          "delta_percent": -26.447028038471753
+        },
+        "active_standard_cell_energy_per_retired_instruction_pj": {
+          "baseline": 1891.2650978413355,
+          "icg": 1391.0816871334073,
+          "delta": -500.18341070792826,
+          "delta_percent": -26.447028038471753
+        },
+        "group_power_changes": {
+          "antenna": {
+            "baseline_mw": 3.234036916384e-07,
+            "icg_mw": 1.39278886819e-07,
+            "delta_mw": -1.841248048194e-07
+          },
+          "clock_tree": {
+            "baseline_mw": 3.648638721886989,
+            "icg_mw": 2.8302312947043227,
+            "delta_mw": -0.8184074271826662
+          },
+          "cpu_other": {
+            "baseline_mw": 1.9227794742252189,
+            "icg_mw": 1.9200751206889313,
+            "delta_mw": -0.002704353536287618
+          },
+          "cpu_rf": {
+            "baseline_mw": 2.574797495941596,
+            "icg_mw": 2.5771765135143427,
+            "delta_mw": 0.002379017572746722
+          },
+          "csr": {
+            "baseline_mw": 0.3416876248827976,
+            "icg_mw": 0.33545465324945856,
+            "delta_mw": -0.006232971633339024
+          },
+          "interconnect": {
+            "baseline_mw": 0.13714821020692514,
+            "icg_mw": 0.13813947718697855,
+            "delta_mw": 0.000991266980053418
+          },
+          "jtag": {
+            "baseline_mw": 0.5424375189689773,
+            "icg_mw": 0.14235623446106466,
+            "delta_mw": -0.40008128450791264
+          },
+          "loader": {
+            "baseline_mw": 0.6047016259736003,
+            "icg_mw": 0.0014989895806096266,
+            "delta_mw": -0.6032026363929907
+          },
+          "mbist": {
+            "baseline_mw": 0.5156753727155714,
+            "icg_mw": 0.016335344522585758,
+            "delta_mw": -0.4993400281929856
+          },
+          "physical_only": {
+            "baseline_mw": 0.03288133336114727,
+            "icg_mw": 0.032580678590294905,
+            "delta_mw": -0.00030065477085236547
+          },
+          "shared": {
+            "baseline_mw": 0.06666714823353809,
+            "icg_mw": 0.07372598076770238,
+            "delta_mw": 0.007058832534164297
+          },
+          "sram_bridge": {
+            "baseline_mw": 0.017331482503567933,
+            "icg_mw": 0.015555402341227329,
+            "delta_mw": -0.0017760801623406038
+          },
+          "sram_collar": {
+            "baseline_mw": 0.2524892891740524,
+            "icg_mw": 0.25366821601542633,
+            "delta_mw": 0.0011789268413739395
+          },
+          "test_control": {
+            "baseline_mw": 0.049526547643452344,
+            "icg_mw": 0.03685384813063627,
+            "delta_mw": -0.012672699512816077
+          },
+          "tie_cells": {
+            "baseline_mw": 0.00024288330126408472,
+            "icg_mw": 0.00024474141648136473,
+            "delta_mw": 1.8581152172800067e-06
+          },
+          "timer": {
+            "baseline_mw": 0.360512902406262,
+            "icg_mw": 0.36133166194359184,
+            "delta_mw": 0.0008187595373298495
+          },
+          "uart": {
+            "baseline_mw": 0.8435691317331263,
+            "icg_mw": 0.0413631659901517,
+            "delta_mw": -0.8022059657429746
+          },
+          "unattributed": {
+            "baseline_mw": 0.24669933106758019,
+            "icg_mw": 0.17421707129749095,
+            "delta_mw": -0.07248225977008924
+          }
+        }
+      },
+      {
+        "case": "crc16_sram_seed2",
+        "status_baseline": "activity_based_estimate_with_unannotated_pins",
+        "status_icg": "activity_based_estimate_with_unannotated_pins",
+        "active_standard_cell_total_mw": {
+          "baseline": 12.127462443387493,
+          "icg": 8.920274659145797,
+          "delta": -3.2071877842416967,
+          "delta_percent": -26.445662472370035
+        },
+        "macro_model_total_mw": {
+          "baseline": 0.0632047788795,
+          "icg": 0.0632047788795,
+          "delta": 0.0,
+          "delta_percent": 0.0
+        },
+        "all_instance_total_mw": {
+          "baseline": 12.223505419999999,
+          "icg": 9.016030467999999,
+          "delta": -3.207474952,
+          "delta_percent": -26.24022194772341
+        },
+        "active_standard_cell_window_energy_nj": {
+          "baseline": 6363.279544045417,
+          "icg": 4680.468113653799,
+          "delta": -1682.8114303916182,
+          "delta_percent": -26.445662472370035
+        },
+        "active_standard_cell_energy_per_retired_instruction_pj": {
+          "baseline": 1913.768283923434,
+          "icg": 1407.6595830537742,
+          "delta": -506.10870086965974,
+          "delta_percent": -26.445662472370046
+        },
+        "group_power_changes": {
+          "antenna": {
+            "baseline_mw": 3.240007132001998e-07,
+            "icg_mw": 1.3932662142300004e-07,
+            "delta_mw": -1.8467409177719978e-07
+          },
+          "clock_tree": {
+            "baseline_mw": 3.648638721886989,
+            "icg_mw": 2.8302312947043227,
+            "delta_mw": -0.8184074271826662
+          },
+          "cpu_other": {
+            "baseline_mw": 1.925263388387944,
+            "icg_mw": 1.9222613133854087,
+            "delta_mw": -0.0030020750025352427
+          },
+          "cpu_rf": {
+            "baseline_mw": 2.5755769406709703,
+            "icg_mw": 2.57775039042542,
+            "delta_mw": 0.0021734497544496634
+          },
+          "csr": {
+            "baseline_mw": 0.3416816987085395,
+            "icg_mw": 0.33545676015143205,
+            "delta_mw": -0.006224938557107429
+          },
+          "interconnect": {
+            "baseline_mw": 0.13701032014257028,
+            "icg_mw": 0.1379880965579489,
+            "delta_mw": 0.000977776415378634
+          },
+          "jtag": {
+            "baseline_mw": 0.5424506060027154,
+            "icg_mw": 0.1423526032640557,
+            "delta_mw": -0.40009800273865975
+          },
+          "loader": {
+            "baseline_mw": 0.6046892232482,
+            "icg_mw": 0.0015005062167788971,
+            "delta_mw": -0.6031887170314211
+          },
+          "mbist": {
+            "baseline_mw": 0.5156604242313014,
+            "icg_mw": 0.01632563354609104,
+            "delta_mw": -0.49933479068521036
+          },
+          "physical_only": {
+            "baseline_mw": 0.03288133336114727,
+            "icg_mw": 0.032580678590294905,
+            "delta_mw": -0.00030065477085236547
+          },
+          "shared": {
+            "baseline_mw": 0.06622272717795831,
+            "icg_mw": 0.07348412621224694,
+            "delta_mw": 0.007261399034288629
+          },
+          "sram_bridge": {
+            "baseline_mw": 0.017204399732508438,
+            "icg_mw": 0.015198269503813023,
+            "delta_mw": -0.002006130228695415
+          },
+          "sram_collar": {
+            "baseline_mw": 0.25253156842584507,
+            "icg_mw": 0.25371131385617485,
+            "delta_mw": 0.0011797454303297816
+          },
+          "test_control": {
+            "baseline_mw": 0.0495289547521268,
+            "icg_mw": 0.036856308665767064,
+            "delta_mw": -0.012672646086359735
+          },
+          "tie_cells": {
+            "baseline_mw": 0.00024288330126408472,
+            "icg_mw": 0.00024474141648136473,
+            "delta_mw": 1.8581152172800067e-06
+          },
+          "timer": {
+            "baseline_mw": 0.36050871018154296,
+            "icg_mw": 0.36134368450615645,
+            "delta_mw": 0.0008349743246134911
+          },
+          "uart": {
+            "baseline_mw": 0.8435515336643349,
+            "icg_mw": 0.041351718305197585,
+            "delta_mw": -0.8021998153591373
+          },
+          "unattributed": {
+            "baseline_mw": 0.24669933106758019,
+            "icg_mw": 0.17421707129749095,
+            "delta_mw": -0.07248225977008924
+          }
+        }
+      },
+      {
+        "case": "crc32_rom_seed1",
+        "status_baseline": "activity_based_estimate_with_unannotated_pins",
+        "status_icg": "activity_based_estimate_with_unannotated_pins",
+        "active_standard_cell_total_mw": {
+          "baseline": 12.281998687685066,
+          "icg": 9.074734847794316,
+          "delta": -3.20726383989075,
+          "delta_percent": -26.11353348463239
+        },
+        "macro_model_total_mw": {
+          "baseline": 0.14202742703800003,
+          "icg": 0.14202742703800003,
+          "delta": 0.0,
+          "delta_percent": 0.0
+        },
+        "all_instance_total_mw": {
+          "baseline": 12.456864119999999,
+          "icg": 9.249315597,
+          "delta": -3.207548522999998,
+          "delta_percent": -25.749245493094442
+        },
+        "active_standard_cell_window_energy_nj": {
+          "baseline": 14703.763188922807,
+          "icg": 10864.091065082399,
+          "delta": -3839.672123840408,
+          "delta_percent": -26.11353348463239
+        },
+        "active_standard_cell_energy_per_retired_instruction_pj": {
+          "baseline": 1324.0669238111489,
+          "icg": 978.3062643027824,
+          "delta": -345.7606595083664,
+          "delta_percent": -26.11353348463239
+        },
+        "group_power_changes": {
+          "antenna": {
+            "baseline_mw": 3.253337428052e-07,
+            "icg_mw": 1.356122417063e-07,
+            "delta_mw": -1.897215010989e-07
+          },
+          "clock_tree": {
+            "baseline_mw": 3.648638721886989,
+            "icg_mw": 2.8302312947043227,
+            "delta_mw": -0.8184074271826662
+          },
+          "cpu_other": {
+            "baseline_mw": 1.9611381768865395,
+            "icg_mw": 1.9591993226426785,
+            "delta_mw": -0.0019388542438609768
+          },
+          "cpu_rf": {
+            "baseline_mw": 2.628291913278076,
+            "icg_mw": 2.630764105457268,
+            "delta_mw": 0.002472192179191701
+          },
+          "csr": {
+            "baseline_mw": 0.3415046597235589,
+            "icg_mw": 0.33553817466762725,
+            "delta_mw": -0.0059664850559316696
+          },
+          "interconnect": {
+            "baseline_mw": 0.14452033017314547,
+            "icg_mw": 0.14615531324150807,
+            "delta_mw": 0.0016349830683625999
+          },
+          "jtag": {
+            "baseline_mw": 0.5426675512492973,
+            "icg_mw": 0.14255695616422273,
+            "delta_mw": -0.4001105950850746
+          },
+          "loader": {
+            "baseline_mw": 0.6053562686743849,
+            "icg_mw": 0.0021481028363793007,
+            "delta_mw": -0.6032081658380055
+          },
+          "mbist": {
+            "baseline_mw": 0.5172078931970634,
+            "icg_mw": 0.016765105402054403,
+            "delta_mw": -0.500442787795009
+          },
+          "physical_only": {
+            "baseline_mw": 0.03288133336114727,
+            "icg_mw": 0.032580678590294905,
+            "delta_mw": -0.00030065477085236547
+          },
+          "shared": {
+            "baseline_mw": 0.11408901807587007,
+            "icg_mw": 0.11685259243437456,
+            "delta_mw": 0.002763574358504481
+          },
+          "sram_bridge": {
+            "baseline_mw": 0.02049377206778031,
+            "icg_mw": 0.021059915046239292,
+            "delta_mw": 0.0005661429784589826
+          },
+          "sram_collar": {
+            "baseline_mw": 0.25642832758826073,
+            "icg_mw": 0.2580527546848514,
+            "delta_mw": 0.0016244270965906638
+          },
+          "test_control": {
+            "baseline_mw": 0.04957487722708677,
+            "icg_mw": 0.037368124927401866,
+            "delta_mw": -0.012206752299684903
+          },
+          "tie_cells": {
+            "baseline_mw": 0.00024288330126408472,
+            "icg_mw": 0.00024474141648136473,
+            "delta_mw": 1.8581152172800067e-06
+          },
+          "timer": {
+            "baseline_mw": 0.36064288450552356,
+            "icg_mw": 0.36146416496708433,
+            "delta_mw": 0.0008212804615607694
+          },
+          "uart": {
+            "baseline_mw": 0.8445010656445122,
+            "icg_mw": 0.04211628448769981,
+            "delta_mw": -0.8023847811568124
+          },
+          "unattributed": {
+            "baseline_mw": 0.24669933106758019,
+            "icg_mw": 0.17421707129749095,
+            "delta_mw": -0.07248225977008924
+          }
+        }
+      },
+      {
+        "case": "crc32_rom_seed2",
+        "status_baseline": "activity_based_estimate_with_unannotated_pins",
+        "status_icg": "activity_based_estimate_with_unannotated_pins",
+        "active_standard_cell_total_mw": {
+          "baseline": 12.283911689860169,
+          "icg": 9.076475923957348,
+          "delta": -3.2074357659028205,
+          "delta_percent": -26.110866366374307
+        },
+        "macro_model_total_mw": {
+          "baseline": 0.141999748895,
+          "icg": 0.141999748895,
+          "delta": 0.0,
+          "delta_percent": 0.0
+        },
+        "all_instance_total_mw": {
+          "baseline": 12.45875284,
+          "icg": 9.25102178,
+          "delta": -3.2077310600000004,
+          "delta_percent": -25.74680709373476
+        },
+        "active_standard_cell_window_energy_nj": {
+          "baseline": 19629.199523928954,
+          "icg": 14503.845467446885,
+          "delta": -5125.354056482069,
+          "delta_percent": -26.110866366374296
+        },
+        "active_standard_cell_energy_per_retired_instruction_pj": {
+          "baseline": 1324.4180233404597,
+          "icg": 978.6010031338562,
+          "delta": -345.8170202066035,
+          "delta_percent": -26.110866366374307
+        },
+        "group_power_changes": {
+          "antenna": {
+            "baseline_mw": 3.2523059094320007e-07,
+            "icg_mw": 1.3564700730030002e-07,
+            "delta_mw": -1.8958358364290005e-07
+          },
+          "clock_tree": {
+            "baseline_mw": 3.648638721886989,
+            "icg_mw": 2.8302312947043227,
+            "delta_mw": -0.8184074271826662
+          },
+          "cpu_other": {
+            "baseline_mw": 1.9640061848264423,
+            "icg_mw": 1.9618742778651252,
+            "delta_mw": -0.0021319069613170427
+          },
+          "cpu_rf": {
+            "baseline_mw": 2.6270606417230677,
+            "icg_mw": 2.629477664103912,
+            "delta_mw": 0.0024170223808441804
+          },
+          "csr": {
+            "baseline_mw": 0.3415353625807547,
+            "icg_mw": 0.3355719828257007,
+            "delta_mw": -0.005963379755053955
+          },
+          "interconnect": {
+            "baseline_mw": 0.14451802382456186,
+            "icg_mw": 0.1461527390520079,
+            "delta_mw": 0.001634715227446043
+          },
+          "jtag": {
+            "baseline_mw": 0.5426953704035191,
+            "icg_mw": 0.1425558728179786,
+            "delta_mw": -0.4001394975855405
+          },
+          "loader": {
+            "baseline_mw": 0.6054086369061928,
+            "icg_mw": 0.0022227053558882,
+            "delta_mw": -0.6031859315503046
+          },
+          "mbist": {
+            "baseline_mw": 0.5171910726383011,
+            "icg_mw": 0.01676231653986208,
+            "delta_mw": -0.5004287560984391
+          },
+          "physical_only": {
+            "baseline_mw": 0.03288133336114727,
+            "icg_mw": 0.032580678590294905,
+            "delta_mw": -0.00030065477085236547
+          },
+          "shared": {
+            "baseline_mw": 0.11422843645764659,
+            "icg_mw": 0.1170714166791277,
+            "delta_mw": 0.002842980221481106
+          },
+          "sram_bridge": {
+            "baseline_mw": 0.020514695271582912,
+            "icg_mw": 0.021058715544163893,
+            "delta_mw": 0.0005440202725809813
+          },
+          "sram_collar": {
+            "baseline_mw": 0.2564353082457394,
+            "icg_mw": 0.25805188371573057,
+            "delta_mw": 0.001616575469991166
+          },
+          "test_control": {
+            "baseline_mw": 0.04957508245714346,
+            "icg_mw": 0.037368285509810466,
+            "delta_mw": -0.012206796947332996
+          },
+          "tie_cells": {
+            "baseline_mw": 0.00024288330126408472,
+            "icg_mw": 0.00024474141648136473,
+            "delta_mw": 1.8581152172800067e-06
+          },
+          "timer": {
+            "baseline_mw": 0.360659679917781,
+            "icg_mw": 0.3614869411764619,
+            "delta_mw": 0.0008272612586809336
+          },
+          "uart": {
+            "baseline_mw": 0.8445012453166222,
+            "icg_mw": 0.04212719190188749,
+            "delta_mw": -0.8023740534147347
+          },
+          "unattributed": {
+            "baseline_mw": 0.24669933106758019,
+            "icg_mw": 0.17421707129749095,
+            "delta_mw": -0.07248225977008924
+          }
+        }
+      }
+    ]
+  }
+}
