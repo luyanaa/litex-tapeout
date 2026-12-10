@@ -685,7 +685,28 @@ class VexRiscvSoC(SoCCore):
     def _finalize_bus(self):
         # Wishbone2CSR does not drive ERR; the CSR bridge is created during
         # finalization, so tie it here rather than before SoCCore.__init__.
-        super()._finalize_bus()
+        #
+        # LiteX registers the CSR bridge only for SoCs with an SDRAM controller
+        # (`with_register = hasattr(self, "sdram")` in SoCCore._finalize_bus).
+        # That register stage is worth having here for an unrelated reason: the
+        # unregistered bridge drives the CSR bus combinationally from the bus
+        # interconnect, so "bus arbiter grant -> CSR address decode -> CSR bank
+        # write enable" is a single 16-level cone, which is this design's worst
+        # sys-domain path (0.05 ns of slack after the clock gating was added).
+        # Registering the bridge cuts that cone in two at the cost of one extra
+        # bus cycle per CSR access, which the Wishbone handshake already allows
+        # (firmware only ever polls ACK).  `hasattr(self, "sdram")` is the only
+        # knob LiteX offers, so advertise one for the duration of the call and
+        # drop it again: nothing else in finalization may see it, since e.g. the
+        # DMA port helper dereferences `self.sdram.crossbar`.
+        have_sdram = "sdram" in self.__dict__
+        if not have_sdram:
+            self.sdram = None
+        try:
+            super()._finalize_bus()
+        finally:
+            if not have_sdram:
+                del self.__dict__["sdram"]
         self.comb += self.csr_bridge.wishbone.err.eq(0)
 
 

@@ -18,6 +18,7 @@ round 2/3 只改约束与流程开关（§4.4），没有改 RTL 结构。
 | sparse / local-return 互连 | +1.47 % / +0.54 % | cell-only 诊断明显更差 | 未测 | **否决**，保留 shared bus |
 | ICG 时钟门控（`dft` + `uart` 域），round 1 | +0.70 %（active incl. macros），stdcell +1.11 % | **慢角 setup −4.678 ns（86 条）**，hold 1 条 TCK 同步器违例 | **−25.9 … −26.3 %**（门控域 idle） | 功能/DFT/功耗已验证，时序未闭合 |
 | ICG + QoR 修复，round 3 | 同 QoR 基线 +0.94 %（+4 549 µm² / +200 cell），wirelength −1.1 % | **三角收敛**：setup +1.547 / +1.020 / **+0.047**，hold +0.125 / +0.190 / +0.298，TNS 全 0 | **−26.06 … −26.51 %**（同 QoR 重测，四个 workload） | **建议采纳**：时序闭合、面积 +0.94 %、功能功耗降约 26 % |
+| ICG + 寄存 CSR 桥，round 5 | 同 QoR 基线 +2.03 %（+9 863 µm² / +353 cell），wirelength +0.43 % | setup +1.593 / +1.113 / **+0.311**，hold +0.093 / +0.181 / +0.288，TNS 全 0；`sys` 组 +0.047 → **+1.431** | 未重测 | **采纳**：把唯一一天几十 ps 的临界组换掉，代价 +1.09 % 面积（见 §4.6） |
 
 一句话：sparse 互连被判负；ICG 方向的功能/DFT 早已验证，真正的阻塞点是 QoR 约束缺失
 而不是门控逻辑本身——把 design-wide transition 限值放进 SDC 并打开 post-GRT design
@@ -33,6 +34,7 @@ Liberty 视图），wirelength 反而少 1.1 %。
 | round 1 | 无 transition 限值（Liberty 2.5074 ns），无 post-GRT repair | −4.678 | 86 | −0.648 | 475 719 µm² |
 | round 2 | SDC `set_max_transition 0.500` | −2.597 | 3 | −0.024 | 487 021 µm² |
 | round 3 | round 2 + `RUN_POST_GRT_DESIGN_REPAIR=true` + TCK hold 例外 | **+0.047** | **0** | +0.298 | 487 326 µm² |
+| round 5 | round 3 + 寄存 Wishbone→CSR 桥（§4.6） | **+0.311**（最差组转为跨域 `path delay`） | **0** | +0.288 | 492 640 µm² |
 | 基线（同 round 3 QoR） | 同上，无 ICG | +0.248 | 0 | −0.148 | 482 777 µm² |
 
 ## 2. post-fix 基线
@@ -221,11 +223,60 @@ buffer；但比值几乎没变（−26.3 % → −26.5 %），也就是说 §5 �
 
 - ICG 的真实时序代价在 `sys` 组（arbiter grant → CSR 解码 → bank 写使能）：
   基线 3.822 ns → ICG 0.047 ns，少了 3.8 ns 余量；这是门控唤醒解码（每 bank 一个
-  地址比较 + `re|we`）挂在同一条高扇出控制锥上的结果，不是面积换来的。
+  地址比较 + `re|we`）挂在同一条高扇出控制锥上的结果，不是面积换来的。round 5 已经把
+  这条锥一分为二（寄存 CSR 桥，§4.6），该组余量回到 +1.431 ns。
 - 基线在 fast/typ 有 3 条 **hold** 违例（`_36317_`/`_36318_` → `_35284_`/`_35290_`，
   以及一条到 `SCD` 的扫描路径），ICG 没有。这与门控无关：两轮都没打开 post-GRT 的
   **timing resizer**（`RUN_POST_GRT_RESIZER_TIMING`），post-CTS 的 hold 修复在真实
   RCX 下不够。要宣称"同 QoR 双方都干净"，还得把这一步也打开重跑。
+
+### 4.6 寄存 Wishbone→CSR 桥（round 5）：把 sys 组那条锥一分为二
+
+§4.5 把 ICG 的时序代价定位到 `sys` 组（同一端点 3.822 → 0.047 ns）。round 5 从根上处理它。
+
+**根因不是门控逻辑，而是桥的组合特性。** LiteX 的 `SoCCore._finalize_bus` 只在 SoC 带 SDRAM
+控制器时才把 Wishbone→CSR 桥做成寄存版本（`with_register = hasattr(self, "sdram")`，见
+`deps/litex/litex/soc/integration/soc.py`）。本设计没有 SDRAM，于是 `Wishbone2CSR` 用
+`register=False`：`csr.adr`/`re`/`we` 直接由总线互连驱动，`arbiter grant → 总线 mux → CSR 地址
+解码 → bank 写使能` 是**一条**组合锥。round 3 的慢角最差路径就是它——16 级逻辑 + 37 个 buffer、
+余量 +0.0465 ns；同一端点在没有门控的基线里是 16 级逻辑 + 30 个 buffer、+3.8218 ns
+（`docs/ppa/round5_csrreg.json` 的 `groups_slow`）。也就是说门控唤醒解码（每 bank 一个地址比较
++ `re|we`）挂在这条锥上多花了 7 个 buffer，再叠加更差的 `grant` 起始点（基线 `grant[2]`、
+round 3 `grant[1]`），才有那 3.8 ns。
+
+**改动**（`examples/gen_vexriscv_soc.py::_finalize_bus`）：调用父类期间临时设置 `self.sdram`，
+让 LiteX 走它自己已有的 `register=True` 分支，调用结束后立刻从 `__dict__` 里删掉该属性——
+DMA 端口辅助函数会解引用 `self.sdram.crossbar`，这个属性不能留到 finalization 之后。没有新增
+自定义 RTL，用的就是上游那条寄存器级。代价是每次 CSR 访问多一个 Wishbone 等待周期（固件只
+轮询 ACK）。
+
+**验证**：
+
+- 单元/结构：`pytest tests/` 668 passed / 10 skipped / 2 个已知 nix-shell 链接错误，与改动前一致。
+- 功能：`tests/test_vexriscv_dft_soc.py` 21 passed，其中一项用 Icarus 跑一段 RISC-V 固件，经
+  CSR 桥执行 `lw 0x10000300`、`sw 0x1000030c`、`lw 0x10000301`——多一个等待周期不影响握手。
+- 链：`csrreg-chain` 链长 **3 602**（round 3 是 3 552，+50 = 桥内寄存器），全链 shift 0 mismatch。
+- 布图：`csrreg-route`（1 h 45 min），DRC 0、天线违例 0、TNS 全 0。
+
+| 指标 | round 3（ICG） | round 5（ICG + 寄存 CSR 桥） | 差 |
+|---|---:|---:|---:|
+| 慢角 setup WS | +0.0465 | **+0.3111** | +0.2646 |
+| 慢角最差组 | `sys` +0.0465 | `path delay` +0.3111 | `sys` 组 → **+1.4305** |
+| typ / fast setup WS | +1.0200 / +1.5469 | +1.1125 / +1.5931 | +0.09 / +0.05 |
+| hold fast / typ / slow | +0.125 / +0.190 / +0.298 | +0.093 / +0.181 / +0.288 | −0.03 / −0.01 / −0.01 |
+| stdcell 面积 | 487 326 µm² | 492 640 µm² | **+1.09 %** |
+| stdcell 实例 | 27 908 | 28 061 | +153（repair buffer +86、clock buffer +13） |
+| wirelength | 1 459 141 µm | 1 481 681 µm | +1.55 % |
+| 扫描单元 | 3 552 | 3 602 | +50 |
+
+机制证据：`sys` 组最差路径余量 +0.0465 → **+1.4305 ns**，并且它在三个角都不再是最差组——慢 /
+typ / fast 的最差组都变成跨域的 `path delay`（`mbist_*_bist_grant` → SRAM BIST 端口，2.5 ns
+`max_delay`，余量 +0.311）。剩下的瓶颈已经不是"单周期穿过总线 + CSR 解码"，而是 MBIST 授权跨到
+`bist` 域那一段（§8.1）。
+
+代价与未测：面积 +1.09 %、wirelength +1.55 %；**功能功耗没有重测**（+50 触发器、+153 cell，桥
+本身不再组合翻转），要声称功耗影响必须重跑 §5 那套回放。round 5 的净收益是余量：慢角 setup
++0.047 → +0.311，`sys` 组 +0.047 → +1.431，设计不再有一天几十 ps 的临界组。
 
 ## 5. 功能功耗（routed ODB + 同轮 SPEF，ROI VCD）
 
@@ -290,6 +341,14 @@ python run_physical.py chain --tag base-chain-mt05
 python run_physical.py route_mt05 --tag base-route-mt05 \
     --state rtl/runs/base-chain-mt05/39-difetto-chain/state_out.json
 
+# 3d) round 5：寄存 Wishbone→CSR 桥（§4.6）。注意 chain 会直接读 rtl_icg/vexriscv.v，
+#     所以每轮必须先重跑第 1 步，否则 chain 会拿旧网表跑出一模一样的结果
+python run_physical_icg.py chain --tag csrreg-chain
+python run_physical_icg.py route --tag csrreg-route \
+    --state rtl_icg/runs/csrreg-chain/39-difetto-chain/state_out.json
+SCAN_STATE=$PWD/rtl_icg/runs/csrreg-chain/39-difetto-chain/state_out.json \
+    python scan_check_icg.py
+
 # 4) 物理/时序记录（round 3 的 STA 步编号变成 24，因为多了 post-GRT repair 一步）
 python collect_physical_icg.py --state \
     rtl_icg/runs/icg-route-grt020-allow/23-openroad-stapostpnr/state_out.json
@@ -308,7 +367,8 @@ python scan_check_icg.py
 python compare_ppa.py        # → ppa_comparison.json / ppa_comparison_report.md
 ```
 
-`replay_workloads.py` 增加了 `--allow-existing`，`scan_check_icg.py`、
+`scan_check_icg.py` 现在读 `SCAN_STATE` 环境变量指定 chain 目录（默认仍是 round 3 的
+`icg-chain-mt05e`）。`replay_workloads.py` 增加了 `--allow-existing`，`scan_check_icg.py`、
 `aggregate_activity_icg.py`、`perf_icg.py` 是本轮新增的胶水；链长从
 `vexriscv.chain.yml` 读取而不是写死 3520。
 
@@ -337,32 +397,34 @@ python compare_ppa.py        # → ppa_comparison.json / ppa_comparison_report.m
 
 ## 8. 未覆盖 / 下一步
 
-1. ~~慢角收敛~~：已由 §4.4 的 transition 限值 + post-GRT design repair 闭合
-   （ICG 慢角 setup +0.047、hold +0.298，TNS 全 0）。**剩余**：ICG 的 `sys` 组余量
-   只有 47 ps。§4.4(4) 已排除旋钮路线（fanout 16→32 无变化、timing resizer 亏慢角），
-   所以下一步只能改结构：把 CSR 从机端口寄存一级（`wishbone.Register` 或等价的
-   registered-select），让"grant → CSR 解码 → bank 写使能"这条单周期锥变成两段。
-   代价是每次 CSR 访问多一个总线周期，而四个 CRC workload 的 ROI 里 CSR 访问几乎为
-   零（§5 的 `uart` 分组在 ROI 内只有 0.038 mW），因此对 IPC/功耗影响可忽略；
-   这需要一轮新的链/RTL 验证，不能只看 STA。
-2. ~~TCK 采样约束~~：已改为 clock-pair `set_false_path -hold`（只豁免 hold，
+1. ~~慢角收敛 / `sys` 组只有 47 ps~~：前者由 §4.4 的 transition 限值 + post-GRT design
+   repair 闭合；后者由 §4.6 的寄存 CSR 桥结构性地解决（`sys` 组 +0.0465 → +1.4305 ns，
+   慢角总余量 +0.311，代价 stdcell +1.09 %）。**新的最差组**是跨域的 `path delay`
+   （`mbist_rom|ram_bist_grant` → SRAM BIST 端口，2.5 ns `max_delay`，慢 / typ / fast
+   三个角都是它）。下一步要么把 MBIST 授权在 `bist` 域寄存一拍（结构），要么先确认这条
+   `set_max_delay` 是否过紧——它跨 sys→bist，两域关系见 `docs/dft_integration.md`。
+2. ~~round 5 的结构改动~~已完成（§4.6）。**剩余**：拿回来的余量还没换成 PPA——可以试
+   用 freed margin 削减 repair 强度（例如给 post-GRT repair 设
+   `PL_RESIZER_SETUP_SLACK_MARGIN`，或放宽 GRT 后的 buffer 阈值）把 +1.09 % 面积收回去；
+   round 5 网表的功能功耗也还没测（§4.6 已注明）。
+3. ~~TCK 采样约束~~：已改为 clock-pair `set_false_path -hold`（只豁免 hold，
    见 §4.4(3)）。**剩余**：这条例外是 clock-pair 级而不是 pin 级，理由与限制都写在
    注释里；如果将来出现第二条 TCK→sys 数据通路，它不再被单独约束，需要重新审视。
-3. ~~功能功耗要按新网表复测~~：已按同 QoR 网表重测（`power_chain_mt05.sh base|icg`），
+4. ~~功能功耗要按新网表复测~~：已按同 QoR 网表重测（`power_chain_mt05.sh base|icg`），
    收益 **−26.06 … −26.51 %**（original）／−26.11 … −26.45 %（measured_ties），
    见 §4.5。**剩余**：VCD 迹线（每 case 1.5–3.6 GB）用完即删，只保留每 case 的
    activity JSON 与功耗报告；要重跑必须重新回放。
-4. **基线的 hold**：同 QoR 下基线在 fast/typ 各有 3 条 hold 违例（−0.148 /
+5. **基线的 hold**：同 QoR 下基线在 fast/typ 各有 3 条 hold 违例（−0.148 /
    −0.078 ns），ICG 没有。这不是门控问题。§4.4(4) 试过打开
    `RUN_POST_GRT_RESIZER_TIMING`：hold 修好了，但 ICG 侧慢角 setup 从 +0.047 掉到
    −0.594，属于亏本交易，已回退。**剩余**：需要一个只在 fast 角做 hold 修复、且不动
    setup 的配方（例如单独一轮 `repair_timing -hold` 只针对 fast 角，或把 hold 边距
    加在 post-CTS 那一步而不是 post-GRT）。
-3. **时钟门控检查**：flow 目前依赖 Liberty 的 `clock_gating_integrated_cell`
+6. **时钟门控检查**：flow 目前依赖 Liberty 的 `clock_gating_integrated_cell`
    语义，没有显式 `set_clock_gating_check`；门控 enable 的 setup/hold 需要单独确认。
-4. **功耗口径限制**（沿用基线）：零延迟功能库投影，无 SDF/毛刺；四个 CRC kernel
+7. **功耗口径限制**（沿用基线）：零延迟功能库投影，无 SDF/毛刺；四个 CRC kernel
    不驱动 UART/JTAG/MBIST，所以门控域在 ROI 内全程 idle —— 实测的是 idle 域的
    最好情况，UART/JTAG/MBIST 重的负载收益会小得多。
-5. LVS、完整 SAT LEC、真实 ATPG、at-speed capture、IR drop 阈值检查仍未做
+8. LVS、完整 SAT LEC、真实 ATPG、at-speed capture、IR drop 阈值检查仍未做
    （与 `docs/signoff_report.md` 的限制一致）。
-6. 证据仍在 `/var/tmp`，本文件只记录数字与方法；VCD（约 10 GB）不入库。
+9. 证据仍在 `/var/tmp`，本文件只记录数字与方法；VCD（约 10 GB）不入库。
