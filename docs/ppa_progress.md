@@ -274,9 +274,22 @@ typ / fast 的最差组都变成跨域的 `path delay`（`mbist_*_bist_grant` �
 `max_delay`，余量 +0.311）。剩下的瓶颈已经不是"单周期穿过总线 + CSR 解码"，而是 MBIST 授权跨到
 `bist` 域那一段（§8.1）。
 
-代价与未测：面积 +1.09 %、wirelength +1.55 %；**功能功耗没有重测**（+50 触发器、+153 cell，桥
-本身不再组合翻转），要声称功耗影响必须重跑 §5 那套回放。round 5 的净收益是余量：慢角 setup
-+0.047 → +0.311，`sys` 组 +0.047 → +1.431，设计不再有一天几十 ps 的临界组。
+代价：面积 +1.09 %、wirelength +1.55 %。功能功耗按 §5 的同一配方重测（routed ODB + 同轮
+SPEF，routed VCD → activity → OpenSTA，两个 Liberty 视图）：
+
+| workload | 视图 | round 3 | round 5 | Δ |
+|---|---|---:|---:|---:|
+| crc16_sram_seed1 | original | 8.6171 mW | 8.7226 mW | **+1.22 %** |
+| crc16_sram_seed2 | original | 8.6113 mW | 8.7168 mW | +1.22 % |
+| crc16_sram_seed1 | measured_ties | 8.9182 mW | 9.0274 mW | +1.22 % |
+| crc16_sram_seed2 | measured_ties | 8.9203 mW | 9.0295 mW | +1.22 % |
+
+对基线仍是 **−25.6 %**（crc16_sram_seed2：11.7182 → 8.7168 mW）。+1.22 % 比面积 +1.09 % 略高，
+符合"多出来的 50 个 sys 触发器每个周期都在跳"的预期。**两个 crc32 workload 还没测**（每个
+17–21 min 回放、1.5–3.6 GB VCD），所以这一行在 §1 里仍记为"未重测"。
+
+round 5 的净收益是余量：慢角 setup +0.047 → +0.311，`sys` 组 +0.047 → +1.431，设计不再有
+一天几十 ps 的临界组。
 
 ## 5. 功能功耗（routed ODB + 同轮 SPEF，ROI VCD）
 

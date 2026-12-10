@@ -580,5 +580,39 @@
     "hold__ws__nom_typ_1p20V_25C": 0.2595,
     "setup__ws__nom_fast_1p32V_m40C": 0.0251,
     "hold__ws__nom_fast_1p32V_m40C": 0.241
+  },
+  "functional_power": {
+    "method": "same recipe as docs/ppa/power_mt05.json: routed ODB + same-round SPEF, routed VCD activity, OpenSTA power, original and measured_ties Liberty views",
+    "cases": {
+      "original": {
+        "crc16_sram_seed1": {
+          "round3_mw": 8.6171,
+          "round5_mw": 8.7226,
+          "delta_pct": 1.22
+        },
+        "crc16_sram_seed2": {
+          "round3_mw": 8.6113,
+          "round5_mw": 8.7168,
+          "delta_pct": 1.23
+        }
+      },
+      "measured_ties": {
+        "crc16_sram_seed1": {
+          "round3_mw": 8.9182,
+          "round5_mw": 9.0274,
+          "delta_pct": 1.22
+        },
+        "crc16_sram_seed2": {
+          "round3_mw": 8.9203,
+          "round5_mw": 9.0295,
+          "delta_pct": 1.22
+        }
+      }
+    },
+    "missing_cases": [
+      "crc32_rom_seed1",
+      "crc32_rom_seed2"
+    ],
+    "note": "two of four workloads measured; the crc32 replays were not run when this record was written"
   }
 }
