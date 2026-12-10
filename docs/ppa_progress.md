@@ -21,7 +21,8 @@ round 2/3 只改约束与流程开关（§4.4），没有改 RTL 结构。
 
 一句话：sparse 互连被判负；ICG 方向的功能/DFT 早已验证，真正的阻塞点是 QoR 约束缺失
 而不是门控逻辑本身——把 design-wide transition 限值放进 SDC 并打开 post-GRT design
-repair 后，同一套 QoR 下 ICG 与基线都在三个角收敛；ICG 付 +0.94 % 面积换来门控域
+repair 后，ICG 在三个角 setup/hold 全收敛（基线 setup 收敛，但 fast/typ 各 3 条
+hold 违例，见 §4.5 与 §8.4）；ICG 付 +0.94 % 面积换来门控域
 idle 时 **−26.06 … −26.51 %** 的功能功耗（同 QoR 网表实测，四个 workload、两个
 Liberty 视图），wirelength 反而少 1.1 %。
 
