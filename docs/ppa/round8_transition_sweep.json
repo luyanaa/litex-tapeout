@@ -1,0 +1,44 @@
+{
+  "round": 8,
+  "topic": "global transition sweep: A (0.5 ns) against B (0.75 ns)",
+  "why": "all remaining slew violations are our own 0.5 ns target and no cell is outside its Liberty limit any more (round 7), so the target is a pure policy knob: the review asked whether relaxing it recovers repair area without losing the slow-corner margin",
+  "flag": "LITEX_TAPEOUT_MAX_TRANSITION_NS drives both the SDC (examples/gen_vexriscv_soc.py) and the flow configuration (_vexriscv_base), one commit b24e5de, same generator",
+  "runs": {
+    "A": {"tag": "slew-route3", "transition_ns": 0.5, "record": "physical_icg_bist_collar.json / timing_icg_bist_collar.json"},
+    "B": {"tag": "sweep075-route", "transition_ns": 0.75, "record": "physical_icg_sweep075.json / timing_icg_sweep075.json"}
+  },
+  "result": {
+    "stdcell_area_um2": {"A": 494859, "B": 487136, "delta_pct": -1.56},
+    "stdcell_instances": {"A": 28282, "B": 27580, "delta": -702},
+    "wirelength_um": {"A": 1478296, "B": 1481738, "delta_pct": 0.23},
+    "setup_ws_slow_ns": {"A": -0.0477, "B": -0.5181},
+    "setup_violations_slow": {"A": 1, "B": 2},
+    "setup_ws_typ_ns": {"A": 0.8953, "B": 0.5959},
+    "setup_ws_fast_ns": {"A": 1.4505, "B": 1.2579},
+    "hold_ws_fast_ns": {"A": 0.1276, "B": 0.1192},
+    "target_slew_violations": {"A": {"fast": 17, "typ": 62, "slow": 2013},
+                               "B": {"fast": 12, "typ": 89, "slow": 797}},
+    "liberty_slew_violations": {"A": 0, "B": 0},
+    "max_cap": {"A": 6, "B": 8},
+    "max_fanout": {"A": 309, "B": 313},
+    "drc": {"A": 0, "B": 0}
+  },
+  "violators_b": [
+    {"path": "_35676_ -> u_ram/A_BIST_MEN", "group": "path delay", "slack_ns": -0.5181},
+    {"path": "_35676_ -> u_ram/A_BIST_WEN", "group": "path delay", "slack_ns": -0.4316}
+  ],
+  "conclusion": {
+    "verdict": "0.5 ns stays; the sweep point is a loss, not a trade",
+    "reasoning": [
+      "B buys 1.56 % of standard cell area (702 instances) but loses 0.47 ns of slow-corner setup and turns one violation into two",
+      "both new violations are the same sys->bist crossing that violated in A, so the target is not the lever for that path -- repair buffers on it help rather than hurt",
+      "the two hard-limit categories the collar cannot fix are unchanged (max fanout = clock tree leaves, max cap = u_rom A_DOUT nets)",
+      "the trend is monotone in the wrong direction, so C (1.0) and D (1.5) were not run"
+    ],
+    "next": [
+      "the +1.09 % area that round 5 spent on the registered CSR bridge cannot be recovered from repair policy: the slow corner has no margin left to spend (A is already -0.048)",
+      "the structural fix for the sys->bist crossing is to register the ownership grant in the bist domain, which removes this path's sensitivity to repair policy and would let a later sweep actually trade margin for area",
+      "area has to come from structure: register-file banking, UART/JTAG/loader FIFO sizing, shared MBIST"
+    ]
+  }
+}

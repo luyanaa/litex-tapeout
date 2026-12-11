@@ -410,6 +410,38 @@ max fanout 309 条全是时钟树叶（Liberty 8）；max cap 6 条全是 `u_rom
 
 数据：`docs/ppa/round7_bist_collar.json`。
 
+### 4.10 transition sweep：0.75 ns 是亏本交易，不是取舍
+
+round 7 之后所有剩余 slew 违例都是我们自己的 0.5 ns 目标、没有一条违反 Liberty 硬限值，所以这个
+数字终于变成纯粹的策略旋钮——评审要的 A–D sweep 才有意义。为了让对比是单变量的，加了
+`LITEX_TAPEOUT_MAX_TRANSITION_NS`：它同时写进 SDC（generator）和 flow config（`_vexriscv_base`），
+否则 resizer 与 STA 会看两个不同的数（`tests/test_vexriscv_soc.py` 钉住这条契约）。
+
+| 指标 | A：0.5 ns（r7） | B：0.75 ns | 差 |
+|---|---:|---:|---:|
+| stdcell 面积 | 494 859 µm² | **487 136 µm²** | −1.56 % |
+| stdcell 实例 | 28 282 | 27 580 | −702 |
+| wirelength | 1 478 296 | 1 481 738 | +0.23 % |
+| setup WS slow | −0.0477（1 条） | **−0.5181（2 条）** | −0.47 ns |
+| setup WS typ / fast | 0.8953 / 1.4505 | 0.5959 / 1.2579 | 更差 |
+| hold WS fast | 0.1276 | 0.1192 | — |
+| 0.5/0.75 目标违例 fast/typ/slow | 17 / 62 / 2013 | 12 / 89 / 797 | — |
+| 违反 Liberty 的 slew | 0 | 0 | — |
+| max cap / fanout | 6 / 309 | 8 / 313 | — |
+
+结论是**不放宽**：B 收回 1.56 % 面积，代价是 0.47 ns 慢角 setup 并把 1 条违例变成 2 条，两条都在
+同一个 sys→bist 交叉上（`_35676_ → u_ram/A_BIST_MEN`、`A_BIST_WEN`）。趋势在错误方向上单调，
+所以 C（1.0）/D（1.5）没有再跑。
+
+这同时否掉了"用 round 5 松掉的余量回撤 repair 强度"这条路：慢角已经没有余量可花（A 本身就是
+−0.048），而 fast/typ 那 1.45/0.90 ns 的余量 resizer 用不上——repair 按最差角工作。面积只能从结构
+上拿：寄存器堆分 bank、UART/JTAG/loader FIFO 裁剪、共享 MBIST。那条 sys→bist 路径要真正摆脱对这
+类策略的敏感性，得把所有权授权在 `bist` 域寄存一拍（评审 §8.1 的建议），之后 sweep 才有可能真的
+用余量换面积。
+
+数据：`docs/ppa/round8_transition_sweep.json`；B 的报告在
+`sweep075-route/24-openroad-stapostpnr/<corner>/{checks,max,min}.rpt`。
+
 ## 5. 功能功耗（routed ODB + 同轮 SPEF，ROI VCD）
 
 本节数字来自 **round 1 网表**（`icg-route-grt020-allow`）。同 QoR 网表的复测在 §4.5，
