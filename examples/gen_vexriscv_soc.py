@@ -84,7 +84,35 @@ BIST_TO_SYS_MAX_DELAY_NS = 15.0
 #: 0.0186-2.5074 ns index range the delay tables actually characterise.
 #: ``flow/ihp130/vexriscv/config.yaml`` must carry the same number for the
 #: chip-level STA script; ``tests/test_vexriscv_soc.py`` compares the two.
-MAX_TRANSITION_NS = 0.5
+#:
+#: ``LITEX_TAPEOUT_MAX_TRANSITION_NS`` overrides it for a transition sweep.  A
+#: sweep point is only meaningful if the SDC and the flow's
+#: ``MAX_TRANSITION_CONSTRAINT`` move together, so the override has to be given
+#: to both (the harness passes ``--override MAX_TRANSITION_CONSTRAINT=<v>``).
+#: The range is bounded by the cell library: its delay tables are characterised
+#: from 0.0186 to 2.5074 ns, and a limit outside that range is not a policy
+#: choice any more.
+DEFAULT_MAX_TRANSITION_NS = 0.5
+
+
+def _max_transition_ns():
+    raw = os.environ.get("LITEX_TAPEOUT_MAX_TRANSITION_NS")
+    if raw is None or raw.strip() == "":
+        return DEFAULT_MAX_TRANSITION_NS
+    try:
+        value = float(raw)
+    except ValueError:
+        raise SystemExit(
+            "LITEX_TAPEOUT_MAX_TRANSITION_NS must be a number of ns, "
+            f"got {raw!r}")
+    if not 0.0186 <= value <= 2.5074:
+        raise SystemExit(
+            "LITEX_TAPEOUT_MAX_TRANSITION_NS must stay inside the cell "
+            f"library's characterised range 0.0186-2.5074 ns, got {value}")
+    return value
+
+
+MAX_TRANSITION_NS = _max_transition_ns()
 
 #: The SRAM macro's own pin slew limit is 0.380 ns (fast) / 0.476 ns (typ), i.e.
 #: tighter than MAX_TRANSITION_NS, and this OpenSTA's ``set_max_transition``

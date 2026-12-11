@@ -68,6 +68,57 @@ class VexRiscvSoCTest(unittest.TestCase):
             (ROOT / "flow/ihp130/vexriscv/config.yaml").read_text(encoding="utf-8"))
         self.assertEqual(float(profile["MAX_TRANSITION_CONSTRAINT"]), 0.5)
 
+    def test_the_transition_limit_can_be_swept_from_the_environment(self):
+        """One generator, one commit, different flag: the A-D sweep contract.
+
+        The sweep only means something if the limit that the resizer sees and
+        the limit in the SDC are the same number, so both come from
+        ``LITEX_TAPEOUT_MAX_TRANSITION_NS``.  The range is the cell library's
+        characterised index range, not a taste question.
+        """
+        import importlib.util
+        from unittest import mock
+
+        def load(env):
+            with mock.patch.dict(os.environ, env, clear=False):
+                spec = importlib.util.spec_from_file_location(
+                    "gen_vexriscv_soc_sweep",
+                    ROOT / "examples/gen_vexriscv_soc.py")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+            return module.MAX_TRANSITION_NS
+
+        for key in ("LITEX_TAPEOUT_MAX_TRANSITION_NS",):
+            os.environ.pop(key, None)
+        self.assertEqual(load({}), 0.5)
+        self.assertEqual(load({"LITEX_TAPEOUT_MAX_TRANSITION_NS": "0.75"}), 0.75)
+        self.assertEqual(load({"LITEX_TAPEOUT_MAX_TRANSITION_NS": "1.5"}), 1.5)
+        for bad in ("0.001", "3.0", "abc"):
+            with self.assertRaises(SystemExit):
+                load({"LITEX_TAPEOUT_MAX_TRANSITION_NS": bad})
+
+    def test_the_flow_configuration_follows_the_same_sweep_flag(self):
+        """The resizer and the SDC must not disagree during a sweep.
+
+        The SDC comes from the generator, the flow configuration (and through it
+        the chip-level STA script) comes from ``_vexriscv_base``; one environment
+        flag drives both, and unset means the checked-in 0.5 ns.
+        """
+        from unittest import mock
+
+        from litex_tapeout.flow import harden
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LITEX_TAPEOUT_MAX_TRANSITION_NS", None)
+            self.assertEqual(
+                harden._vexriscv_base(ROOT / "build")["MAX_TRANSITION_CONSTRAINT"],
+                0.5)
+        with mock.patch.dict(
+                os.environ, {"LITEX_TAPEOUT_MAX_TRANSITION_NS": "1.0"}):
+            self.assertEqual(
+                harden._vexriscv_base(ROOT / "build")["MAX_TRANSITION_CONSTRAINT"],
+                1.0)
+
     def test_yosys_maps_the_soc_and_keeps_both_macros(self):
         result = subprocess.run(
             [

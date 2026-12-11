@@ -247,7 +247,17 @@ def _vexriscv_base(out):
     old = ROOT / "build/ihp130/vexriscv"
     replacements = {(old / name).resolve(): out / name for name in
                     ("vexriscv.v", "VexRiscv_Min.v", "sram_bb.v", "vexriscv.sdc")}
-    return _relocate_config(yaml.safe_load(source.read_text()), source.parent, replacements)
+    config = _relocate_config(yaml.safe_load(source.read_text()), source.parent,
+                              replacements)
+    # A transition sweep is only a controlled experiment if the number the
+    # resizer works to and the number in the SDC come from the same flag:
+    # ``examples/gen_vexriscv_soc.py`` puts it in the SDC, this puts it in the
+    # flow configuration (and through it in the chip-level STA script).  Unset
+    # means the checked-in value, which ``tests/test_vexriscv_soc.py`` pins.
+    sweep = os.environ.get("LITEX_TAPEOUT_MAX_TRANSITION_NS")
+    if sweep is not None and sweep.strip() != "":
+        config["MAX_TRANSITION_CONSTRAINT"] = float(sweep)
+    return config
 
 
 def _validate_resume_options(resume_run, initial_state, from_step):
