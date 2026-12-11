@@ -384,6 +384,32 @@ chain 26447 cell、+0.12 % 面积），只读宏的 `A_BIST_DIN/BM` 仍钉零。
 
 数据：`docs/ppa/round6_collar.json`；报告在 `slew-route/24-openroad-stapostpnr/<corner>/{checks,max,min}.rpt`。
 
+**round 7：把 collar 扩到 BIST 端口。** 上面那条违例的根因是 BIST 脚上的 slew，所以 collar 覆盖
+`A_BIST_EN/MEN/WEN/REN/ADDR/DIN/BM`（+92 buffer；只读宏的 `A_BIST_DIN/BM` 直接钉零）。结果：
+
+| 指标 | r6（功能脚 collar） | r7（+ BIST 脚） |
+|---|---:|---:|
+| 宏输入脚 slew slow / typ / fast | 0.72 / — / — | **0.0536 / 0.0345 / 0.0236 ns** |
+| 违反 Liberty 限值的 slew（三个角） | 0 / 0 / 0（r6 已清零，但 A_DOUT 6 条是 0.5 目标） | **0 / 0 / 0** |
+| 仅违反 0.5 ns 目标的 slew | 2073 / 38 / 24 | 2013 / 62 / 17 |
+| stdcell 面积 / 实例 | 493 346 µm² / 28 151 | 494 859 µm² / 28 282 |
+| wirelength | 1 432 249 | 1 478 296 |
+| setup WS slow | −0.0532 | **−0.0477**（1 条，路径换了） |
+| setup WS typ / fast | 0.8876 / 1.4552 | 0.8953 / 1.4505 |
+| hold WS fast | 0.0196 | 0.1276 |
+
+剩下这一条不再是宏边界问题：`_35678_ → u_rom/A_BIST_MEN`（`path delay` 组，2.5 ns `max_delay`），
+引脚 slew 已经是 0.054 ns，宏自己的 setup 只剩 **0.337 ns**（之前 0.93 ns），而 combinational
+delay 2.067 ns 里有 **0.933 ns 是 flow 插的两个 repair buffer**（`fanout2775` buf_1 + `wire7784`
+buf_4，落在一个只有 2 个负载的网上）。也就是说：宏边界已经干净，剩下 48 ps 是 repair 强度问题——
+正是下一项 transition sweep 要动的杠杆，而不是继续加 buffer 或放宽 `set_max_delay`。
+
+三个角的 electrical 分类（r7，`checks.rpt` 的 Limit 列）：max slew 违例 **0 条违反硬限值**；
+max fanout 309 条全是时钟树叶（Liberty 8）；max cap 6 条全是 `u_rom/A_DOUT[*]`（宏输出脚
+0.064 pF 限值，实际 0.069–0.121 pF，只能靠把 collar buffer 摆到宏脚旁边解决）。
+
+数据：`docs/ppa/round7_bist_collar.json`。
+
 ## 5. 功能功耗（routed ODB + 同轮 SPEF，ROI VCD）
 
 本节数字来自 **round 1 网表**（`icg-route-grt020-allow`）。同 QoR 网表的复测在 §4.5，

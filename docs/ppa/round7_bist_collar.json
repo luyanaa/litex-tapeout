@@ -1,0 +1,62 @@
+{
+  "round": 7,
+  "topic": "BIST port collar: the round-6 violation was a pin-slew problem, not a constraint problem",
+  "run": {
+    "chain": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/slew-chain4",
+    "route": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/slew-route3",
+    "records": "physical_icg_bist_collar.json / timing_icg_bist_collar.json"
+  },
+  "change": {
+    "collared_bist_pins": ["A_BIST_EN", "A_BIST_MEN", "A_BIST_WEN", "A_BIST_REN",
+                           "A_BIST_ADDR[9:0]", "A_BIST_DIN[31:0]", "A_BIST_BM[31:0]"],
+    "read_only_macro": "u_rom A_BIST_DIN/A_BIST_BM tied to zero: a read-only macro cannot take a BIST write",
+    "buffers_added": 92,
+    "chain_cells": 26447,
+    "chain_stdcell_area_um2": 467527
+  },
+  "result": {
+    "stdcell_area_um2": 494859,
+    "stdcell_instances": 28282,
+    "wirelength_um": 1478296,
+    "setup_ws_slow_ns": -0.0477,
+    "setup_ws_typ_ns": 0.8953,
+    "setup_ws_fast_ns": 1.4505,
+    "hold_ws_fast_ns": 0.1276,
+    "route_drc_errors": 0
+  },
+  "macro_pins": {
+    "input_slew_slow_ns": {"u_rom/A_BIST_MEN": 0.0536, "limit": 2.5074},
+    "input_slew_fast_ns": {"u_rom/A_BIST_MEN": 0.0236, "limit": 0.380},
+    "input_slew_typ_ns": {"u_rom/A_BIST_MEN": 0.0345, "limit": 0.476},
+    "verdict": "no macro input pin violates its own max_transition at any corner; before the collar (round 5) 62 fast and 71 typ did",
+    "remaining": {
+      "max_cap": "6 nets, all u_rom/A_DOUT[2,3,6,7,20,21], 0.0688-0.1213 pF against the macro's 0.064 pF output limit",
+      "why": "the macro output drives wire to the collar buffer; the limit is on the pin, so only placing that buffer against the macro pin shortens it, a stronger buffer does not"
+    }
+  },
+  "electrical_by_source": {
+    "max_slew": {"fast": "17, all 0.5 ns design target", "typ": "62, all design target",
+                 "slow": "2013, all design target", "liberty_limit_violations": 0},
+    "max_fanout": {"all_corners": 309, "cause": "clock tree leaf buffers driving more sinks than the Liberty max_fanout of 8"},
+    "max_capacitance": {"all_corners": 6, "cause": "u_rom A_DOUT nets"}
+  },
+  "remaining_setup_violation": {
+    "path": "_35678_ (sys) -> u_rom/A_BIST_MEN (bist), path group 'path delay', set_max_delay 2.5",
+    "slack_ns": -0.0477,
+    "arrival_ns": 2.2106,
+    "required_ns": 2.163,
+    "macro_setup_ns": 0.337,
+    "cell_delay_ns": 2.067,
+    "repair_buffer_delay_ns": 0.933,
+    "note": "the pin slew is already 0.054 ns, so the macro setup is now intrinsic; 0.93 ns of the 2.07 ns logic delay is two repair buffers (fanout2775 buf_1 + wire7784 buf_4) inserted on a two-load net. The lever is the global transition target, not the macro boundary.",
+    "options": [
+      "global transition sweep (item 4): fewer slew-repair buffers on this net",
+      "raise the sys->bist max_delay from 2.5 to ~3.0 ns with the quasi-static crossing argument",
+      "register the grant in the bist domain so the sys->bist path is FF->FF"
+    ]
+  },
+  "verdict": {
+    "kept": true,
+    "why": "hard-limit slew violations are now zero at all three corners, which is what the collar was for; area cost +0.31 % and wirelength +3.2 % against round 6, and the remaining setup deficit dropped to 48 ps on a path the transition sweep can still shorten"
+  }
+}
