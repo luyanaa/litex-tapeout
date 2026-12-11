@@ -253,12 +253,12 @@ DMA 端口辅助函数会解引用 `self.sdram.crossbar`，这个属性不能留
 **验证**：
 
 - 单元/结构：`pytest tests/` 668 passed / 10 skipped / 2 个已知 nix-shell 链接错误，与改动前一致。
-- 功能：`tests/test_vexriscv_dft_soc.py` 21 passed（含 Icarus 跑 RISC-V 固件）。但这些用例
-  **不经过 CSR 桥**：`0x10000300` 落在 SRAM 区（`rom 0x0`、`sram 0x10000000`、
-  `csr 0xf0000000`，UART bank 基址 `0xf0002800`），CSR 只在 testbench 的
-  `dbus_adr >= 0x3c000000` 计数里被要求出现过至少一次。所以桥改动的证据目前是结构性的
-  （生成的 Verilog 多一级寄存器 + 上游 `Wishbone2CSR(register=True)` 的握手语义），
-  **没有** CSR 读写的仿真用例；补这个用例列在 §8.2。
+- 功能：`tests/test_vexriscv_dft_soc.py` 21 passed（含 Icarus 跑 RISC-V 固件）。但 CSR 覆盖
+  只有"发生过一次"：固件里的 `0x10000300` / `0x1000030c` 落在 **SRAM** 区（`rom 0x0`、
+  `sram 0x10000000`、`csr 0xf0000000`，UART bank 基址 `0xf0002800`），CSR 仅由 testbench
+  的 `dbus_adr >= 0x3c000000` 计数要求非零——具体寄存器、读写方向、读回值都没有断言。所以桥
+  改动的证据目前是结构性的（生成的 Verilog 多一级寄存器 + 上游 `Wishbone2CSR(register=True)`
+  的握手语义）加这条"至少走通一次"的仿真；**缺少**针对 CSR 读写时序的用例，列在 §8.4。
 - 链：`csrreg-chain` 链长 **3 602**（round 3 是 3 552，+50 = 桥内寄存器），全链 shift 0 mismatch。
 - 布图：`csrreg-route`（1 h 45 min），DRC 0、天线违例 0、TNS 全 0。
 
