@@ -325,6 +325,31 @@ round 5 的净收益是余量：慢角 setup +0.047 → +0.311，`sys` 组 +0.04
   "被门控域寄存器 → sys 组合逻辑"路径在 SDC 里的处理方式（同一物理时钟的门控副本，但当前
   按两个 clock domain 约束）。
 
+### 4.8 electrical 违例分类（round 5）
+
+setup/hold/TNS 全绿掩盖了另一类问题：`checks.rpt` 里还有 slew / cap / fanout 违例。把每一行
+的 Limit 列按来源分开后（0.5 = 我们 SDC 里的设计目标，其它 = 单元/宏 Liberty 的硬限制），
+结论和"0.5 ns 太紧"不同：
+
+| 角 | slew 违例 | 其中违反 Liberty | Liberty 限值 | 其中 SRAM 宏输入脚 | 最差宏脚 |
+|---|---:|---:|---:|---:|---|
+| fast | 86 | 62 | 0.380 ns | 62 | `u_rom/A_DIN[19]` 0.877 vs 0.380（−0.497） |
+| typ | 166 | 71 | 0.476 ns | 71 | `u_rom/A_DIN[19]` 1.304 vs 0.476（−0.828） |
+| slow | 2307 | 0 | —（宏为 2.5074） | 107（均为 0.5 目标） | `u_rom/A_DIN[19]` 1.972 vs 0.500（−1.472） |
+
+- slow 角的 2307 条全部是我们**自己的 0.5 ns 目标**，宏脚也在其中，但宏在该角的 Liberty 限值
+  是 2.5074 ns，电气上合法。放宽目标（评审的 A–D sweep）能减少的正是这一类。
+- fast / typ 角的宏输入脚违反的是**宏自己的 `max_transition`**（0.38 / 0.476 ns），量级 2.3×–2.7×，
+  放松 0.5 ns 目标完全不影响它们；这类必须靠给宏输入脚专门缓冲（或确认宏模型的输入 slew 假设）。
+  它同时意味着宏边界上的 STA 用的是外插的延时表，setup/hold 全绿在这个边界上偏乐观。
+- max fanout 的 314–315 条**全部是时钟树叶缓冲**（驱 15–16 个 sink，Liberty 限值 8），是 CTS
+  sink clustering 策略问题，不是逻辑 repair 没做；要么把 leaf fanout 限到 8，要么写成豁免。
+- max cap 每角 30 条，flow 目前的 `report_check_types` 只请求了 `-max_slew -max_fanout`，
+  没有违例清单，还没有分类。
+
+数据：`docs/ppa/electrical_csrreg.json`。这一节把评审"区分真实限制和优化目标"的要求落成可核对
+的数字，并且结论是**两者都存在**，且 fast/typ 的宏脚那一类优先级高于 sweep。
+
 ## 5. 功能功耗（routed ODB + 同轮 SPEF，ROI VCD）
 
 本节数字来自 **round 1 网表**（`icg-route-grt020-allow`）。同 QoR 网表的复测在 §4.5，
@@ -451,9 +476,7 @@ round 5 新增：`tests/test_clock_gating_wakeup.py` 钉住 UART 唤醒窗口与
    `sg13cmos5l_slgcp_1` 补三条 `assign delayed_*` 的模型副本（`_simulatable_icg_model`），
    逻辑不变。
 
-## 8. 未覆盖 / 下一步
-
-1. ~~慢角收敛 / `sys` 组只有 47 ps~~：前者由 §4.4 的 transition 限值 + post-GRT design
+## 8. 未覆盖 / 下一步1. ~~慢角收敛 / `sys` 组只有 47 ps~~：前者由 §4.4 的 transition 限值 + post-GRT design
    repair 闭合；后者由 §4.6 的寄存 CSR 桥结构性地解决（`sys` 组 +0.0465 → +1.4305 ns，
    慢角总余量 +0.311，代价 stdcell +1.09 %）。**新的最差组**是跨域的 `path delay`
    （`mbist_rom|ram_bist_grant` → SRAM BIST 端口，2.5 ns `max_delay`，慢 / typ / fast
@@ -473,24 +496,32 @@ round 5 新增：`tests/test_clock_gating_wakeup.py` 钉住 UART 唤醒窗口与
    需要一个用例：固件经 UART bank（`0xf0002800`）连写 4 字节（不轮询 `txfull`）并读回
    `txfull`/`rxempty`，testbench 同时按 434 cycles/bit 解码 `serial_tx` 并断言 4 帧完整、
    帧间无拉长，结束后 `uart_gate_enable` 能重新落下。它同时验证桥的寄存级与 UART 门控。
-5. ~~TCK 采样约束~~：已改为 clock-pair `set_false_path -hold`（只豁免 hold，
+5. **SRAM 宏输入脚的 slew（P0）**：fast/typ 角 `u_rom`/`u_ram` 的 `A_DIN`/`A_ADDR` 违反的是宏
+   自己的 `max_transition`（0.877 vs 0.380 ns、1.304 vs 0.476 ns，§4.8），不是我们的 0.5 ns
+   目标。要么给宏输入脚单独缓冲/加大驱动，要么确认宏模型在该 slew 下仍成立并写成豁免。修之前，
+   宏边界上的 setup/hold 按"延时表外插"看待。
+6. **CTS leaf fanout 与 max cap**：314–315 条 fanout 违例全部是时钟树叶缓冲（驱 15–16 个
+   sink，Liberty `max_fanout` 8），需要把 CTS sink clustering 限到 8（代价是更多时钟缓冲）或者
+   写成带理由的豁免；max cap 每角 30 条要先让 flow 输出 `report_check_types -max_cap -violators`
+   清单才能分类（目前只请求了 `-max_slew -max_fanout`）。
+7. ~~TCK 采样约束~~：已改为 clock-pair `set_false_path -hold`（只豁免 hold，
    见 §4.4(3)）。**剩余**：这条例外是 clock-pair 级而不是 pin 级，理由与限制都写在
    注释里；如果将来出现第二条 TCK→sys 数据通路，它不再被单独约束，需要重新审视。
-6. ~~功能功耗要按新网表复测~~：已按同 QoR 网表重测（`power_chain_mt05.sh base|icg`），
+8. ~~功能功耗要按新网表复测~~：已按同 QoR 网表重测（`power_chain_mt05.sh base|icg`），
    收益 **−26.06 … −26.51 %**（original）／−26.11 … −26.45 %（measured_ties），
    见 §4.5。**剩余**：VCD 迹线（每 case 1.5–3.6 GB）用完即删，只保留每 case 的
    activity JSON 与功耗报告；要重跑必须重新回放。
-7. **基线的 hold**：同 QoR 下基线在 fast/typ 各有 3 条 hold 违例（−0.148 /
+9. **基线的 hold**：同 QoR 下基线在 fast/typ 各有 3 条 hold 违例（−0.148 /
    −0.078 ns），ICG 没有。这不是门控问题。§4.4(4) 试过打开
    `RUN_POST_GRT_RESIZER_TIMING`：hold 修好了，但 ICG 侧慢角 setup 从 +0.047 掉到
    −0.594，属于亏本交易，已回退。**剩余**：需要一个只在 fast 角做 hold 修复、且不动
    setup 的配方（例如单独一轮 `repair_timing -hold` 只针对 fast 角，或把 hold 边距
    加在 post-CTS 那一步而不是 post-GRT）。
-8. **时钟门控检查**：flow 目前依赖 Liberty 的 `clock_gating_integrated_cell`
+10. **时钟门控检查**：flow 目前依赖 Liberty 的 `clock_gating_integrated_cell`
    语义，没有显式 `set_clock_gating_check`；门控 enable 的 setup/hold 需要单独确认。
-9. **功耗口径限制**（沿用基线）：零延迟功能库投影，无 SDF/毛刺；四个 CRC kernel
+11. **功耗口径限制**（沿用基线）：零延迟功能库投影，无 SDF/毛刺；四个 CRC kernel
    不驱动 UART/JTAG/MBIST，所以门控域在 ROI 内全程 idle —— 实测的是 idle 域的
    最好情况，UART/JTAG/MBIST 重的负载收益会小得多。
-10. LVS、完整 SAT LEC、真实 ATPG、at-speed capture、IR drop 阈值检查仍未做
+12. LVS、完整 SAT LEC、真实 ATPG、at-speed capture、IR drop 阈值检查仍未做
    （与 `docs/signoff_report.md` 的限制一致）。
-11. 证据仍在 `/var/tmp`，本文件只记录数字与方法；VCD（约 10 GB）不入库。
+13. 证据仍在 `/var/tmp`，本文件只记录数字与方法；VCD（约 10 GB）不入库。

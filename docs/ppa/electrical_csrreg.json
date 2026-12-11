@@ -1,0 +1,134 @@
+{
+  "round": 5,
+  "run": "rtl_icg/runs/csrreg-route",
+  "source": "24-openroad-stapostpnr/<corner>/checks.rpt (report_check_types -max_slew -max_fanout -violators)",
+  "method": "Each violator row carries the limit OpenROAD actually applied. A limit of 0.500000 is the design target from set_max_transition 0.500 in the SDC; any other limit is the Liberty value of the cell or macro pin, which is a hard characterisation bound.",
+  "corners": {
+    "fast": {
+      "corner": "nom_fast_1p32V_m40C",
+      "max_slew": {
+        "violators": 86,
+        "against_design_target_0p5": 24,
+        "against_liberty_limit": 62,
+        "liberty_limits_seen": [
+          0.38
+        ],
+        "sram_macro_pin_violators": 62,
+        "sram_macro_worst": {
+          "pin": "u_rom/A_DIN[19]",
+          "limit": 0.38,
+          "value": 0.877494,
+          "slack": -0.497494
+        },
+        "worst_design_target": {
+          "pin": "_28879_/A1",
+          "limit": 0.5,
+          "value": 0.87803,
+          "slack": -0.37803
+        }
+      },
+      "max_fanout": {
+        "violators": 314,
+        "limits": [
+          8.0
+        ],
+        "all_clock_leaves": true,
+        "worst": {
+          "pin": "clkbuf_0_bist_clk_regs/X",
+          "limit": 8.0,
+          "value": 16.0,
+          "slack": -8.0
+        },
+        "max_fanout_value": 16.0
+      }
+    },
+    "typ": {
+      "corner": "nom_typ_1p20V_25C",
+      "max_slew": {
+        "violators": 166,
+        "against_design_target_0p5": 95,
+        "against_liberty_limit": 71,
+        "liberty_limits_seen": [
+          0.476
+        ],
+        "sram_macro_pin_violators": 71,
+        "sram_macro_worst": {
+          "pin": "u_rom/A_DIN[19]",
+          "limit": 0.476,
+          "value": 1.30412,
+          "slack": -0.82812
+        },
+        "worst_design_target": {
+          "pin": "_28879_/A1",
+          "limit": 0.5,
+          "value": 1.262594,
+          "slack": -0.762594
+        }
+      },
+      "max_fanout": {
+        "violators": 314,
+        "limits": [
+          8.0
+        ],
+        "all_clock_leaves": true,
+        "worst": {
+          "pin": "clkbuf_0_bist_clk_regs/X",
+          "limit": 8.0,
+          "value": 16.0,
+          "slack": -8.0
+        },
+        "max_fanout_value": 16.0
+      }
+    },
+    "slow": {
+      "corner": "nom_slow_1p08V_125C",
+      "max_slew": {
+        "violators": 2307,
+        "against_design_target_0p5": 2307,
+        "against_liberty_limit": 0,
+        "liberty_limits_seen": [],
+        "sram_macro_pin_violators": 107,
+        "sram_macro_worst": {
+          "pin": "u_rom/A_DIN[19]",
+          "limit": 0.5,
+          "value": 1.971794,
+          "slack": -1.471794
+        },
+        "worst_design_target": {
+          "pin": "u_rom/A_DIN[19]",
+          "limit": 0.5,
+          "value": 1.971794,
+          "slack": -1.471794
+        }
+      },
+      "max_fanout": {
+        "violators": 314,
+        "limits": [
+          8.0
+        ],
+        "all_clock_leaves": true,
+        "worst": {
+          "pin": "clkbuf_0_bist_clk_regs/X",
+          "limit": 8.0,
+          "value": 16.0,
+          "slack": -8.0
+        },
+        "max_fanout_value": 16.0
+      }
+    }
+  },
+  "max_cap": {
+    "violators_per_corner": {
+      "fast": 30,
+      "typ": 30,
+      "slow": 30
+    },
+    "status": "count known from the OpenROAD metric; the flow does not request -max_cap -violators, so the nets are not classified yet",
+    "next": "run report_check_types -max_cap -violators on the final ODB and separate macro/clock nets from logic nets"
+  },
+  "findings": [
+    "The fast and typ slew violators are dominated by the SRAM macro input pins (62 of 86 at fast, 71 of 166 at typ) and they violate the macro's own max_transition: 0.877 ns against 0.380 ns at fast, 1.304 ns against 0.476 ns at typ. Relaxing the 0.5 ns design target does not touch these.",
+    "At slow the macro limit is 2.5074 ns, so all 2307 slow slew violators are against the design target only.",
+    "All max-fanout violators are clock-tree leaf buffers driving 15-16 sinks against the Liberty limit of 8; that is a CTS sink-clustering policy decision, not a logic-repair miss."
+  ]
+}
