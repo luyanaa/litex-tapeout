@@ -32,10 +32,14 @@ def ihp_sram_model_sources():
                    "sg13cmos5l_sram" / "verilog")
     macro = verilog_dir / "RM_IHPSG13_1P_1024x32_c2_bm_bist.v"
     core = verilog_dir / "RM_IHPSG13_1P_core_behavioral_bm_bist.v"
-    for path in (macro, core):
+    # WishboneSRAM drives every macro pin through a real sg13cmos5l_buf_4.
+    stdcell_dir = verilog_dir.parents[1] / "sg13cmos5l_stdcell" / "verilog"
+    stdcell = stdcell_dir / "sg13cmos5l_stdcell.v"
+    udp = stdcell_dir / "sg13cmos5l_udp.v"
+    for path in (macro, core, stdcell, udp):
         if not path.is_file():
-            raise SystemExit(f"missing IHP SRAM model: {path}")
-    return [macro, core]
+            raise SystemExit(f"missing IHP model: {path}")
+    return [macro, core, stdcell, udp]
 
 
 def check_results(results_xml):

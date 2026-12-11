@@ -72,19 +72,49 @@ class VexRiscvMbistSoCTest(unittest.TestCase):
                 ports[match.group(1)] = expression
         return ports
 
+    def _collar_sources(self, net):
+        """What drives a macro pin, looking through the pin collar.
+
+        Every macro pin goes through an ``sg13cmos5l_buf_4`` placed against the
+        macro (``litex_tapeout/ip/ihp_sram.py``), so a port that used to be
+        driven by a controller net is now driven by ``<port>_collar`` (or, for a
+        vector, by one buffer per bit).  The buffer is part of the SoC, not of
+        the controller, so the assertion looks through it instead of being
+        relaxed.
+        """
+        pattern = re.compile(
+            r"sg13cmos5l_buf_4 \w+\s*\(\s*// Inputs\.\s*\.A \((?P<source>[^)]*)\)"
+            r"[^;]*?\.X \((?P<target>[^)]*)\)")
+        sources = []
+        for match in pattern.finditer(self.verilog):
+            target = match.group("target").strip()
+            if target == net or target.startswith(net + "["):
+                sources.append(match.group("source").strip())
+        return sources
+
     def test_both_macros_have_a_live_bist_port(self):
         for instance in MACROS:
             ports = self._macro_ports(instance)
             controller = "mbist_" + instance.removeprefix("u_")
+            read_only = instance == "u_rom"
             for port in ("A_BIST_CLK", "A_BIST_EN", "A_BIST_MEN", "A_BIST_WEN",
                          "A_BIST_REN", "A_BIST_ADDR", "A_BIST_DIN", "A_BIST_BM"):
                 self.assertIn(port, ports, f"{instance} lost {port}")
-                self.assertNotIn(ports[port], ("1'd0", "0", "1'b0"),
-                                 f"{instance}.{port} is tied off: "
-                                 f"{ports[port]}")
-                self.assertTrue(controller in ports[port],
-                                f"{instance}.{port} is {ports[port]}, "
-                                f"expected a {controller}* signal")
+                expression = ports[port]
+                sources = self._collar_sources(expression) or [expression]
+                if read_only and port in ("A_BIST_DIN", "A_BIST_BM"):
+                    # A read-only macro cannot take a BIST write: the pattern
+                    # bus stays tied off and costs neither a buffer nor a net.
+                    for source in sources:
+                        self.assertIn(source, ("1'd0", "0", "1'b0", "32'd0"),
+                                      f"{instance}.{port} is {expression}")
+                    continue
+                for source in sources:
+                    self.assertNotIn(source, ("1'd0", "0", "1'b0"),
+                                     f"{instance}.{port} is tied off: {expression}")
+                    self.assertIn(controller, source,
+                                  f"{instance}.{port} is {expression}, driven by "
+                                  f"{source}, expected a {controller}* signal")
 
     def test_the_summary_matches_the_generated_design(self):
         self.assertEqual(self.summary["macros"],

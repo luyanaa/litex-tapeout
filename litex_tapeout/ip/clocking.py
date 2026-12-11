@@ -97,8 +97,6 @@ _LIBRARY_CELLS = (
     ("sg13cmos5l_slgcp_1", (("input", "CLK"), ("input", "GATE"),
                             ("input", "SCE"), ("output", "GCLK"))),
     ("sg13cmos5l_inv_1", (("input", "A"), ("output", "Y"))),
-    # Data-path buffer used as the SRAM macro pin collar (ip/ihp_sram.py).
-    ("sg13cmos5l_buf_4", (("input", "A"), ("output", "X"))),
 )
 
 

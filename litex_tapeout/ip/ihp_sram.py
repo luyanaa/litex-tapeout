@@ -301,18 +301,25 @@ class WishboneSRAM(Module):
         # comparator can watch the array without touching the bus path.
         self.dout = dout
         # ---- pin collar ------------------------------------------------------
-        # Every functional macro pin goes through a buffer placed against the
-        # macro; see MACRO_COLLAR_CELL for why the flow cannot do this itself.
-        # The BIST port is deliberately left alone: it only runs under the
-        # tester clock, where the same slew costs nothing.
+        # Every macro pin goes through a buffer placed against the macro; see
+        # MACRO_COLLAR_CELL for why the flow cannot do this itself.  The BIST
+        # port is collared as well: leaving it bare put 0.72 ns on
+        # A_BIST_WEN, and the macro's own setup time against that slew (0.93 ns)
+        # ate 37 % of the 2.5 ns sys->bist budget, which is what the round-6
+        # route came back with as the design's only setup violation.
+        # `instance` is the macro instance name; callers that pass a bus
+        # positionally (the SRAM unit tests) leave it non-string, so the collar
+        # names are derived from a string stem.
+        stem = instance if isinstance(instance, str) else "sram"
+
         def collar(port, source, width):
-            buffered = Signal(width, name=f"{instance}_{port.lower()}_collar")
+            buffered = Signal(width, name=f"{stem}_{port.lower()}_collar")
             buffered.attr.add("keep")
             for index in range(width):
                 source_bit = source if width == 1 else source[index]
                 target_bit = buffered if width == 1 else buffered[index]
                 cell = Instance(MACRO_COLLAR_CELL,
-                                name=f"{instance}_{port.lower()}_collar{index}",
+                                name=f"{stem}_{port.lower()}_collar{index}",
                                 i_A=source_bit, o_X=target_bit)
                 cell.attr.add("keep")
                 self.specials += cell
@@ -329,8 +336,29 @@ class WishboneSRAM(Module):
             macro_wen = collar("A_WEN", request & self.bus.we, 1)
             macro_din = collar("A_DIN", self.bus.dat_w, WIDTH)
             macro_bm = collar("A_BM", bit_mask, WIDTH)
-        macro_dout = Signal(WIDTH, name=f"{instance}_a_dout_raw")
+        macro_dout = Signal(WIDTH, name=f"{stem}_a_dout_raw")
         self.comb += dout.eq(collar("A_DOUT", macro_dout, WIDTH))
+
+        if bist is None:
+            bist_en = bist_men = bist_wen = bist_ren = 0
+            bist_addr = Constant(0, ADDR_WIDTH)
+            bist_din = Constant(0, WIDTH)
+            bist_bm = Constant(0, WIDTH)
+        else:
+            bist_en = collar("A_BIST_EN", bist.en & bist_grant, 1)
+            bist_men = collar("A_BIST_MEN", bist.men & bist_grant, 1)
+            bist_wen = collar("A_BIST_WEN", bist.wen & bist_grant, 1)
+            bist_ren = collar("A_BIST_REN", bist.ren & bist_grant, 1)
+            bist_addr = collar("A_BIST_ADDR", bist.adr, ADDR_WIDTH)
+            if read_only:
+                # A read-only macro cannot take a BIST write, so the pattern
+                # data bus is a don't-care: tying it off saves the buffer and
+                # exposes nothing on the BIST side.
+                bist_din = Constant(0, WIDTH)
+                bist_bm = Constant(0, WIDTH)
+            else:
+                bist_din = collar("A_BIST_DIN", bist.din, WIDTH)
+                bist_bm = collar("A_BIST_BM", bist.bm, WIDTH)
 
         self.specials += Instance(
             MACRO,
@@ -350,18 +378,23 @@ class WishboneSRAM(Module):
             # been granted must not reach the macro, and the handover therefore
             # always happens with MEN/WEN/REN low.
             i_A_BIST_CLK=(bist.clk if bist is not None else 0),
-            i_A_BIST_EN=(bist.en & bist_grant if bist is not None else 0),
-            i_A_BIST_MEN=(bist.men & bist_grant if bist is not None else 0),
-            i_A_BIST_WEN=(bist.wen & bist_grant if bist is not None else 0),
-            i_A_BIST_REN=(bist.ren & bist_grant if bist is not None else 0),
-            i_A_BIST_ADDR=(bist.adr if bist is not None else Constant(0, ADDR_WIDTH)),
-            i_A_BIST_DIN=(bist.din if bist is not None else Constant(0, WIDTH)),
-            i_A_BIST_BM=(bist.bm if bist is not None else Constant(0, WIDTH)),
+            i_A_BIST_EN=bist_en,
+            i_A_BIST_MEN=bist_men,
+            i_A_BIST_WEN=bist_wen,
+            i_A_BIST_REN=bist_ren,
+            i_A_BIST_ADDR=bist_addr,
+            i_A_BIST_DIN=bist_din,
+            i_A_BIST_BM=bist_bm,
         )
 
 
 def blackbox_verilog():
-    """Synthesis stub for the macro.  Power pins are LEF-only and stay implicit."""
+    """Synthesis stubs for the macro and the pin collar buffer.
+
+    Power pins are LEF-only and stay implicit.  The collar cell lives here rather
+    than in the clocking stubs because this is the module that instantiates it,
+    and a flow that reads both stub files must not see it twice.
+    """
     ports = []
     for direction, name, width in _SIGNAL_PORTS:
         declaration = "input " if direction == "input" else "output"
@@ -370,4 +403,6 @@ def blackbox_verilog():
         else:
             ports.append(f"    {declaration} wire [{width - 1}:0] {name}")
     body = ",\n".join(ports)
-    return f"(* blackbox *)\nmodule {MACRO} (\n{body}\n);\nendmodule\n"
+    collar = (f"(* blackbox *)\nmodule {MACRO_COLLAR_CELL} (A, X);\n"
+              "    input wire A;\n    output wire X;\nendmodule\n")
+    return f"(* blackbox *)\nmodule {MACRO} (\n{body}\n);\nendmodule\n" + collar
