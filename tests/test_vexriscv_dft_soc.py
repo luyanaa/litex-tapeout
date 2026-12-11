@@ -202,6 +202,163 @@ endmodule
         self.assertIn("CPU_RAW_PASS", result.stdout)
         print(result.stdout.strip())
 
+    def test_the_uart_clock_gate_survives_a_transmit_burst(self):
+        """Four back-to-back CSR writes must not let the UART gate close early.
+
+        ``uart_activity`` is level based (``uart.source`` is the *transmit*
+        stream: LiteX wires ``tx_fifo.source`` to it and on to ``phy.sink``), so
+        the FIFO being non-empty is what holds the gate open; the hold window
+        only has to cover the frame the PHY is still shifting afterwards.  This
+        test closes that argument with a simulation instead of a comment: the
+        firmware writes A/B/C/D into ``uart.rxtx`` without ever polling
+        ``txfull``, then spins, while the testbench decodes ``serial_tx`` at the
+        nominal 434-cycle bit period (50 MHz / 115200) and checks that
+
+          * all four frames arrive intact and in order,
+          * the gate falls only after the last frame has left the PHY, and
+          * it does fall, within the 13-bit hold window plus one frame.
+        """
+        if not shutil.which("iverilog") or not shutil.which("vvp"):
+            self.skipTest("Icarus Verilog is required")
+        libraries = pdk_root() / DEFAULT_PROCESS / "libs.ref"
+        sources = [
+            libraries / "sg13cmos5l_sram/verilog/RM_IHPSG13_1P_1024x32_c2_bm_bist.v",
+            libraries / "sg13cmos5l_sram/verilog/RM_IHPSG13_1P_core_behavioral_bm_bist.v",
+            _simulatable_icg_model(libraries, self.build_dir),
+            libraries / "sg13cmos5l_stdcell/verilog/sg13cmos5l_udp.v",
+        ]
+        for path in sources:
+            self.assertTrue(path.is_file(), str(path))
+        # Straight-line code in ROM: point x5 at the uart CSR bank (0xf000_2800),
+        # write four bytes with a byte store each, read one CSR (the read path
+        # through the bridge), spin ~24k cycles (the CPU needs ~12 cycles per
+        # loop iteration here), then store a marker in SRAM so the testbench
+        # knows the firmware got past the burst.
+        program = [
+            (0x000, 0xF00032B7),   # lui   x5, 0xf0003
+            (0x004, 0x80028293),   # addi  x5, x5, -2048     -> 0xf000_2800
+            (0x008, 0x04100313),   # addi  x6, x0, 0x41      'A'
+            (0x00C, 0x00628023),   # sb    x6, 0(x5)
+            (0x010, 0x04200313),   # addi  x6, x0, 0x42      'B'
+            (0x014, 0x00628023),   # sb    x6, 0(x5)
+            (0x018, 0x04300313),   # addi  x6, x0, 0x43      'C'
+            (0x01C, 0x00628023),   # sb    x6, 0(x5)
+            (0x020, 0x04400313),   # addi  x6, x0, 0x44      'D'
+            (0x024, 0x00628023),   # sb    x6, 0(x5)
+            (0x028, 0x0042A503),   # lw    x10, 4(x5)        CSR read
+            (0x02C, 0x000015B7),   # lui   x11, 0x1          4096
+            (0x030, 0x80058593),   # addi  x11, x11, -2048   -> 2048 iterations
+            (0x034, 0xFFF58593),   # addi  x11, x11, -1
+            (0x038, 0xFE059EE3),   # bne   x11, x0, -4        ~25k cycles
+            (0x03C, 0x100004B7),   # lui   x9, 0x10000       SRAM
+            (0x040, 0x5A500513),   # addi  x10, x0, 0x5a5
+            (0x044, 0x00A4A023),   # sw    x10, 0(x9)        drained marker
+            (0x048, 0x0000006F),   # jal   x0, 0
+        ]
+        image = [0x00000013] * 1024
+        for address, word in program:
+            image[address // 4] = word
+        (self.build_dir / "firmware.hex").write_text(
+            "".join(f"{word:08x}\n" for word in image))
+        (self.build_dir / "uart_tb.v").write_text(r"""
+`timescale 1ns/1ps
+module tb;
+  reg clk = 0, rst = 1, tck = 0, trst_n = 0;
+  always #10 clk = ~clk;
+  always #50 tck = ~tck;
+  wire serial_tx;
+  vexriscv dut (
+    .sys_clk(clk), .sys_rst(rst), .bist_clk(1'b0),
+    .jtag_tck(tck), .jtag_tms(1'b1), .jtag_tdi(1'b0), .jtag_trst_n(trst_n),
+    .jtag_tdo(), .jtag_tdo_oe(),
+    .test_mode(1'b0), .test_reset(1'b0), .mbist_start(1'b0),
+    .scan_capture(1'b0), .scan_enable(1'b0), .scan_in(1'b0), .scan_out(),
+    .serial_rx(1'b1), .serial_tx(serial_tx),
+    .serial_loader_rx(1'b1), .serial_loader_tx());
+
+  localparam integer BIT   = 434;        // 50 MHz / 115200
+  localparam integer HOLD  = 8191;       // 13-bit activity-hold window
+
+  integer cycles = 0, frames = 0, last_frame_end = 0, i;
+  integer marker_cycle = -1, gate_fell_cycle = -1;
+  reg [7:0] decoded [0:7];
+  reg [7:0] rx_byte;
+  reg marker_seen = 0;
+
+  initial begin
+    $readmemh("firmware.hex", dut.u_rom.i_SRAM_1P_behavioral_bm_bist.memory);
+    repeat (12) @(negedge clk);
+    rst = 0;
+    trst_n = 1;
+  end
+
+  always @(posedge clk) begin
+    if (!rst) cycles = cycles + 1;
+    if (!marker_seen && dut.u_ram.i_SRAM_1P_behavioral_bm_bist.memory[0] === 32'h5a5) begin
+      marker_seen = 1;
+      marker_cycle = cycles;
+    end
+    if (marker_seen && gate_fell_cycle < 0 && !dut.uart_gate_enable)
+      gate_fell_cycle = cycles;
+  end
+
+  // 8N1 receiver: sample mid-bit at the nominal 434-cycle bit period.  A gate
+  // that closes inside a frame shows up as a wrong byte or a low stop bit.
+  initial begin : uart_monitor
+    forever begin
+      @(negedge serial_tx);
+      repeat (BIT + BIT/2) @(posedge clk);
+      for (i = 0; i < 8; i = i + 1) begin
+        rx_byte[i] = serial_tx;
+        repeat (BIT) @(posedge clk);
+      end
+      if (serial_tx !== 1'b1) $fatal(1, "UART stop bit low: frame truncated");
+      decoded[frames] = rx_byte;
+      frames = frames + 1;
+      last_frame_end = cycles;
+      $display("UART_FRAME %0d byte=%02x cycle=%0d", frames, rx_byte, cycles);
+    end
+  end
+
+  initial begin
+    repeat (90000) @(negedge clk);
+    $fatal(1, "timeout: frames=%0d marker=%0d gate_fell=%0d",
+           frames, marker_cycle, gate_fell_cycle);
+  end
+
+  always @(negedge clk) begin
+    if (marker_seen && frames >= 4 && gate_fell_cycle > 0) begin
+      if (gate_fell_cycle < last_frame_end)
+        $fatal(1, "gate closed at %0d, before the last frame ended at %0d",
+               gate_fell_cycle, last_frame_end);
+      if (gate_fell_cycle > last_frame_end + HOLD + 2 * BIT)
+        $fatal(1, "gate stayed open %0d cycles past the last frame",
+               gate_fell_cycle - last_frame_end);
+      if (frames != 4) $fatal(1, "expected 4 frames, saw %0d", frames);
+      if (decoded[0] !== 8'h41 || decoded[1] !== 8'h42 ||
+          decoded[2] !== 8'h43 || decoded[3] !== 8'h44)
+        $fatal(1, "bad bytes %02x %02x %02x %02x",
+               decoded[0], decoded[1], decoded[2], decoded[3]);
+      $display("UART_GATE_PASS frames=%0d last_frame_end=%0d gate_fell=%0d hold=%0d",
+               frames, last_frame_end, gate_fell_cycle,
+               gate_fell_cycle - last_frame_end);
+      $finish;
+    end
+  end
+endmodule
+""")
+        result = subprocess.run(
+            ["iverilog", "-g2012", "-DFUNCTIONAL", "-s", "tb", "-o", "uart.vvp",
+             "uart_tb.v", "vexriscv.v", "VexRiscv_Min.v", *map(str, sources)],
+            cwd=self.build_dir, text=True, capture_output=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = subprocess.run(
+            ["vvp", "-n", "uart.vvp"], cwd=self.build_dir,
+            text=True, capture_output=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("UART_GATE_PASS", result.stdout)
+        print(result.stdout.strip())
+
     def test_the_jtag_command_cdc_samples_the_shift_register(self):
         # Update-DR and update_value are updated on the same TCK edge; the
         # CDC must take the stable shift payload, not the register that is

@@ -37,14 +37,20 @@ from harness import harness_verilog  # noqa: E402
 
 def ihp_sram_model_sources():
     from litex_tapeout.pdk import pdk_root
-    verilog_dir = (pdk_root() / "ihp-sg13cmos5l" / "libs.ref" /
-                   "sg13cmos5l_sram" / "verilog")
+    ref = pdk_root() / "ihp-sg13cmos5l" / "libs.ref"
+    verilog_dir = ref / "sg13cmos5l_sram" / "verilog"
     macro = verilog_dir / "RM_IHPSG13_1P_1024x32_c2_bm_bist.v"
     core = verilog_dir / "RM_IHPSG13_1P_core_behavioral_bm_bist.v"
-    for path in (macro, core):
+    # WishboneSRAM puts a real sg13cmos5l_buf_4 against every macro pin (the
+    # macro's own pin-slew limit is tighter than the design target, and the
+    # flow cannot constrain a pin), so the stdcell models are needed here too.
+    stdcell = (ref / "sg13cmos5l_stdcell" / "verilog" /
+               "sg13cmos5l_stdcell.v")
+    udp = ref / "sg13cmos5l_stdcell" / "verilog" / "sg13cmos5l_udp.v"
+    for path in (macro, core, stdcell, udp):
         if not path.is_file():
-            raise SystemExit(f"missing IHP SRAM model: {path}")
-    return [macro, core]
+            raise SystemExit(f"missing IHP model: {path}")
+    return [macro, core, stdcell, udp]
 
 
 def check_results(results_xml):

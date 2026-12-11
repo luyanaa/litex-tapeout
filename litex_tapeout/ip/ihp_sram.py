@@ -32,6 +32,18 @@ from litex.soc.interconnect import wishbone
 
 
 MACRO = "RM_IHPSG13_1P_1024x32_c2_bm_bist"
+
+#: Data-path buffer instantiated against every functional macro pin.
+#:
+#: The macro's Liberty caps its own pin slew at 0.380 ns (fast) and 0.476 ns
+#: (typ), tighter than the 0.5 ns design target, while the resizer only honours
+#: an SDC number and this OpenSTA's ``set_max_transition`` accepts a design or a
+#: clock but not a pin.  Routed, the two macros came back with 0.88 ns (fast) and
+#: 1.30 ns (typ) on A_DIN/A_ADDR: a hard characterisation bound missed by
+#: 2.3x-2.7x, which also means the macro's delay tables were being extrapolated.
+#: One buffer per pin, placed against the macro, leaves a short net on the macro
+#: side and a normal logic pin (2.5074 ns Liberty limit) on the long side.
+MACRO_COLLAR_CELL = "sg13cmos5l_buf_4"
 DEPTH = 1024
 WIDTH = 32
 ADDR_WIDTH = 10
@@ -288,18 +300,50 @@ class WishboneSRAM(Module):
         # The macro's read data register (``A_DOUT``), exposed so a BIST
         # comparator can watch the array without touching the bus path.
         self.dout = dout
+        # ---- pin collar ------------------------------------------------------
+        # Every functional macro pin goes through a buffer placed against the
+        # macro; see MACRO_COLLAR_CELL for why the flow cannot do this itself.
+        # The BIST port is deliberately left alone: it only runs under the
+        # tester clock, where the same slew costs nothing.
+        def collar(port, source, width):
+            buffered = Signal(width, name=f"{instance}_{port.lower()}_collar")
+            buffered.attr.add("keep")
+            for index in range(width):
+                source_bit = source if width == 1 else source[index]
+                target_bit = buffered if width == 1 else buffered[index]
+                cell = Instance(MACRO_COLLAR_CELL,
+                                name=f"{instance}_{port.lower()}_collar{index}",
+                                i_A=source_bit, o_X=target_bit)
+                cell.attr.add("keep")
+                self.specials += cell
+            return buffered
+
+        macro_men = collar("A_MEN", request, 1)
+        macro_ren = collar("A_REN", request & ~self.bus.we, 1)
+        macro_addr = collar("A_ADDR", self.bus.adr[:ADDR_WIDTH], ADDR_WIDTH)
+        if read_only:
+            macro_wen = Constant(0)
+            macro_din = Constant(0, WIDTH)
+            macro_bm = Constant(0, WIDTH)
+        else:
+            macro_wen = collar("A_WEN", request & self.bus.we, 1)
+            macro_din = collar("A_DIN", self.bus.dat_w, WIDTH)
+            macro_bm = collar("A_BM", bit_mask, WIDTH)
+        macro_dout = Signal(WIDTH, name=f"{instance}_a_dout_raw")
+        self.comb += dout.eq(collar("A_DOUT", macro_dout, WIDTH))
+
         self.specials += Instance(
             MACRO,
             name=instance,
             i_A_CLK=ClockSignal("sys"),
-            i_A_MEN=request,
-            i_A_WEN=0 if read_only else request & self.bus.we,
-            i_A_REN=request & ~self.bus.we,
-            i_A_ADDR=self.bus.adr[:ADDR_WIDTH],
-            i_A_DIN=self.bus.dat_w,
+            i_A_MEN=macro_men,
+            i_A_WEN=macro_wen,
+            i_A_REN=macro_ren,
+            i_A_ADDR=macro_addr,
+            i_A_DIN=macro_din,
             i_A_DLY=1,
-            o_A_DOUT=dout,
-            i_A_BM=bit_mask,
+            o_A_DOUT=macro_dout,
+            i_A_BM=macro_bm,
             # BIST access is opt-in: without a controller the ports stay tied
             # off, exactly as before, so an existing design is unchanged.  The
             # whole group is gated by ``grant``: a BIST request that has not yet

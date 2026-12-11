@@ -86,6 +86,13 @@ BIST_TO_SYS_MAX_DELAY_NS = 15.0
 #: chip-level STA script; ``tests/test_vexriscv_soc.py`` compares the two.
 MAX_TRANSITION_NS = 0.5
 
+#: The SRAM macro's own pin slew limit is 0.380 ns (fast) / 0.476 ns (typ), i.e.
+#: tighter than MAX_TRANSITION_NS, and this OpenSTA's ``set_max_transition``
+#: only takes a design or a clock -- a pin-level constraint is rejected with
+#: "unsupported object type Pin".  ``litex_tapeout.ip.ihp_sram`` therefore puts a
+#: real buffer cell against every functional macro pin (see MACRO_COLLAR_CELL):
+#: that is what keeps the macro inside its characterisation tables.
+
 
 class VexRiscvSoC(SoCCore):
     def __init__(self, platform, clk, rst, with_mbist=False, test_mode=None,
