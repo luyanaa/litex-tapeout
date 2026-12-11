@@ -15,7 +15,8 @@
   "chain_check": {
     "cells": 3602,
     "mismatches": 0,
-    "round3_cells": 3602
+    "round3_cells": 3552,
+    "note": "scan_check_icg.py overwrites its own record, so the round-3 value is taken from the committed docs/ppa/scan_check_icg.json"
   },
   "corners": {
     "csrreg": {

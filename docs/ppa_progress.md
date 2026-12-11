@@ -253,8 +253,12 @@ DMA 端口辅助函数会解引用 `self.sdram.crossbar`，这个属性不能留
 **验证**：
 
 - 单元/结构：`pytest tests/` 668 passed / 10 skipped / 2 个已知 nix-shell 链接错误，与改动前一致。
-- 功能：`tests/test_vexriscv_dft_soc.py` 21 passed，其中一项用 Icarus 跑一段 RISC-V 固件，经
-  CSR 桥执行 `lw 0x10000300`、`sw 0x1000030c`、`lw 0x10000301`——多一个等待周期不影响握手。
+- 功能：`tests/test_vexriscv_dft_soc.py` 21 passed（含 Icarus 跑 RISC-V 固件）。但这些用例
+  **不经过 CSR 桥**：`0x10000300` 落在 SRAM 区（`rom 0x0`、`sram 0x10000000`、
+  `csr 0xf0000000`，UART bank 基址 `0xf0002800`），CSR 只在 testbench 的
+  `dbus_adr >= 0x3c000000` 计数里被要求出现过至少一次。所以桥改动的证据目前是结构性的
+  （生成的 Verilog 多一级寄存器 + 上游 `Wishbone2CSR(register=True)` 的握手语义），
+  **没有** CSR 读写的仿真用例；补这个用例列在 §8.2。
 - 链：`csrreg-chain` 链长 **3 602**（round 3 是 3 552，+50 = 桥内寄存器），全链 shift 0 mismatch。
 - 布图：`csrreg-route`（1 h 45 min），DRC 0、天线违例 0、TNS 全 0。
 
@@ -294,6 +298,32 @@ SPEF，routed VCD → activity → OpenSTA，两个 Liberty 视图）：
 
 round 5 的净收益是余量：慢角 setup +0.047 → +0.311，`sys` 组 +0.047 → +1.431，设计不再有
 一天几十 ps 的临界组。
+
+### 4.7 UART 门控的唤醒条件与裕量
+
+评审提出：`uart_activity` 里的 `uart.source.valid` 是**接收**侧信号，因此 CPU 连续写 TX FIFO
+之后、不再访问 UART 时，时钟可能在发送途中关闭，13-bit 保持窗口（8191 cycles = 163.8 µs）挡不住
+两个字节（173.6 µs）。核对 pinned LiteX（`deps/litex/litex/soc/cores/uart.py`）后，前提不成立，
+但它指向一个真实的隐性耦合：
+
+- `UART.source` 是**发送**方向：`tx_fifo.source.connect(self.source)`，再
+  `self.source.connect(phy.sink)`；接收方向是 `phy.source.connect(self.sink)` →
+  `sink.connect(rx_fifo.sink)`。所以 `uart.source.valid` 的含义是"TX FIFO 输出有字节待发"，
+  只要 FIFO 非空就一直是 1 —— 一次写入 16 字节的突发不会跑出保持窗口，FIFO 深度与窗口长度无关。
+- 没有任何电平信号覆盖的只有两段：**尾帧**（FIFO 排空后 PHY 还在移最后一个字节，10 bit = 4340
+  cycles @ 115200/50 MHz）和**接收帧内最长高电平段**（stop + 数据最多 9 bit）。13-bit 窗口
+  （8191 cycles）覆盖其一帧需求（4341 cycles），裕量 **1.89×**。
+- 这层关系原本只写在注释里，而窗口是固定周期数、帧时间随波特率缩放：9600 baud 一帧 52 083
+  cycles，同一窗口短 15 %，尾帧会被截断。现在由
+  `litex_tapeout.ip.clocking.uart_wake_window(bits, clk_freq, baudrate)` 在 elaboration 时拒绝
+  这种组合（`examples/gen_vexriscv_soc.py` 调用），`tests/test_clock_gating_wakeup.py` 钉住
+  当前配置的数字（8191 vs 4341）与拒绝行为。
+- 该检查**不改 RTL**：用新代码重新生成的 `vexriscv.v` 与 round 5 用的文件只差生成时间戳
+  （diff 8 行全是 `Date`），所以 §4.6 的数字仍然有效。
+- 仍然缺的（未做，见 §8.3/§8.4）：真实突发仿真（连写 4 字节后量 pad 上每帧位宽）、RX 唤醒
+  不丢首字节、JTAG/MBIST/reset 唤醒回归，以及 `uart.source.valid`、`uart_rx_sync` 这两条
+  "被门控域寄存器 → sys 组合逻辑"路径在 SDC 里的处理方式（同一物理时钟的门控副本，但当前
+  按两个 clock domain 约束）。
 
 ## 5. 功能功耗（routed ODB + 同轮 SPEF，ROI VCD）
 
@@ -407,6 +437,10 @@ round 3 的功耗汇总就无法再重算（只能引用已入库的 `docs/ppa/p
 `tests/test_vexriscv_dft_soc.py` 断言 TCK 采样例外写成 clock-pair hold-only、
 并且不存在 blanket 的 `set_false_path -from [get_clocks {tck}]`。
 
+round 5 新增：`tests/test_clock_gating_wakeup.py` 钉住 UART 唤醒窗口与波特率的耦合
+（8191 cycles vs 一帧 4341 cycles，9600 baud 必须被拒绝），并把 generator 用的
+宽度/频率/波特率与检查函数对比，防止两边漂开。
+
 本轮修好的 3 个失败项（ICG 引入）：
 
 1. `tests/test_vexriscv_soc.py` / `test_vexriscv_mbist_soc.py` 的 Yosys 映射用例：
@@ -427,26 +461,36 @@ round 3 的功耗汇总就无法再重算（只能引用已入库的 `docs/ppa/p
    `set_max_delay` 是否过紧——它跨 sys→bist，两域关系见 `docs/dft_integration.md`。
 2. ~~round 5 的结构改动~~已完成（§4.6）。**剩余**：拿回来的余量还没换成 PPA——可以试
    用 freed margin 削减 repair 强度（例如给 post-GRT repair 设
-   `PL_RESIZER_SETUP_SLACK_MARGIN`，或放宽 GRT 后的 buffer 阈值）把 +1.09 % 面积收回去；
-   round 5 网表的功能功耗也还没测（§4.6 已注明）。
-3. ~~TCK 采样约束~~：已改为 clock-pair `set_false_path -hold`（只豁免 hold，
+   `PL_RESIZER_SETUP_SLACK_MARGIN`，或放宽 GRT 后的 buffer 阈值）把 +1.09 % 面积收回去。
+   round 5 网表的功能功耗已按 §4.6 重测（四个 workload，−25.11 … −25.61 %）。
+3. **ICG 功能回归矩阵（P0，未做）**：UART TX 突发（FIFO 排空后才停钟、pad 上每帧位宽不变）、
+   UART RX 唤醒（不丢首字节、连续字节）、CSR 唤醒（复位后首笔读写不丢）、JTAG 唤醒（长时间
+   idle 后首笔事务正常）、MBIST 超时恢复（`bist` 停钟后安全交还）、scan shift/capture 期间两个
+   ICG 常开、reset（门控关闭时仍能可靠复位），以及 GATE/SCE 的 setup/hold/pulse-width STA。
+   目前只有 scan shift 有回归（全链 0 mismatch）。`uart.source.valid` 的语义与保持窗口裕量
+   见 §4.7。
+4. **CSR 访问的仿真用例（P0，未做）**：§4.6 已更正——现有 Icarus 用例根本不经过 CSR 桥。
+   需要一个用例：固件经 UART bank（`0xf0002800`）连写 4 字节（不轮询 `txfull`）并读回
+   `txfull`/`rxempty`，testbench 同时按 434 cycles/bit 解码 `serial_tx` 并断言 4 帧完整、
+   帧间无拉长，结束后 `uart_gate_enable` 能重新落下。它同时验证桥的寄存级与 UART 门控。
+5. ~~TCK 采样约束~~：已改为 clock-pair `set_false_path -hold`（只豁免 hold，
    见 §4.4(3)）。**剩余**：这条例外是 clock-pair 级而不是 pin 级，理由与限制都写在
    注释里；如果将来出现第二条 TCK→sys 数据通路，它不再被单独约束，需要重新审视。
-4. ~~功能功耗要按新网表复测~~：已按同 QoR 网表重测（`power_chain_mt05.sh base|icg`），
+6. ~~功能功耗要按新网表复测~~：已按同 QoR 网表重测（`power_chain_mt05.sh base|icg`），
    收益 **−26.06 … −26.51 %**（original）／−26.11 … −26.45 %（measured_ties），
    见 §4.5。**剩余**：VCD 迹线（每 case 1.5–3.6 GB）用完即删，只保留每 case 的
    activity JSON 与功耗报告；要重跑必须重新回放。
-5. **基线的 hold**：同 QoR 下基线在 fast/typ 各有 3 条 hold 违例（−0.148 /
+7. **基线的 hold**：同 QoR 下基线在 fast/typ 各有 3 条 hold 违例（−0.148 /
    −0.078 ns），ICG 没有。这不是门控问题。§4.4(4) 试过打开
    `RUN_POST_GRT_RESIZER_TIMING`：hold 修好了，但 ICG 侧慢角 setup 从 +0.047 掉到
    −0.594，属于亏本交易，已回退。**剩余**：需要一个只在 fast 角做 hold 修复、且不动
    setup 的配方（例如单独一轮 `repair_timing -hold` 只针对 fast 角，或把 hold 边距
    加在 post-CTS 那一步而不是 post-GRT）。
-6. **时钟门控检查**：flow 目前依赖 Liberty 的 `clock_gating_integrated_cell`
+8. **时钟门控检查**：flow 目前依赖 Liberty 的 `clock_gating_integrated_cell`
    语义，没有显式 `set_clock_gating_check`；门控 enable 的 setup/hold 需要单独确认。
-7. **功耗口径限制**（沿用基线）：零延迟功能库投影，无 SDF/毛刺；四个 CRC kernel
+9. **功耗口径限制**（沿用基线）：零延迟功能库投影，无 SDF/毛刺；四个 CRC kernel
    不驱动 UART/JTAG/MBIST，所以门控域在 ROI 内全程 idle —— 实测的是 idle 域的
    最好情况，UART/JTAG/MBIST 重的负载收益会小得多。
-8. LVS、完整 SAT LEC、真实 ATPG、at-speed capture、IR drop 阈值检查仍未做
+10. LVS、完整 SAT LEC、真实 ATPG、at-speed capture、IR drop 阈值检查仍未做
    （与 `docs/signoff_report.md` 的限制一致）。
-9. 证据仍在 `/var/tmp`，本文件只记录数字与方法；VCD（约 10 GB）不入库。
+11. 证据仍在 `/var/tmp`，本文件只记录数字与方法；VCD（约 10 GB）不入库。

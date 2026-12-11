@@ -41,13 +41,18 @@ from litex_tapeout.ip.asic_dft import (
 )
 from litex_tapeout.ip.test_access import TestControlCDC, TestStatusCDC
 from litex_tapeout.ip.clocking import (
-    ActivityHold, IntegratedClockGate,
+    ActivityHold, IntegratedClockGate, uart_wake_window,
     blackbox_verilog as clocking_blackbox_verilog)
 from litex_tapeout.ip.ihp_sram import WishboneSRAM, blackbox_verilog
 from litex_tapeout.ip.mbist import MbistCSR
 
 
 VARIANT = "minimal"
+
+#: System clock and console baud rate.  Both feed the clock-gating wake window,
+#: which has to be at least one UART frame long (``uart_wake_window``).
+SYS_CLK_FREQ = int(50e6)
+UART_BAUDRATE = 115200
 
 
 #: Test-clock period, in ns, used as a first-pass constraint only.
@@ -134,6 +139,12 @@ class VexRiscvSoC(SoCCore):
             self.comb += cd.rst.eq(rst)
         self.submodules.dft_activity_hold = ActivityHold()
         self.submodules.uart_activity_hold = ActivityHold()
+        # The wake below is level based, so the counter only has to outlast the
+        # frame nobody can signal: the byte the PHY is still shifting after the
+        # FIFO drains, and the high run inside a received frame.  That makes the
+        # window depend on the baud rate, so check it instead of assuming it.
+        uart_wake_window(self.uart_activity_hold.count.nbits,
+                         SYS_CLK_FREQ, UART_BAUDRATE)
         self.comb += [
             self.dft_activity_hold.activity.eq(self.dft_activity),
             self.uart_activity_hold.activity.eq(self.uart_activity),
@@ -150,11 +161,11 @@ class VexRiscvSoC(SoCCore):
         #: them has to open its gate in the same cycle or the write is lost.
         self.gated_csr_banks = {"uart", "mbist_rom", "mbist_ram", "test_status"}
         # IBus can hold CYC across classic transfers; arbitrate at completion.
-        SoCCore.__init__(self, platform, int(50e6),
+        SoCCore.__init__(self, platform, SYS_CLK_FREQ,
             bus_interconnect="shared", bus_arbiter="transaction",
             cpu_type="vexriscv", cpu_variant=VARIANT,
             integrated_rom_size=0, integrated_sram_size=0,
-            uart_name="serial", uart_baudrate=115200,
+            uart_name="serial", uart_baudrate=UART_BAUDRATE,
             ident="")
 
         # LiteX drives the reset vector through a Signal with a reset value.
@@ -271,7 +282,7 @@ class VexRiscvSoC(SoCCore):
             # transport without borrowing the console UART or its pins.
             if loader_pads is not None:
                 self.submodules.loader_uart = RS232PHY(
-                    loader_pads, int(50e6), 115200)
+                    loader_pads, SYS_CLK_FREQ, UART_BAUDRATE)
                 self.comb += [
                     self.loader_uart.source.connect(self.test_mode.loader_source),
                     self.test_mode.loader_sink.connect(self.loader_uart.sink),
@@ -621,6 +632,13 @@ class VexRiscvSoC(SoCCore):
         # The gated PHY has its own synchroniser on the same pad; this one only
         # has to notice the start bit a few cycles before the PHY's phase
         # accumulator reaches its first sample point.
+        #
+        # `uart.source` is the transmit side: LiteX wires the transmit FIFO to it
+        # (`tx_fifo.source.connect(self.source)`) and on to `phy.sink`, so this
+        # term is "a byte is waiting to be shifted" and stays high for as long as
+        # the FIFO is not empty, however many bytes a burst wrote.  The hold
+        # window then only has to cover the frame the PHY is still shifting when
+        # the FIFO drains, which is what `uart_wake_window` checks.
         self.comb += self.uart_activity.eq(
             ~self.uart_rx_sync
             | self.uart.source.valid

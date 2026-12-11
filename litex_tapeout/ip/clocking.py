@@ -32,6 +32,10 @@ class ActivityHold(Module):
     only after the gated block has finished what the event started.  Without
     it a byte handed to the UART would open the gate for a single cycle and the
     transmitter would stop in the middle of a frame.
+
+    The window is a plain cycle count, so it only stays correct while it is at
+    least one UART frame long; :func:`uart_wake_window` checks that instead of
+    leaving it to a comment.
     """
 
     def __init__(self, bits=13):
@@ -46,6 +50,45 @@ class ActivityHold(Module):
                       )
         ]
         self.comb += self.active.eq(self.activity | (self.count != 0))
+
+
+#: Bits in an 8N1 frame: start, eight data, stop.
+UART_FRAME_BITS = 10
+
+
+def uart_wake_window(bits, clk_freq, baudrate):
+    """Check that an ``ActivityHold(bits)`` outlasts one UART frame.
+
+    The console-UART wake is level based, not edge based: LiteX wires the
+    transmit FIFO to ``uart.source`` (``tx_fifo.source.connect(self.source)``)
+    and ``uart.source`` on to ``phy.sink``, so ``uart.source.valid`` is "a
+    transmit byte is waiting" and it stays high for as long as any byte is
+    pending -- a burst of writes cannot outrun the gate.  ``~uart_rx_sync``
+    covers the receive line being low.
+
+    What the counter has to cover is therefore the part no level signal can see:
+    the byte the PHY is still shifting when the FIFO drains (one frame), and the
+    high run inside a received frame (stop bit plus data, at most nine bit
+    times).  One frame is the requirement, and it is checked here because the
+    window is a fixed cycle count while the frame time scales with the baud
+    rate: 8191 cycles cover 4341 at 115200 baud on 50 MHz (1.89x), but the same
+    window is short by 15 % at 9600 baud.
+
+    Returns ``(window_cycles, required_cycles)``.
+    """
+    if bits <= 0:
+        raise ValueError(f"activity-hold width must be positive, got {bits}")
+    if clk_freq <= 0 or baudrate <= 0:
+        raise ValueError("clock frequency and baud rate must be positive")
+    window = 2**bits - 1
+    required = -(-UART_FRAME_BITS * int(clk_freq) // int(baudrate))
+    if window < required:
+        raise ValueError(
+            f"activity hold of {bits} bits is {window} cycles, but a "
+            f"{UART_FRAME_BITS}-bit frame at {baudrate} baud on {clk_freq} Hz is "
+            f"{required} cycles; the UART clock gate would close inside the last "
+            f"frame")
+    return window, required
 
 
 #: Library cells instantiated below, with their logical (non-power) ports.
