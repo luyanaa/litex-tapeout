@@ -1,0 +1,83 @@
+{
+  "source": "sim/physical/gating_check.py on the routed database + SPEF",
+  "run": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/slew-route",
+  "library": {
+    "gate_arcs": "setup+hold",
+    "sce_arcs": "setup+hold",
+    "pulse_width_arc": true
+  },
+  "corners": {
+    "nom_fast_1p32V_m40C": {
+      "sg13cmos5l_slgcp_1": {
+        "setup": {
+          "slack": 17.963,
+          "status": "MET"
+        },
+        "hold": {
+          "slack": 0.671,
+          "status": "MET"
+        },
+        "sce": "not analysed"
+      },
+      "sg13cmos5l_slgcp_1_1": {
+        "setup": {
+          "slack": 17.175,
+          "status": "MET"
+        },
+        "hold": {
+          "slack": 1.154,
+          "status": "MET"
+        },
+        "sce": "not analysed"
+      }
+    },
+    "nom_typ_1p20V_25C": {
+      "sg13cmos5l_slgcp_1": {
+        "setup": {
+          "slack": 16.886,
+          "status": "MET"
+        },
+        "hold": {
+          "slack": 1.006,
+          "status": "MET"
+        },
+        "sce": "not analysed"
+      },
+      "sg13cmos5l_slgcp_1_1": {
+        "setup": {
+          "slack": 15.77,
+          "status": "MET"
+        },
+        "hold": {
+          "slack": 1.667,
+          "status": "MET"
+        },
+        "sce": "not analysed"
+      }
+    },
+    "nom_slow_1p08V_125C": {
+      "sg13cmos5l_slgcp_1": {
+        "setup": {
+          "slack": 15.014,
+          "status": "MET"
+        },
+        "hold": {
+          "slack": 1.595,
+          "status": "MET"
+        },
+        "sce": "not analysed"
+      },
+      "sg13cmos5l_slgcp_1_1": {
+        "setup": {
+          "slack": 13.283,
+          "status": "MET"
+        },
+        "hold": {
+          "slack": 2.502,
+          "status": "MET"
+        },
+        "sce": "not analysed"
+      }
+    }
+  }
+}

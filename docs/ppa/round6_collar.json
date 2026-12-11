@@ -1,0 +1,42 @@
+{
+  "round": 6,
+  "topic": "macro pin collar on the SRAM/ROM functional pins",
+  "run": {
+    "chain": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/slew-chain2",
+    "route": "/var/tmp/litex_postfix_ppa_GNU7IVNg/rtl_icg/runs/slew-route",
+    "records": "physical_icg.json / timing_icg.json (collected from 24-openroad-stapostpnr)"
+  },
+  "method": {
+    "problem": "the two macros came back with 0.877 ns (fast) and 1.304 ns (typ) on A_DIN/A_ADDR against their own Liberty max_transition of 0.380 / 0.476 ns, so the macro delay tables were being extrapolated",
+    "sdc_route_rejected": "set_max_transition on a pin is refused by this OpenSTA ('unsupported object type Pin'), so a pin-scoped exception cannot be written",
+    "solution": "one sg13cmos5l_buf_4 per functional macro pin, instantiated in the RTL with keep, so the macro side of the net is short and the long side sees a normal logic pin (2.5074 ns Liberty limit)",
+    "collared_pins": ["A_MEN", "A_WEN", "A_REN", "A_ADDR[9:0]", "A_DIN[31:0]", "A_BM[31:0]", "A_DOUT[31:0]"],
+    "read_only_macro": "u_rom A_DIN/A_BM are tied to zero instead of buffered: the write port does not exist, and 64 toggling nets into the ROM are gone"
+  },
+  "result": {
+    "buffers_inserted": 153,
+    "stdcell_area_um2": 493346,
+    "stdcell_instances": 28151,
+    "setup_ws_slow_ns": -0.0532,
+    "setup_violations_slow": 1,
+    "setup_ws_typ_ns": 0.8876,
+    "setup_ws_fast_ns": 1.4552,
+    "hold_ws_fast_ns": 0.0196,
+    "wirelength_um": 1432249,
+    "max_slew_violations": {"fast": 24, "typ": 38, "slow": 2073},
+    "max_cap_violations": {"fast": 6, "typ": 5, "slow": 5},
+    "max_fanout_violations": 321
+  },
+  "macro_pin_violations_after": {
+    "fast": "6, all A_DOUT (3 u_ram + 3 u_rom)",
+    "typ": "5, all A_DOUT",
+    "slow": "18: A_DOUT 6 + A_BIST 12",
+    "note": "every functional input pin is inside the macro's own characterisation limit at all three corners"
+  },
+  "verdict": {
+    "kept": true,
+    "why": "the fast/typ hard-limit violations on macro inputs are gone, max cap went 30 -> 6, and wirelength dropped 3.3 %",
+    "new_violation": "one slow-corner path delay violation on _35429_ -> u_ram/A_BIST_WEN (-0.0532): the BIST port was deliberately left uncollared, and 0.724 ns at the pin turns into 0.93 ns of macro library setup time against a 2.5 ns max_delay budget",
+    "fix": "extend the collar to the BIST port (round 7)"
+  }
+}

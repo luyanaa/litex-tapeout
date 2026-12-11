@@ -350,6 +350,40 @@ setup/hold/TNS 全绿掩盖了另一类问题：`checks.rpt` 里还有 slew / ca
 数据：`docs/ppa/electrical_csrreg.json`。这一节把评审"区分真实限制和优化目标"的要求落成可核对
 的数字，并且结论是**两者都存在**，且 fast/typ 的宏脚那一类优先级高于 sweep。
 
+### 4.9 宏引脚 collar（round 6）：把硬限制修在 RTL 里
+
+§4.8 里 fast/typ 的 62/71 条违例违反的是**宏自己的** `max_transition`（0.380 / 0.476 ns），
+我们的 0.5 ns 目标与它们无关。先试 SDC：这版 OpenSTA 的 `set_max_transition` 只接受 design 或
+clock，`[get_pins ...]` 直接报 `unsupported object type Pin`（chain 因此中止），pin 级限值写不
+出来。于是改在 RTL 里解决——这才是根因所在：宏的引脚离逻辑太远，长网的 slew 全部记在宏脚上。
+
+做法（`litex_tapeout/ip/ihp_sram.py`，`MACRO_COLLAR_CELL = sg13cmos5l_buf_4`）：每个功能宏脚
+插一个带 `keep` 的 buffer 实例，宏侧只剩一小段网，长网的另一端是普通逻辑脚（Liberty 限值
+2.5074 ns）。只读宏（`u_rom`）的 `A_DIN`/`A_BM` 不开 buffer 而是直接钉零——写端口本来不存在，
+顺带把 64 条翻转网从 ROM 上摘掉。
+
+| 指标 | r5（csrreg） | r6（collar） | 变化 |
+|---|---:|---:|---:|
+| 宏输入脚违例 fast / typ | 62 / 71 | **0 / 0** | 硬限制全部消失 |
+| slew 违例 fast / typ / slow | 86 / 166 / 2307 | 24 / 38 / 2073 | — |
+| 剩余宏脚违例 | — | fast 6（全 A_DOUT）、typ 5（A_DOUT）、slow 18（A_DOUT 6 + A_BIST 12） | 只剩输出脚与故意没动的 BIST |
+| max cap fast / typ / slow | 23 / 30 / 30 | 6 / 5 / 5 | 5 条全是 A_DOUT 网 |
+| stdcell 面积 / 实例 | 492 640 µm² / 28 061 | 493 346 µm² / 28 151 | +0.14 % |
+| wirelength | 1 481 681 | 1 432 249 | −3.3 % |
+| setup WS slow | +0.3111 | **−0.0532（1 条）** | 新违例，见下 |
+| setup WS typ / fast | 1.1125 / 1.5931 | 0.8876 / 1.4552 | — |
+| hold WS fast | 0.0930 | 0.0196 | 仍为正 |
+
+新出现的唯一 setup 违例不是 collar 的回退，而是 collar 没覆盖的地方：
+`_35429_ → u_ram/A_BIST_WEN`，`path delay` 组（sys→bist 的 2.5 ns `set_max_delay`）。宏脚上
+0.724 ns 的 slew 让宏自己的 library setup time 变成 **0.93 ns**，占掉 2.5 ns 预算的 37 %。
+BIST 端口当时被有意排除（"只在测试钟下跑，slew 不要紧"），这个假设错了：它的 setup 时间直接吃
+跨域预算。round 7 因此把 collar 扩展到 `A_BIST_EN/MEN/WEN/REN/ADDR/DIN/BM`（+92 个 buffer，
+chain 26447 cell、+0.12 % 面积），只读宏的 `A_BIST_DIN/BM` 仍钉零。详情见
+`docs/ppa/round6_collar.json`。
+
+数据：`docs/ppa/round6_collar.json`；报告在 `slew-route/24-openroad-stapostpnr/<corner>/{checks,max,min}.rpt`。
+
 ## 5. 功能功耗（routed ODB + 同轮 SPEF，ROI VCD）
 
 本节数字来自 **round 1 网表**（`icg-route-grt020-allow`）。同 QoR 网表的复测在 §4.5，
@@ -466,6 +500,45 @@ round 5 新增：`tests/test_clock_gating_wakeup.py` 钉住 UART 唤醒窗口与
 （8191 cycles vs 一帧 4341 cycles，9600 baud 必须被拒绝），并把 generator 用的
 宽度/频率/波特率与检查函数对比，防止两边漂开。
 
+round 7 新增 `tests/test_clock_gating_regression.py`（7 项，全绿）：
+
+| 用例 | 结论（仿真数值） |
+|---|---|
+| UART TX 突发（4 字节不轮询 `txfull`） | 4 帧完整有序，门控在最后一帧结束后 8411 cycles 才落（hold 窗口 8191） |
+| UART RX 唤醒 | 门控关着时来一帧：起 bit 后 **2 cycles** 门就开（`closed=11988 start=12188 open=12190`），两字节 `A`/`B` 都正确；门在读取前已关闭，说明 FIFO 状态跨关门保持住了 |
+| CSR 唤醒 | 空闲 12 k cycles 后第一次写 `uart.ev_enable`，读回 `3`（不是复位值 0） |
+| JTAG 唤醒 | 40 个 TCK 周期的突发打开 `dft_gate_enable`，停机后按 8191 cycles 窗口重新落下（实测 8000–8400） |
+| scan bypass | `test_mode=1`（SCE=1）且 `GATE` 全程为 0 时，两个门控时钟各 1000 cycles 内 ≥900 个上升沿 |
+| reset | 门控关闭时拉 `sys_rst`：`uart_gate_enable` 立刻为 1 且 `uart_activity_hold_active=0`（是复位开的，不是活动），释放后 CPU 正常启动到 SRAM |
+| GATE/SCE STA | 见下 |
+
+RX 用例里还有一个 LiteX 细节值得记下来：读 `rxtx` **不会**弹出 RX FIFO，弹出是
+`ev_pending` 写回 RX 位（`source.clear`）触发的，所以固件的正确顺序是
+"读 `rxempty` → 读 `rxtx` → 写 `ev_pending` → 再读"。用错顺序的固件在门控设计上表现为
+"两次读到同一个字节"，很容易被误判成门控丢数据。
+
+GATE/SCE 的 setup/hold/pulse-width 不在 RTL 里，flow 自己的 `max.rpt` 只打印一个门控检查端点
+（另一个被报告选择截掉），所以加了 `sim/physical/gating_check.py`：在 routed ODB + SPEF 上
+单独查两个 ICG 的 GATE/SCE，结果写 `docs/ppa/gating_sta.json`。
+
+| 角 | dft ICG GATE setup / hold | uart ICG GATE setup / hold | SCE |
+|---|---:|---:|---|
+| fast | +17.963 / +0.671 | +17.175 / +1.154 | 无检查 |
+| typ | +16.886 / +1.006 | +15.770 / +1.667 | 无检查 |
+| slow | +15.014 / +1.595 | +13.283 / +2.502 | 无检查 |
+
+- SCE 的驱动是 `test_mode` pad，flow 没给测试 pad 加 `set_input_delay`（每角都有
+  "12 input ports missing set_input_delay" 警告），所以那条路径没有起点寄存器，OpenSTA 报
+  `No paths found`。它不是"通过"，是**没被分析**：`SCE` 在整个测试会话里是静态的（ATE 顺序保证
+  时钟起来前就置好），但这一点目前只有工艺顺序作保，不是 STA 证过的。
+- pulse width：`sg13cmos5l_slgcp_1` 的 `min_pulse_width` 弧是按 **GATE slew 索引**的
+  （0.36 → 4.14 ns，SLEW 1.18 时约 2.1 ns），50 MHz、10 ns 半周期下没有违例
+  （`report_check_types -min_pulse_width` 无输出）。两个 ICG 的 `CLK` 都落在同一个 CTS leaf
+  `clknet_1_1__leaf_sys_clk` 上，和被测触发器同源。
+- `GATE`/`SCE` 的 slew 在 slow 角是 1.178 / 1.458 ns，超出我们 0.5 ns 的**设计目标**，但在
+  Liberty 的 2.5074 ns 硬限制内，且 GATE setup 检查用的是实际 slew（0.497 ns setup time），
+  13 ns 余量。这属于 §5 说的"目标 vs 硬限制"里的前者。
+
 本轮修好的 3 个失败项（ICG 引入）：
 
 1. `tests/test_vexriscv_soc.py` / `test_vexriscv_mbist_soc.py` 的 Yosys 映射用例：
@@ -476,30 +549,33 @@ round 5 新增：`tests/test_clock_gating_wakeup.py` 钉住 UART 唤醒窗口与
    `sg13cmos5l_slgcp_1` 补三条 `assign delayed_*` 的模型副本（`_simulatable_icg_model`），
    逻辑不变。
 
-## 8. 未覆盖 / 下一步1. ~~慢角收敛 / `sys` 组只有 47 ps~~：前者由 §4.4 的 transition 限值 + post-GRT design
+## 8. 未覆盖 / 下一步
+
+1. ~~慢角收敛 / `sys` 组只有 47 ps~~：前者由 §4.4 的 transition 限值 + post-GRT design
    repair 闭合；后者由 §4.6 的寄存 CSR 桥结构性地解决（`sys` 组 +0.0465 → +1.4305 ns，
    慢角总余量 +0.311，代价 stdcell +1.09 %）。**新的最差组**是跨域的 `path delay`
    （`mbist_rom|ram_bist_grant` → SRAM BIST 端口，2.5 ns `max_delay`，慢 / typ / fast
    三个角都是它）。下一步要么把 MBIST 授权在 `bist` 域寄存一拍（结构），要么先确认这条
    `set_max_delay` 是否过紧——它跨 sys→bist，两域关系见 `docs/dft_integration.md`。
+   round 6 已经查到根因（不是 `set_max_delay` 过紧）：`u_ram/A_BIST_WEN` 的引脚 slew 0.724 ns
+   把宏自己的 library setup time 推到 0.93 ns，占掉 2.5 ns 预算的 37 %（§4.9）。round 7 把
+   collar 扩到 BIST 端口就是针对它；如果之后仍剩违例，再考虑在 `bist` 域把授权寄存一拍。
 2. ~~round 5 的结构改动~~已完成（§4.6）。**剩余**：拿回来的余量还没换成 PPA——可以试
    用 freed margin 削减 repair 强度（例如给 post-GRT repair 设
    `PL_RESIZER_SETUP_SLACK_MARGIN`，或放宽 GRT 后的 buffer 阈值）把 +1.09 % 面积收回去。
    round 5 网表的功能功耗已按 §4.6 重测（四个 workload，−25.11 … −25.61 %）。
-3. **ICG 功能回归矩阵（P0，未做）**：UART TX 突发（FIFO 排空后才停钟、pad 上每帧位宽不变）、
-   UART RX 唤醒（不丢首字节、连续字节）、CSR 唤醒（复位后首笔读写不丢）、JTAG 唤醒（长时间
-   idle 后首笔事务正常）、MBIST 超时恢复（`bist` 停钟后安全交还）、scan shift/capture 期间两个
-   ICG 常开、reset（门控关闭时仍能可靠复位），以及 GATE/SCE 的 setup/hold/pulse-width STA。
-   目前只有 scan shift 有回归（全链 0 mismatch）。`uart.source.valid` 的语义与保持窗口裕量
-   见 §4.7。
-4. **CSR 访问的仿真用例（P0，未做）**：§4.6 已更正——现有 Icarus 用例根本不经过 CSR 桥。
-   需要一个用例：固件经 UART bank（`0xf0002800`）连写 4 字节（不轮询 `txfull`）并读回
-   `txfull`/`rxempty`，testbench 同时按 434 cycles/bit 解码 `serial_tx` 并断言 4 帧完整、
-   帧间无拉长，结束后 `uart_gate_enable` 能重新落下。它同时验证桥的寄存级与 UART 门控。
-5. **SRAM 宏输入脚的 slew（P0）**：fast/typ 角 `u_rom`/`u_ram` 的 `A_DIN`/`A_ADDR` 违反的是宏
-   自己的 `max_transition`（0.877 vs 0.380 ns、1.304 vs 0.476 ns，§4.8），不是我们的 0.5 ns
-   目标。要么给宏输入脚单独缓冲/加大驱动，要么确认宏模型在该 slew 下仍成立并写成豁免。修之前，
-   宏边界上的 setup/hold 按"延时表外插"看待。
+3. ~~ICG 功能回归矩阵（P0）~~：round 7 已补七项（TX 突发、RX 唤醒、CSR 唤醒、JTAG 唤醒、
+   scan bypass、reset、GATE/SCE STA），数字见 §7。**剩余**：MBIST 超时恢复的仿真（`bist` 停钟后
+   交还 CPU）目前只有 `tests/test_mbist_clock_domain.py` 的结构与握手断言，没有跑一次
+   "从 pad 启动 + `bist_clk` 不给 + 等 `timeout_limit` + CPU 拿到 SRAM" 的完整用例；
+   另外 SCE 那条路径没有 STA 证据（见 §7 末尾）。
+4. ~~CSR 访问的仿真用例（P0）~~：round 7 已做两个——UART bank 连写 4 字节并按 434 cycles/bit
+   解码（4 帧完整），以及空闲后第一次写/读门控 CSR（读回 3，不是复位值）。两者都在
+   `tests/test_vexriscv_dft_soc.py` 与 `tests/test_clock_gating_regression.py`。
+5. ~~SRAM 宏输入脚的 slew（P0）~~：round 6 用 RTL pin collar 修掉，fast/typ 的宏输入脚违例
+   归零（§4.9）；round 7 再把 BIST 端口一起 collar，并处理 round 6 新暴露的
+   `path delay` 违例。**剩余**：`A_DOUT` 的 5 条 max cap（宏输出脚 = 0.064 pF 硬限制，实际
+   0.16–0.24 pF）需要把 collar buffer 放到宏脚旁边才可能修好，靠 buffer 强度解决不了。
 6. **CTS leaf fanout 与 max cap**：314–315 条 fanout 违例全部是时钟树叶缓冲（驱 15–16 个
    sink，Liberty `max_fanout` 8），需要把 CTS sink clustering 限到 8（代价是更多时钟缓冲）或者
    写成带理由的豁免；max cap 每角 30 条要先让 flow 输出 `report_check_types -max_cap -violators`
@@ -517,8 +593,11 @@ round 5 新增：`tests/test_clock_gating_wakeup.py` 钉住 UART 唤醒窗口与
    −0.594，属于亏本交易，已回退。**剩余**：需要一个只在 fast 角做 hold 修复、且不动
    setup 的配方（例如单独一轮 `repair_timing -hold` 只针对 fast 角，或把 hold 边距
    加在 post-CTS 那一步而不是 post-GRT）。
-10. **时钟门控检查**：flow 目前依赖 Liberty 的 `clock_gating_integrated_cell`
-   语义，没有显式 `set_clock_gating_check`；门控 enable 的 setup/hold 需要单独确认。
+10. ~~时钟门控检查~~：round 7 用 `sim/physical/gating_check.py` 在 routed DB + SPEF 上直接查
+    两个 ICG 的 `GATE`/`SCE`，慢角 setup/hold +15.014/+1.595 与 +13.283/+2.502 ns 全 MET
+    （三个角都记在 `docs/ppa/gating_sta.json`）。flow 仍没有 `set_clock_gating_check`，靠 Liberty
+    的 `clock_gate_enable_pin`/`clock_gate_test_pin` 语义；SCE 因 pad 无 `set_input_delay` 而未
+    被分析（§7）。**剩余**：给测试 pad 加 `set_input_delay`，把 SCE 变成可检查的端点。
 11. **功耗口径限制**（沿用基线）：零延迟功能库投影，无 SDF/毛刺；四个 CRC kernel
    不驱动 UART/JTAG/MBIST，所以门控域在 ROI 内全程 idle —— 实测的是 idle 域的
    最好情况，UART/JTAG/MBIST 重的负载收益会小得多。
