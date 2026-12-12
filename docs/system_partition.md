@@ -52,30 +52,64 @@ protocol question.  The link is packetized instead, over a plain word stream:
 8-bit SDR, 16-bit SDR, DDR or a serialiser later all carry the same packets, so
 the CPU and the CSR ABI never notice the physical layer changing.
 
-V1 (implemented as format + CRC + parsers, engines in progress):
+Format V2 (implemented, with engines and a two-port testbench):
 
-| Feature | V1 |
+| Feature | V2 |
 |---|---|
 | MMIO read / write | yes |
-| byte enables | yes |
-| burst | format carries the beat count; V1 hardware moves one beat per packet |
+| byte enables | yes, carried in the request header |
+| burst | the format carries a beat count; V2 hardware moves one beat per packet |
 | 32/64-bit data | 32-bit payload on a 16-bit link word |
-| outstanding | 1 |
-| transaction id | reserved field |
+| **targets** | **one host port per target, `target:8` in every request** |
+| outstanding | 1 per port |
+| transaction id | reserved (`tid:8`), fixed to zero in V2 |
 | backpressure | word handshake (`valid`/`ready`) |
 | CRC | CRC-16/CCITT-FALSE over header + address + payload |
-| timeout / bus error | yes, as `err` plus sticky status |
-| reset / link training | HELLO / HELLO_ACK, version checked |
+| timeout / bus error | yes, as `err` plus a sticky status code |
+| reset / link training | one-word `HELLO`, two-word `HELLO_ACK` with the peer version |
 | atomics | policy: single-core ownership; DMA needs explicit cache maintenance |
-| coherency | not in V1 |
-| interrupt message | separate IRQ line in V1 |
-| DMA snoop | not in V1 |
+| coherency | not in V2 |
+| interrupt message | separate IRQ line in V2 |
+| DMA snoop | not in V2 |
 
-A CRC failure is a **fatal transport error**, not a retry: replaying a write
-whose CRC failed can execute an MMIO side effect twice.  Safe retry needs
-sequence numbers and idempotent registers (V2).
+The target field is what makes the host side scale.  Today port `i` of
+`ChipLinkHost` is wired to one die (`links[i]`), and the windows in `regions`
+select it; passing `targets=[...]` states which die id each port must answer
+from, so a response from the wrong die is a protocol error rather than a silent
+misdelivery.  A switch die can later sit between the host and several targets
+without touching the format, the CPU, or the CSR map.  The host stays singular:
+with several cores, CPU 0 brings up the others through the same link.
 
-V1 does not provide coherence, and that is not the same as ignoring the RISC-V A
+Two engine-level decisions are part of the contract, because they are what a
+software driver and a bring-up script have to rely on:
+
+* **A target that is not addressed stays silent.**  It consumes the whole packet
+  word by word (`dropped` counts these) and answers nothing.  Answering "not me"
+  would put two replies on a shared link for one request, and word-level framing
+  would be lost.  A testbench asserts exactly this: a packet for target 3 fed to
+  target 1 produces no words at all, and the next packet still works, which
+  proves the word stream stayed in sync.
+* **A CRC failure is a fatal transport error, never a retry.**  The target
+  checks the CRC *before* it touches its bus, so a corrupted request has no
+  effect; it then stays silent, so at the host end it is indistinguishable from
+  a dead die and shows up as `STATUS_TIMEOUT`, not `STATUS_CRC`.  The target's
+  own `crc_errors` counter is the only place that distinction exists, which is
+  why it is exported.  Replaying a write whose CRC failed can execute an MMIO
+  side effect twice, so safe retry needs sequence numbers and idempotent
+  registers: that is a V3 problem.
+
+A timeout means "unknown", not "not done": the two-port testbench blocks the
+response path, checks that the CPU gets `err`, and then checks that the remote
+slave *did* perform the write.  Any automatic retry would therefore be a bug.
+
+One more contract detail that is cheap in RTL and expensive in debug: the host
+accepts a transfer only on an `cyc`/`stb` assertion that follows at least one
+idle cycle.  A classic Wishbone master may hold `cyc`/`stb` across transfers, and
+a level-triggered accept would execute the same access twice — the testbench
+caught precisely that (a second write to the same window) before it could reach
+a board.
+
+V2 still provides no coherence, and that is not the same as ignoring the RISC-V A
 extension: with one core, the FPGA side must not let DMA write memory the CPU may
 hold as exclusive without an explicit ownership and cache-maintenance rule.
 
