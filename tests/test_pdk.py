@@ -39,6 +39,8 @@ class PdkVariantTest(unittest.TestCase):
         self.assertIn("not configured for 1p50V", str(voltage.exception))
 
     def test_g2_only_checkout_cannot_host_cmos5l(self):
+        if not pdk_root(G2_ONLY_REVISION).is_dir():
+            self.skipTest(f"the g2-only checkout {G2_ONLY_REVISION} is not installed")
         with self.assertRaises(ValueError) as missing:
             resolve(root=pdk_root(G2_ONLY_REVISION))
         self.assertIn("not installed", str(missing.exception))
