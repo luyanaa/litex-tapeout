@@ -403,3 +403,50 @@ def test_a_target_drops_a_packet_addressed_to_somebody_else():
             STATUS_OK, 1, 0, 0, [], STATUS_OK)
 
     run_simulation(bench, generator())
+
+
+def test_two_windows_can_share_one_port():
+    """A die reachable at both a memory window and a CSR window uses one link."""
+
+    class Bench(Module):
+        def __init__(self):
+            self.h_tx = stream.Endpoint([("data", LINK_DATA_WIDTH)])
+            self.h_rx = stream.Endpoint([("data", LINK_DATA_WIDTH)])
+            t_tx = stream.Endpoint([("data", LINK_DATA_WIDTH)])
+            t_rx = stream.Endpoint([("data", LINK_DATA_WIDTH)])
+            self.submodules.host = ChipLinkHost(
+                [(self.h_tx, self.h_rx)],
+                [(REGION_A, WINDOW), (0xF000_0000, WINDOW, 0)],
+                wishbone.Interface(data_width=32, adr_width=30),
+                targets=[1])
+            self.submodules.target = ChipLinkTarget(
+                t_tx, t_rx, wishbone.Interface(data_width=32, adr_width=30),
+                target_id=1)
+            self.submodules.probe = _Probe(self.target.bus)
+            self.submodules.up = _Wire(self.h_tx, t_rx)
+            self.submodules.down = _Wire(t_tx, self.h_rx)
+
+    bench = Bench()
+
+    def generator():
+        for _ in range(2000):
+            yield
+            if (yield bench.host.link_up) == 0b1 and (yield bench.target.link_up):
+                break
+        else:
+            raise AssertionError("the link never trained")
+
+        ack, err = yield from _write(bench.host.bus, REGION_A, 0x1111_0001)
+        assert (ack, err) == (1, 0), (ack, err)
+        # the second window is a different address range on the same port
+        ack, err = yield from _write(bench.host.bus, 0xF000_0004, 0x2222_0002)
+        assert (ack, err) == (1, 0), (ack, err)
+        assert (yield bench.probe.writes) == 2
+        assert (yield bench.probe.regs[0]) == 0x1111_0001
+        # 0xf000_0004 >> 2 = 0x3c000001, so the probe sees index 1
+        assert (yield bench.probe.regs[1]) == 0x2222_0002
+        assert bench.host.port_index(0xF000_0004) == 0
+        assert bench.host.port_index(0x3000_0000) is None
+        assert bench.host.window(port=0) == (REGION_A, WINDOW, 0)
+
+    run_simulation(bench, generator())

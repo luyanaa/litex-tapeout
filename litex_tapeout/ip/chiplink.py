@@ -335,21 +335,34 @@ class ChipLinkHost(Module):
          W0, W1, A_HI, A_LO, D_HI, D_LO, CRC, WAIT,
          R_H0, R_H1, R_DHI, R_DLO, R_CRC) = range(17)
         self.links = [_as_link_port(entry) for entry in links]
-        self.regions = list(regions)
         self.port_count = len(self.links)
         if self.port_count == 0:
             raise ValueError(f"{name}: no links")
-        if len(self.regions) != self.port_count:
-            raise ValueError(f"{name}: {self.port_count} links but "
-                             f"{len(self.regions)} regions")
+        # a region is (base, size) or (base, size, port); without a port the
+        # order of the windows follows the order of the links, which is what a
+        # one-window-per-die system wants.  A chipset reachable at both a memory
+        # and a CSR window needs the explicit form.
+        self.regions = []
+        for index, entry in enumerate(regions):
+            if len(entry) == 2:
+                base, size = entry
+                region_port = index
+            elif len(entry) == 3:
+                base, size, region_port = entry
+            else:
+                raise ValueError(f"{name}: region {entry!r} is neither "
+                                 f"(base, size) nor (base, size, port)")
+            if region_port >= self.port_count:
+                raise ValueError(f"{name}: window at {base:#x} names port "
+                                 f"{region_port} of {self.port_count}")
+            if size < 4 or size & (size - 1):
+                raise ValueError(f"{name}: window at {base:#x} is not a power "
+                                 f"of two of at least four bytes")
+            self.regions.append((base, size, region_port))
         self.targets = None if targets is None else list(targets)
         if self.targets is not None and len(self.targets) != self.port_count:
             raise ValueError(f"{name}: {self.port_count} links but "
                              f"{len(self.targets)} target ids")
-        for base, size in self.regions:
-            if size < 4 or size & (size - 1):
-                raise ValueError(f"{name}: window at {base:#x} is not a power "
-                                 f"of two of at least four bytes")
         self.timeout_cycles = timeout_cycles
         self.train_interval = train_interval
 
@@ -438,10 +451,10 @@ class ChipLinkHost(Module):
         next_address = Signal(32, name=name + "_next_address")
         self.comb += next_address.eq(self.bus.adr << 2)
         self.comb += [decoded.eq(0), decoded_port.eq(0)]
-        for index, (base, size) in enumerate(self.regions):
+        for base, size, region_port in self.regions:
             mask = 0xFFFF_FFFF & ~(size - 1)      # windows are a power of two
             self.comb += If((next_address & mask) == base,
-                            decoded.eq(1), decoded_port.eq(index))
+                            decoded.eq(1), decoded_port.eq(region_port))
         # a Signal cannot be indexed by a value, so the per-port trained bits
         # are read out with a Case
         self.comb += Case(decoded_port,
@@ -650,9 +663,19 @@ class ChipLinkHost(Module):
     def port_index(self, address):
         """Port serving ``address``, mirroring the hardware decode."""
 
-        for index, (base, size) in enumerate(self.regions):
+        for base, size, region_port in self.regions:
             if (address & (0xFFFF_FFFF & ~(size - 1))) == base:
-                return index
+                return region_port
+        return None
+
+    def window(self, address=None, port=None):
+        """The region for a port, or for an address (system contract helper)."""
+
+        for base, size, region_port in self.regions:
+            if address is not None and (address & (0xFFFF_FFFF & ~(size - 1))) == base:
+                return (base, size, region_port)
+            if port is not None and region_port == port:
+                return (base, size, region_port)
         return None
 
 
