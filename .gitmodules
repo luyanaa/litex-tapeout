@@ -21,3 +21,6 @@
 [submodule "deps/DFFRAM"]
 	path = deps/DFFRAM
 	url = https://github.com/luyanaa/DFFRAM
+[submodule "deps/tamara"]
+	path = deps/tamara
+	url = https://github.com/luyanaa/tamara
