@@ -1,0 +1,31 @@
+diff --git a/litex/soc/cores/jtag.py b/litex/soc/cores/jtag.py
+index 905731e82..ce858714e 100644
+--- a/litex/soc/cores/jtag.py
++++ b/litex/soc/cores/jtag.py
+@@ -547,7 +547,7 @@ class GowinJTAG(LiteXModule):
+ # JTAG PHY -----------------------------------------------------------------------------------------
+ 
+ class JTAGPHY(LiteXModule):
+-    def __init__(self, jtag=None, device=None, data_width=8, clock_domain="sys", chain=1, platform=None):
++    def __init__(self, jtag=None, device=None, data_width=8, clock_domain="sys", chain=1, platform=None, create_jtag_domain=True):
+         """JTAG PHY
+ 
+         Provides a simple JTAG to LiteX stream module to easily stream data to/from the FPGA
+@@ -614,9 +614,14 @@ class JTAGPHY(LiteXModule):
+             jtag_shift   = jtag_shift   & jtag.sel
+ 
+         # JTAG clock domain ------------------------------------------------------------------------
+-        self.cd_jtag = ClockDomain()
+-        self.comb += ClockSignal("jtag").eq(jtag.tck)
+-        self.specials += AsyncResetSynchronizer(self.cd_jtag, ResetSignal(clock_domain))
++        # ASIC integrations may already provide the TCK domain (for example a
++        # TAP that owns the TRST-reset domain).  In that case the PHY must
++        # resolve its sync.jtag logic against that existing domain instead of
++        # creating a second, sibling domain driven by the same pin.
++        if create_jtag_domain:
++            self.cd_jtag = ClockDomain()
++            self.comb += ClockSignal("jtag").eq(jtag.tck)
++            self.specials += AsyncResetSynchronizer(self.cd_jtag, ResetSignal(clock_domain))
+ 
+         # JTAG clock domain crossing ---------------------------------------------------------------
+         if clock_domain != "jtag":

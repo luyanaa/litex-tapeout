@@ -27,6 +27,25 @@ step; adding the platform and wiring the compiler into `litex_tapeout` is
 separate work.  Its intended (small scratchpad / FIFO / repair table) and
 explicitly non-mainline uses are recorded in `docs/dffram.md`.
 
+### LiteX local patch (required for the IHP DFT flow)
+
+`deps/litex` carries one intentional, uncommitted working-tree patch:
+`patches/litex-jtag-domain.patch` adds the `create_jtag_domain` parameter to
+`JTAGPHY`, letting an ASIC TAP that already owns the TCK clock domain reuse it
+instead of creating a sibling domain on the same pin.  The IHP scan/JTAG
+pipeline depends on it; the sky130 flow does not.  On a fresh clone, apply it
+with:
+
+```sh
+cd deps/litex && git apply ../../patches/litex-jtag-domain.patch && cd ../..
+```
+
+The submodule remote is upstream `enjoy-digital/litex` (read-only for us), so
+the patch lives in the parent repo as a file rather than in a fork.  It is
+verified to apply cleanly against the pinned commit
+`5609dba7e523064f90c58068682a1a79a5aaa3a5`, and
+`tests/test_asic_jtag.py` fails loudly if the working tree ever loses it.
+
 ## ASIC backend
 
 `ASICPlatform` sets `regs_init=False`, preserves explicit reset assignments, writes clock and false-path SDC, and replaces generated `$readmemh` blocks with a memory-init manifest. The `.init` files remain simulation artifacts; loading them into an ASIC ROM or SRAM macro is a separate flow step.

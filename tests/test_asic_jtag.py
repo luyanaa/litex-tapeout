@@ -665,3 +665,34 @@ def test_the_negedge_tck_net_is_kept_for_the_generated_clock():
     source = out.main_source
     assert re.search(r'\(\*[^)]*keep[^)]*\)[\s\n]*wire\s+jtag_neg_clk;', source), \
         "jtag_neg_clk must carry keep, or the generated clock binds to nothing"
+
+
+def test_the_litex_jtag_patch_file_stays_in_sync_with_the_submodule():
+    """``deps/litex`` is upstream read-only; the ``create_jtag_domain`` patch
+    lives in ``patches/litex-jtag-domain.patch`` and the submodule working
+    tree carries it uncommitted.  This test pins both ends: the patch file
+    must apply cleanly (with ``git apply --check`` in reverse-forward form)
+    and the working tree must actually contain the patch, so neither half
+    can silently drift or get lost."""
+
+    patch = ROOT / "patches" / "litex-jtag-domain.patch"
+    assert patch.is_file(), "patches/litex-jtag-domain.patch is missing"
+    litex_dir = ROOT / "deps" / "litex"
+    jtag_py = litex_dir / "litex" / "soc" / "cores" / "jtag.py"
+    if not jtag_py.is_file():
+        pytest.skip("deps/litex submodule is not checked out")
+    text = jtag_py.read_text(encoding="utf-8")
+    assert "create_jtag_domain" in text, (
+        "deps/litex working tree lost the JTAG patch — reapply with "
+        "`cd deps/litex && git apply ../../patches/litex-jtag-domain.patch`")
+    if shutil.which("git") is None:
+        pytest.skip("git is not available")
+    # Reverse-check proves the working tree matches the patch content exactly:
+    # `git apply --reverse --check` succeeds only if the patch is applied.
+    result = subprocess.run(
+        ["git", "apply", "--reverse", "--check",
+         str(patch.resolve())],
+        cwd=litex_dir, capture_output=True, text=True)
+    assert result.returncode == 0, (
+        "deps/litex working tree drifted from patches/litex-jtag-domain.patch: "
+        + result.stderr.strip())
