@@ -1,0 +1,119 @@
+# VexRiscv core flow for sky130A: the non-DFT counterpart of
+# flow/ihp130/vexriscv/config.yaml.  There is no scan insertion, no MBIST and
+# no pad ring in this milestone; the design is the CPU, UART, timer, CSR
+# bridge and four banked sky130 OpenRAM macros (2 KiB each, two banks per
+# 4 KiB window).  PDK and STD_CELL_LIBRARY come from the command line.
+DESIGN_NAME: vexriscv
+VERILOG_FILES:
+  - dir::../../../build/sky130/vexriscv/vexriscv.v
+  - dir::../../../build/sky130/vexriscv/VexRiscv_Min.v
+CLOCK_PORT: sys_clk
+CLOCK_PERIOD: 20
+PNR_SDC_FILE: dir::../../../build/sky130/vexriscv/vexriscv.sdc
+SIGNOFF_SDC_FILE: dir::../../../build/sky130/vexriscv/vexriscv.sdc
+FP_SIZING: absolute
+# Floorplan history, because the numbers below are measured, not chosen:
+#
+# round 1 (1700x1200, all-N, 33 um bottom-edge channel): placement, CTS and
+#   repair converged; global routing failed with 79 overflow gcells at only
+#   23 % layer usage.  The macro keeps din0/dout0/wmask0/web0/csb0/clk0 on
+#   its west+south edges (the east+north pins belong to the unused read-only
+#   port), so every south-facing bus squeezed into the dead-end edge channel.
+# round 2 (1900x1350, bottom pair mirrored to orientation S so the pin-heavy
+#   edges face the centre channel): RePlAce diverged (GPL-0305) at every
+#   density and timing mode, and a single-macro probe showed PDN failing to
+#   find shapes/vias for an S-oriented instance.  S is rejected as fragile in
+#   this OpenROAD build.
+# round 3 (below): all-N again, but no pin-heavy edge faces less than ~150 um
+#   of open channel — the centre channel is 183 um and all outer margins are
+#   150 um or wider.
+DIE_AREA: [0, 0, 1900, 1400]
+FP_CORE_UTIL: 25
+PL_TARGET_DENSITY_PCT: 40
+RUN_CTS: true
+RUN_HEURISTIC_DIODE_INSERTION: false
+# sky130_fd_sc_hd's own LibreLane config caps fanout at 10 (the IHP flow uses
+# 16); the PDK number wins here.
+MAX_FANOUT_CONSTRAINT: 10
+# Same policy as the generator's SDC: sky130's tables index slews from 0.01
+# to 1.5 ns and the PDK's own ceiling is 0.75 ns.  LibreLane only applies
+# MAX_TRANSITION_CONSTRAINT inside its fallback SDC and this design ships its
+# own, so the value must live in both places.
+MAX_TRANSITION_CONSTRAINT: 0.75
+# Carried over from the measured IHP design, same physics: post-GRT repair
+# fixes long macro-control nets with real parasitics, while the timing
+# resizer traded the binding slow corner away for hold margin.  Revisit with
+# sky130 measurements before changing either.
+RUN_POST_GRT_DESIGN_REPAIR: true
+RUN_POST_GRT_RESIZER_TIMING: false
+VDD_NETS:
+  - VDD
+GND_NETS:
+  - VSS
+MACROS:
+  sky130_sram_2kbyte_1rw1r_32x512_8:
+    gds:
+      - pdk_dir::libs.ref/sky130_sram_macros/gds/sky130_sram_2kbyte_1rw1r_32x512_8.gds
+    lef:
+      - pdk_dir::libs.ref/sky130_sram_macros/lef/sky130_sram_2kbyte_1rw1r_32x512_8.lef
+    vh:
+      - dir::../../../build/sky130/vexriscv/sram_bb.v
+    spice:
+      - pdk_dir::libs.ref/sky130_sram_macros/spice/sky130_sram_2kbyte_1rw1r_32x512_8.spice
+    lib:
+      # fnmatch wildcard, verified against the flow's filter: one TT liberty
+      # is all the OpenRAM macros ship, and it is loaded into every STA
+      # corner.  ss/ff macro-pin timing is therefore TT data wearing a corner
+      # label: multi-corner signoff at the macro interface is NOT established
+      # by this flow.  Recorded as a known limitation of the hard-macro
+      # decision.  (The corner keys nom/min/max_*_tt|ss|ff_* all match "*".)
+      "*":
+        - pdk_dir::libs.ref/sky130_sram_macros/lib/sky130_sram_2kbyte_1rw1r_32x512_8_TT_1p8V_25C.lib
+    instances:
+      u_rom_bank0:
+        location: [150, 150]
+        orientation: N
+      u_rom_bank1:
+        location: [950, 150]
+        orientation: N
+      u_ram_bank0:
+        location: [150, 750]
+        orientation: N
+      u_ram_bank1:
+        location: [950, 750]
+        orientation: N
+# The macro power pins are named vccd1/vssd1 (no bang suffixes, unlike the
+# IHP macro).  Verified on the probe design: PDN inserts a per-macro grid,
+# via5 connections land on the met4 power fingers and the powered netlist
+# carries .vccd1(VDD)/.vssd1(VSS).
+PDN_MACRO_CONNECTIONS:
+  - "u_rom_bank0 VDD VSS vccd1 vssd1"
+  - "u_rom_bank1 VDD VSS vccd1 vssd1"
+  - "u_ram_bank0 VDD VSS vccd1 vssd1"
+  - "u_ram_bank1 VDD VSS vccd1 vssd1"
+# Signoff tail, mirroring the IHP macro-integration lessons: Magic misreads
+# the OpenRAM macro GDS internals — the streamed magic GDS carries the
+# macro's internal cells as 13 orphan TOP cells (measured on the round-3
+# run), which also kills KLayout.Render downstream.  The KLayout streamout is
+# clean (single top cell), so it is the primary GDS and Magic is limited to
+# DRC on its own database.
+RUN_MAGIC_STREAMOUT: false
+RUN_MAGIC_WRITE_LEF: false
+# The PDK compat layer defaults the primary streamout tool to "magic"; with
+# Magic streamout off, KLayout must own DesignFormat.GDS or every downstream
+# consumer (Magic DRC, LVS) fails with "missing required input 'gds'"
+# (measured on the round-4 run).
+PRIMARY_GDSII_STREAMOUT_TOOL: klayout
+# Nothing meaningful to XOR while Magic streamout is off.
+RUN_KLAYOUT_XOR: false
+# Magic DRC on the merged GDS is unusable with these macros: it reports
+# 22.3M licon.1 width violations inside the macro footprints while the same
+# macro GDS alone passes Magic DRC with ZERO errors (probe: standalone magic
+# on sky130_sram_2kbyte_1rw1r_32x512_8.gds), and the KLayout DRC runset
+# (sky130A_mr.drc, 257 rule categories) reports ZERO violations on the very
+# same merged layout.  Magic's ingestion of the merged hierarchy — with
+# warnings like "cell ...contact_14 placed on top of itself" — fabricates
+# ~35nm sliver contacts that are not in the layout.  The macros are
+# pre-verified hardened IP, so the correct engineering answer is: KLayout
+# DRC is THE signoff DRC, Magic DRC is off.
+RUN_MAGIC_DRC: false

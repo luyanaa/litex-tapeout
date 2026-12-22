@@ -37,6 +37,7 @@ from typing import Callable, Optional
 COMBINED_REVISION = "89d42ee6d2fd9b50b86a1aada6fee6673c3e6008"
 # Older ciel pin used by the first SG13G2-only harden. It has no CMOS5L tree.
 G2_ONLY_REVISION = "c4b8b4e5e7a05f375cca3815d51b3a37721fbf5c"
+SKY130_REVISION = "792ef67037d74c8c51811eab3ce23cf793491296"
 DEFAULT_PROCESS = "ihp-sg13cmos5l"
 HBT_DEVICES = ("npn13g2", "hbt")
 
@@ -59,8 +60,14 @@ class SramMacroSpec:
     #: library directory under ``libs.ref``; views are derived from it
     library: str = ""
     lef: str = ""
-    liberty: str = ""      # pattern, ``{corner}`` substituted
+    #: pattern, ``{corner}`` substituted when present; some vendors ship a
+    #: single literal corner file (as sky130's OpenRAM macros do)
+    liberty: str = ""
     verilog: str = ""
+    #: power/ground pins in the macro LEF; IHP uses ``VDD!``/``VSS!`` while
+    #: sky130's OpenRAM macros expose ``vccd1``/``vssd1``
+    power_pins: tuple = ("VDD!",)
+    ground_pins: tuple = ("VSS!",)
 
 
 @dataclass(frozen=True)
@@ -75,7 +82,12 @@ class StdCellProvider:
     buffer_pin: tuple = ("A", "X")
     tie_high: str = ""
     tie_low: str = ""
+    #: pins on the tie cells when they are separate from the cell name (IHP
+    #: names one cell per rail; sky130 uses one conb_1 with HI and LO pins)
+    tie_high_pin: str = ""
+    tie_low_pin: str = ""
     antenna_diode: str = ""
+    antenna_diode_pin: str = ""
     fill: tuple = ()
     decap: tuple = ()
     #: characterised transition range of the delay tables, in ns
@@ -273,6 +285,8 @@ class ProcessProvider:
 # IHP SG13CMOS5L / SG13G2
 
 
+# Matches both IHP keys (``*_typ_1p20V_25C``) and sky130 keys
+# (``*_tt_025C_1v80``): the key is whatever follows ``*_`` up to the quote.
 _CELL_LIB = re.compile(r'dict set ::env\(CELL_LIBS\) "(\*_[^"]+)"\s+"(.*?)"', re.S)
 
 
@@ -296,6 +310,21 @@ def _ensure_timing_libs(config):
         + "\n",
         encoding="utf-8",
     )
+
+
+def _sky130_timing_libs(config):
+    """sky130 publishes CELL_LIBS in the process-level librelane config.
+
+    Unlike IHP, the SCL config (``libs.tech/librelane/sky130_fd_sc_hd/config.tcl``)
+    carries no CELL_LIBS; the table lives one directory up at
+    ``libs.tech/librelane/config.tcl`` next to the process corner list, so the
+    generated LIB table belongs there too.
+    """
+    process_config = Path(config).resolve().parent.parent / "config.tcl"
+    if not process_config.is_file():
+        raise ValueError(
+            f"{config} has no process-level librelane config at {process_config}")
+    _ensure_timing_libs(process_config)
 
 
 def _ihp_install(revision, fallback=None):
@@ -359,6 +388,38 @@ _IHP_SRAM = (
 )
 
 
+def _sky130_install(revision=SKY130_REVISION):
+    return InstallLayout(
+        family="ciel", library="sky130", revision=revision,
+        config_fixups=(_sky130_timing_libs,),
+    )
+
+
+# These OpenRAM macros ship a single characterised TT corner liberty file and
+# no corner-templated views, so the liberty name is a literal (no ``{corner}``);
+# STA across ss/ff corners is not covered by these macro models.
+_SKY130_SRAM = (
+    SramMacroSpec(
+        name="sky130_sram_1kbyte_1rw1r_32x256_8", depth=256, width=32,
+        ports="1rw1r", mask=True, bist=False, latency=1,
+        library="sky130_sram_macros",
+        lef="sky130_sram_1kbyte_1rw1r_32x256_8.lef",
+        liberty="sky130_sram_1kbyte_1rw1r_32x256_8_TT_1p8V_25C.lib",
+        verilog="sky130_sram_1kbyte_1rw1r_32x256_8.v",
+        power_pins=("vccd1",), ground_pins=("vssd1",),
+    ),
+    SramMacroSpec(
+        name="sky130_sram_2kbyte_1rw1r_32x512_8", depth=512, width=32,
+        ports="1rw1r", mask=True, bist=False, latency=1,
+        library="sky130_sram_macros",
+        lef="sky130_sram_2kbyte_1rw1r_32x512_8.lef",
+        liberty="sky130_sram_2kbyte_1rw1r_32x512_8_TT_1p8V_25C.lib",
+        verilog="sky130_sram_2kbyte_1rw1r_32x512_8.v",
+        power_pins=("vccd1",), ground_pins=("vssd1",),
+    ),
+)
+
+
 PROVIDERS = {
     "ihp-sg13cmos5l": _ihp_common(
         name="ihp-sg13cmos5l",
@@ -391,6 +452,80 @@ PROVIDERS = {
         macros=(),
         analog=AnalogProvider(devices=("rppd", "npn13g2", "npn13g2l"),
                               model_file="libs.tech/ngspice/models/cornerHBT.lib"),
+    ),
+    # SkyWater SKY130A as installed by ciel under the ``sky130`` library
+    # (process directory ``sky130A``).
+    "sky130A": ProcessProvider(
+        name="sky130A",
+        label="SkyWater SKY130A (sky130_fd_sc_hd, no SiGe HBT)",
+        scls=("sky130_fd_sc_hd",),
+        default_scl="sky130_fd_sc_hd",
+        install=_sky130_install(),
+        stdcell=StdCellProvider(
+            library="sky130_fd_sc_hd",
+            inverter=("sky130_fd_sc_hd__inv_1", "A", "Y"),
+            buffer="sky130_fd_sc_hd__buf_2",
+            buffer_pin=("A", "X"),
+            # One cell carries both tie rails: conb_1 has HI and LO pins.
+            tie_high="sky130_fd_sc_hd__conb_1",
+            tie_low="sky130_fd_sc_hd__conb_1",
+            tie_high_pin="HI",
+            tie_low_pin="LO",
+            antenna_diode="sky130_fd_sc_hd__diode_2",
+            antenna_diode_pin="DIODE",
+            fill=("sky130_fd_sc_hd__fill_1", "sky130_fd_sc_hd__fill_2",
+                  "sky130_fd_sc_hd__fill_4", "sky130_fd_sc_hd__fill_8"),
+            decap=("sky130_fd_sc_hd__decap_3", "sky130_fd_sc_hd__decap_4",
+                   "sky130_fd_sc_hd__decap_6", "sky130_fd_sc_hd__decap_8"),
+            # Characterised input-net-transition range of the delay tables in
+            # sky130_fd_sc_hd__tt_025C_1v80.lib: typical cells such as buf_2
+            # use cell_rise/fall index_1 0.010 ... 1.500 ns (a few high-drive
+            # cells go to 5.0 ns).  LibreLane's MAX_TRANSITION_CONSTRAINT of
+            # 0.75 ns is a tighter design-rule ceiling than the table extent.
+            transition_range=(0.01, 1.5),
+            max_fanout=10,
+        ),
+        clocking=ClockingProvider(
+            # SCE forces the gate open (nor(GATE, SCE)); plain dlclkp_* has no
+            # scan/test bypass and must not be substituted for sdlclkp.
+            clock_gate="sky130_fd_sc_hd__sdlclkp_2",
+            clock_gate_ports=("CLK", "GATE", "SCE", "GCLK"),
+            test_bypass=True,
+            reset_synchronizer=None,
+            notes="sky130_fd_sc_hd__sdlclkp_2 has an SCE test bypass; "
+                  "dlclkp has none",
+        ),
+        sram=_SKY130_SRAM,
+        # sky130 has no bondpad cell; the pad ring is Caravel-style and M1 has
+        # no pad ring, so leave pad cell details empty for now.
+        io=IoProvider(),
+        dft=DftProvider(
+            scan_flops={
+                "sky130_fd_sc_hd__dfrtp_1": "sky130_fd_sc_hd__sdfrtp_1",
+                "sky130_fd_sc_hd__dfrtp_2": "sky130_fd_sc_hd__sdfrtp_2",
+                "sky130_fd_sc_hd__dfrtp_4": "sky130_fd_sc_hd__sdfrtp_4",
+            },
+            test_clock_ports=("CLK",),
+        ),
+        physical=PhysicalProvider(
+            # libs.tech/librelane/config.tcl: RT_MIN_LAYER met1, RT_MAX_LAYER
+            # met5 (li1 is local interconnect, not a routing layer).
+            routing_layers=("met1", "met2", "met3", "met4", "met5"),
+            # RT_CLOCK_MIN_LAYER met3, CLOCK_WIRE_RC_LAYER met5.
+            clock_layers=("met3", "met4", "met5"),
+            die_default=(1000, 1000),
+        ),
+        timing=TimingProvider(
+            # Underlying library corner names; the LibreLane STA_CORNERS
+            # scheme prefixes each with nom_/min_/max_ (e.g.
+            # nom_tt_025C_1v80).  Nominal supply is 1.8 V (1v80).
+            corners=("tt_025C_1v80", "ss_100C_1v60", "ff_n40C_1v95"),
+            voltages=("1v80",),
+            default_corner="tt_025C_1v80",
+        ),
+        analog=None,
+        hbt=False,
+        installed=True,
     ),
     # Declared so the abstraction is exercised by more than one vendor, and so
     # a port has a name to fill in.  ``installed=False``: the framework refuses
@@ -522,7 +657,14 @@ def resolve(process=DEFAULT_PROCESS, scl=None, root=None, devices=(), voltage=No
         raise ValueError(f"{process} has no SiGe HBT; refused {', '.join(requested)}")
     chosen.install.apply_fixups(config)
     text = config.read_text(encoding="utf-8")
-    voltages = tuple(sorted({item for item in ("1p20V", "1p50V", "1p80V") if item in text}))
+    # sky130 puts its corner/voltage list in the process-level librelane config
+    # one directory up; include it so the scan sees that process's supplies.
+    process_config = config.parent.parent / "config.tcl"
+    if process_config.is_file() and process_config != config:
+        text += "\n" + process_config.read_text(encoding="utf-8")
+    voltages = tuple(sorted({
+        item for item in ("1p20V", "1p50V", "1p80V", "1v80") if item in text
+    }))
     if voltage is not None and voltage not in text:
         raise ValueError(f"{scl} is not configured for {voltage}; selected corners are {voltages or 'none'}")
     return ResolvedPdk(process, scl, root, pdk_dir, chosen.hbt, chosen.label,

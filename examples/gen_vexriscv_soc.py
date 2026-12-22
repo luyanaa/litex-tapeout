@@ -44,7 +44,11 @@ from litex_tapeout.ip.clocking import (
     ActivityHold, IntegratedClockGate, uart_wake_window,
     blackbox_verilog as clocking_blackbox_verilog)
 from litex_tapeout.ip.ihp_sram import WishboneSRAM, blackbox_verilog
+from litex_tapeout.ip.sky130_sram import (
+    Sky130WishboneSRAM,
+    blackbox_verilog as sky130_sram_blackbox_verilog)
 from litex_tapeout.ip.mbist import MbistCSR
+from litex_tapeout.pdk import DEFAULT_PROCESS
 
 
 VARIANT = "minimal"
@@ -94,25 +98,42 @@ BIST_TO_SYS_MAX_DELAY_NS = 15.0
 #: choice any more.
 DEFAULT_MAX_TRANSITION_NS = 0.5
 
+#: Per-process transition policy: (default ns, validated range of the cell
+#: library's characterised input-slew index in ns).  sg13cmos5l's tables run
+#: 0.0186-2.5074 ns and the design uses 0.5 ns (2.5 % of the 20 ns period).
+#: sky130_fd_sc_hd's dominant table grid runs 0.01-1.5 ns; 0.75 ns is the
+#: PDK's own LibreLane ceiling and half the table maximum.  The flow config
+#: for each process carries the same default as the generator emits into the
+#: SDC, because LibreLane only applies MAX_TRANSITION_CONSTRAINT inside its
+#: fallback SDC and this design ships its own.
+TRANSITION_POLICY = {
+    "ihp-sg13cmos5l": (0.5, 0.0186, 2.5074),
+    "ihp-sg13g2": (0.5, 0.0186, 2.5074),
+    "sky130A": (0.75, 0.01, 1.5),
+}
 
-def _max_transition_ns():
+
+def _max_transition_ns(process):
+    default, low, high = TRANSITION_POLICY.get(
+        process, TRANSITION_POLICY[DEFAULT_PROCESS])
     raw = os.environ.get("LITEX_TAPEOUT_MAX_TRANSITION_NS")
     if raw is None or raw.strip() == "":
-        return DEFAULT_MAX_TRANSITION_NS
+        return default
     try:
         value = float(raw)
     except ValueError:
         raise SystemExit(
             "LITEX_TAPEOUT_MAX_TRANSITION_NS must be a number of ns, "
             f"got {raw!r}")
-    if not 0.0186 <= value <= 2.5074:
+    if not low <= value <= high:
         raise SystemExit(
-            "LITEX_TAPEOUT_MAX_TRANSITION_NS must stay inside the cell "
-            f"library's characterised range 0.0186-2.5074 ns, got {value}")
+            f"LITEX_TAPEOUT_MAX_TRANSITION_NS must stay inside the {process} "
+            f"cell library's characterised range {low}-{high} ns, got {value}")
     return value
 
 
-MAX_TRANSITION_NS = _max_transition_ns()
+MAX_TRANSITION_NS = _max_transition_ns(
+    os.environ.get("LITEX_TAPEOUT_PDK", DEFAULT_PROCESS))
 
 #: The SRAM macro's own pin slew limit is 0.380 ns (fast) / 0.476 ns (typ), i.e.
 #: tighter than MAX_TRANSITION_NS, and this OpenSTA's ``set_max_transition``
@@ -127,7 +148,23 @@ class VexRiscvSoC(SoCCore):
                  mbist_start=None, bist_clk=None, with_dft=False,
                  test_reset=None, scan_enable=None,
                  scan_capture=None, scan_in=None, scan_out=None, loader_pads=None,
-                 jtag_pads=None):
+                 jtag_pads=None, process=DEFAULT_PROCESS):
+        self.process = process
+        if process != DEFAULT_PROCESS:
+            unsupported = [
+                name for name, active in (
+                    ("with_mbist", with_mbist), ("with_dft", with_dft))
+                if active]
+            if unsupported:
+                raise ValueError(
+                    f"{process} has no scan insertion or MBIST binding yet; "
+                    f"{', '.join(unsupported)} must stay off (the IHP macro's "
+                    "BIST port and the scan-flow cell mapping are both "
+                    "process-specific)")
+            if jtag_pads is not None:
+                raise ValueError(
+                    f"{process} has no ASIC JTAG integration yet; the TAP "
+                    "clocking cells are process-specific")
         self.clock_domains.cd_sys = ClockDomain()
         self.comb += [
             self.cd_sys.clk.eq(clk),
@@ -188,10 +225,10 @@ class VexRiscvSoC(SoCCore):
         ]
         self.submodules.icg_dft = IntegratedClockGate(
             self.cd_sys, self.cd_dft, self.dft_gate_enable,
-            self.clock_gate_test_enable, name="icg_dft")
+            self.clock_gate_test_enable, name="icg_dft", process=process)
         self.submodules.icg_uart = IntegratedClockGate(
             self.cd_sys, self.cd_uart, self.uart_gate_enable,
-            self.clock_gate_test_enable, name="icg_uart")
+            self.clock_gate_test_enable, name="icg_uart", process=process)
         #: CSR banks whose registers live on a gated clock.  A write to one of
         #: them has to open its gate in the same cycle or the write is lost.
         self.gated_csr_banks = {"uart", "mbist_rom", "mbist_ram", "test_status"}
@@ -498,20 +535,38 @@ class VexRiscvSoC(SoCCore):
             self.submodules.mbist_ram = MbistCSR(
                 bist_clock_domain=self.mbist_bist_clock_domain)
 
-        self.submodules.rom = WishboneSRAM(
-            instance="u_rom", read_only=True, rst=rst, dft=with_dft,
-            dft_shift=self.sram_dft_shift,
-            dft_test_mode=self.sram_dft_test_mode,
-            bist=self.mbist_rom.bist if with_mbist else None)
-        self.bus.add_slave("rom", self.rom.bus,
-            region=SoCRegion(origin=self.cpu.mem_map["rom"], size=4096, mode="rx"))
-        self.submodules.ram = WishboneSRAM(
-            instance="u_ram", read_only=False, rst=rst, dft=with_dft,
-            dft_shift=self.sram_dft_shift,
-            dft_test_mode=self.sram_dft_test_mode,
-            bist=self.mbist_ram.bist if with_mbist else None)
-        self.bus.add_slave("sram", self.ram.bus,
-            region=SoCRegion(origin=self.cpu.mem_map["sram"], size=4096, mode="rwx"))
+        if process == "sky130A":
+            # sky130's hard macros top out at 2 KiB, so the 4 KiB windows are
+            # two-bank composites.  Both are uninitialized hardware: the ROM
+            # window is a read-only SRAM whose image binding is a physical
+            # flow step (the same deferred-content contract the IHP design
+            # already carries).  Software boot is therefore out of scope for
+            # this milestone entirely — even the loader escape hatch is a DFT
+            # feature and does not exist here yet.  There is no BIST port on
+            # these macros; scan/MBIST is refused above rather than mapped.
+            self.submodules.rom = Sky130WishboneSRAM(
+                instance="u_rom", size=4096, read_only=True, rst=rst)
+            self.bus.add_slave("rom", self.rom.bus,
+                region=SoCRegion(origin=self.cpu.mem_map["rom"], size=4096, mode="rx"))
+            self.submodules.ram = Sky130WishboneSRAM(
+                instance="u_ram", size=4096, read_only=False, rst=rst)
+            self.bus.add_slave("sram", self.ram.bus,
+                region=SoCRegion(origin=self.cpu.mem_map["sram"], size=4096, mode="rwx"))
+        else:
+            self.submodules.rom = WishboneSRAM(
+                instance="u_rom", read_only=True, rst=rst, dft=with_dft,
+                dft_shift=self.sram_dft_shift,
+                dft_test_mode=self.sram_dft_test_mode,
+                bist=self.mbist_rom.bist if with_mbist else None)
+            self.bus.add_slave("rom", self.rom.bus,
+                region=SoCRegion(origin=self.cpu.mem_map["rom"], size=4096, mode="rx"))
+            self.submodules.ram = WishboneSRAM(
+                instance="u_ram", read_only=False, rst=rst, dft=with_dft,
+                dft_shift=self.sram_dft_shift,
+                dft_test_mode=self.sram_dft_test_mode,
+                bist=self.mbist_ram.bist if with_mbist else None)
+            self.bus.add_slave("sram", self.ram.bus,
+                region=SoCRegion(origin=self.cpu.mem_map["sram"], size=4096, mode="rwx"))
 
         if with_dft:
             # The loader is a second Wishbone master.  Its window is the SRAM
@@ -831,13 +886,18 @@ def _write_mbist_summary(soc, build_dir):
 
 
 def main():
+    process = os.environ.get("LITEX_TAPEOUT_PDK", DEFAULT_PROCESS)
     io = [
         ("sys_clk", 0, Pins(1)),
         ("sys_rst", 0, Pins(1)),
         ("serial", 0, Subsignal("tx", Pins(1)), Subsignal("rx", Pins(1))),
     ]
+    if process == "sky130A":
+        default_dir = "build/sky130/vexriscv"
+    else:
+        default_dir = "build/ihp130/vexriscv"
     build_dir = Path(os.environ.get(
-        "LITEX_TAPEOUT_VEXRISCV_DIR", "build/ihp130/vexriscv")).resolve()
+        "LITEX_TAPEOUT_VEXRISCV_DIR", default_dir)).resolve()
     build_dir.mkdir(parents=True, exist_ok=True)
 
     with_mbist = os.environ.get("LITEX_TAPEOUT_WITH_MBIST", "0").lower() in (
@@ -846,6 +906,11 @@ def main():
         "1", "true", "yes")
     with_asic_jtag = os.environ.get("LITEX_TAPEOUT_WITH_ASIC_JTAG", "0").lower() in (
         "1", "true", "yes")
+    if process != DEFAULT_PROCESS and (with_mbist or with_dft or with_asic_jtag):
+        raise SystemExit(
+            f"LITEX_TAPEOUT_PDK={process}: MBIST, scan insertion and ASIC JTAG "
+            "are IHP-only today; unset LITEX_TAPEOUT_WITH_MBIST/"
+            "LITEX_TAPEOUT_WITH_DFT/LITEX_TAPEOUT_WITH_ASIC_JTAG")
     if with_mbist or with_dft:
         io += [("test_mode", 0, Pins(1))]
     if with_mbist:
@@ -877,7 +942,7 @@ def main():
              Subsignal("tdo_oe", Pins(1))),
         ]
 
-    platform = ASICPlatform(io=io, name="vexriscv")
+    platform = ASICPlatform(io=io, name="vexriscv", process=process)
     clk = platform.request("sys_clk")
     rst = platform.request("sys_rst")
     platform.add_period_constraint(clk, 20, name="sys")
@@ -932,7 +997,7 @@ def main():
     if with_asic_jtag:
         platform.add_period_constraint(jtag_pads.tck, 100, name="tck")
     soc = VexRiscvSoC(
-        platform, clk, rst, with_mbist=with_mbist,
+        platform, clk, rst, with_mbist=with_mbist, process=process,
         test_mode=platform.request("test_mode") if (with_mbist or with_dft) else None,
         mbist_start=platform.request("mbist_start") if with_mbist else None,
         bist_clk=bist_clk, with_dft=with_dft,
@@ -957,10 +1022,14 @@ def main():
 
     platform.build(soc, build_dir=str(build_dir), build_name="vexriscv", run=False)
     cpu_file = _prepare_cpu(build_dir)
-    (build_dir / "sram_bb.v").write_text(blackbox_verilog(), encoding="utf-8")
-    # The SoC instantiates real sg13cmos5l cells (clock gate, TCK inverter),
+    if process == "sky130A":
+        (build_dir / "sram_bb.v").write_text(
+            sky130_sram_blackbox_verilog(), encoding="utf-8")
+    else:
+        (build_dir / "sram_bb.v").write_text(blackbox_verilog(), encoding="utf-8")
+    # The SoC instantiates real library cells (clock gate, TCK inverter),
     # so a flow that reads the RTL without the cell library needs stubs.
-    (build_dir / "cells_bb.v").write_text(clocking_blackbox_verilog(),
+    (build_dir / "cells_bb.v").write_text(clocking_blackbox_verilog(process),
                                           encoding="utf-8")
     print(f"generated {build_dir / 'vexriscv.v'}")
     print(f"generated {cpu_file}")

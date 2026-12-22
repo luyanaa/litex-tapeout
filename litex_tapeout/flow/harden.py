@@ -28,6 +28,36 @@ LIBRELANE_SHELL = Path("/opt/librelane")
 DFT_MANIFEST = "dft_inputs.json"
 DFT_GATE = "Difetto.Chain"
 
+#: Explicit design -> process -> flow/build/results directory name.  Both IHP
+#: processes share the historical ``ihp130`` layout; sky130A has its own config
+#: and slug.  A design/process pair without an entry is refused, not guessed.
+FLOW_SLUGS = {
+    "core": {
+        "ihp-sg13cmos5l": "ihp130",
+        "ihp-sg13g2": "ihp130",
+        "sky130A": "sky130",
+    },
+    # The plain (non-DFT) VexRiscv Classic flow exists per process; on
+    # ihp-sg13cmos5l the vexriscv profile means the DFT pipeline instead, so
+    # no IHP entry lives here.
+    "vexriscv": {
+        "sky130A": "sky130",
+    },
+}
+
+
+def _flow_slug(design, process):
+    processes = FLOW_SLUGS.get(design)
+    if processes is None:
+        raise ValueError(f"unknown flow design {design}")
+    try:
+        return processes[process]
+    except KeyError:
+        supported = ", ".join(sorted(processes))
+        raise ValueError(
+            f"no {design} flow config for {process}; supported processes: {supported}"
+        ) from None
+
 
 def main():
     parser = argparse.ArgumentParser(description="Run a LiteX tapeout integration target.")
@@ -63,6 +93,11 @@ def main():
             _run_core(process=args.pdk, scl=args.scl, run_tag=run_tag)
         elif args.profile == "vexriscv_chip":
             _run_vexriscv_chip(process=args.pdk, scl=args.scl, core_result=args.core_result)
+        elif args.profile == "vexriscv" and args.pdk is not None and args.pdk != DEFAULT_PROCESS:
+            if args.resume_run or args.with_initial_state or args.from_step:
+                parser.error("scan-inserted resume state does not exist outside "
+                             "the IHP DFT pipeline; non-IHP vexriscv runs are plain Classic flow")
+            _run_vexriscv_plain(args.pdk, args.scl, to=args.to)
         else:
             _run_vexriscv(process=args.pdk, scl=args.scl, to=args.to,
                          from_step=args.from_step, resume_run=args.resume_run,
@@ -74,18 +109,42 @@ def plan_for(profile, process=None, scl=None, run_tag=None):
             f"{profile} is an IP kind, not an integration target. "
             "Bind digital and analog macros inside core, chip, or tinytapeout."
         )
-    chosen = (_resolve_vexriscv(process, scl) if profile in ("vexriscv", "vexriscv_chip")
-              else resolve(DEFAULT_PROCESS if process is None else process, scl=scl))
+    process = DEFAULT_PROCESS if process is None else process
+    if profile == "vexriscv" and process != DEFAULT_PROCESS:
+        # The DFT pipeline is IHP-only; elsewhere vexriscv is the plain
+        # Classic flow over banked hard macros (see FLOW_SLUGS).
+        _flow_slug("vexriscv", process)
+        chosen = resolve(process, scl=scl)
+        return "\n".join([
+            "profile: vexriscv",
+            f"pdk: {chosen.process}",
+            f"scl: {chosen.scl}",
+            f"process: {chosen.label}",
+            f"devices: {'SiGe HBT enabled' if chosen.hbt else 'no SiGe HBT'}",
+            "target: VexRiscv minimal core with UART, timer, CSR bridge, and banked sky130 OpenRAM macros",
+            "software: no BIOS or Linux image; RTL2GDS only",
+            "dft: NONE — scan insertion, MBIST and ASIC JTAG test access are IHP-only today",
+            "macro timing: sky130 OpenRAM macros ship a single TT liberty; ss/ff corners reuse it, so macro-pin STA is not multi-corner signoff",
+            f"config: flow/{_flow_slug('vexriscv', chosen.process)}/vexriscv/config.yaml",
+            "status: implemented",
+        ])
+    if profile in ("vexriscv", "vexriscv_chip"):
+        chosen = _resolve_vexriscv(process, scl)
+    else:
+        if profile == "core":
+            _flow_slug("core", process)
+        chosen = resolve(process, scl=scl)
     hbt = "SiGe HBT enabled" if chosen.hbt else "no SiGe HBT"
     if profile == "core":
+        slug = _flow_slug("core", chosen.process)
         analog = chosen.process == DEFAULT_PROCESS
         run_tag = run_tag or _new_core_run_tag(chosen.process)
-        config = "flow/ihp130/config.yaml"
+        config = f"flow/{slug}/config.yaml"
         design = "standard-cell CSR peripheral"
         flow = "Classic"
         status = "implemented"
         if analog:
-            config += f" + {(_core_output_dir() / 'analog-config.json').as_posix()}"
+            config += f" + {(_core_output_dir(chosen.process) / 'analog-config.json').as_posix()}"
             design = (
                 "mixed_top: LiteX CSR peripheral plus bandgap_top u_bandgap "
                 "fixed at (50, 60) R0"
@@ -179,8 +238,15 @@ def plan_for(profile, process=None, scl=None, run_tag=None):
     except KeyError:
         raise ValueError(profile) from None
 
-def _core_output_dir():
-    return Path(os.environ.get("LITEX_TAPEOUT_IHP_DIR", "build/ihp130/core_analog"))
+def _core_output_dir(process=None):
+    override = os.environ.get("LITEX_TAPEOUT_IHP_DIR")
+    if override:
+        return Path(override)
+    process = DEFAULT_PROCESS if process is None else process
+    slug = _flow_slug("core", process)
+    if process == DEFAULT_PROCESS:
+        return Path(f"build/{slug}/core_analog")
+    return Path(f"build/{slug}/min_soc")
 
 
 def _new_core_run_tag(process=None):
@@ -189,17 +255,18 @@ def _new_core_run_tag(process=None):
 
 
 def _core_librelane_command(chosen, run_tag, analog):
-    config = "flow/ihp130/config.yaml"
+    slug = _flow_slug("core", chosen.process)
+    config = f"flow/{slug}/config.yaml"
     if analog:
-        config += f" {_core_output_dir() / 'analog-config.json'}"
+        config += f" {_core_output_dir(chosen.process) / 'analog-config.json'}"
     return (
         f"librelane {config} "
-        "--design-dir flow/ihp130 "
+        f"--design-dir flow/{slug} "
         "--manual-pdk "
         f"--pdk-root {chosen.root} "
         f"--pdk {chosen.process} --scl {chosen.scl} "
         f"--run-tag {run_tag} "
-        f"--save-views-to results/ihp130/core/{run_tag}"
+        f"--save-views-to results/{slug}/core/{run_tag}"
     )
 
 def _resolve_vexriscv(process, scl):
@@ -380,6 +447,46 @@ def _run_vexriscv(process=None, scl=None, *, to=None, from_step=None,
                          "no dependencies were installed automatically.") from error
 
 
+def _run_vexriscv_plain(process, scl, *, to=None, resume_options=()):
+    """Classic (non-DFT) VexRiscv flow for processes without scan insertion.
+
+    The DFT pipeline is IHP-only: scan flop mapping, the macro BIST collar
+    and the Difetto steps are all sg13cmos5l-shaped.  For other processes the
+    same design runs through the plain Classic flow from
+    ``flow/<slug>/vexriscv/config.yaml`` — no scan, no MBIST, no JTAG test
+    access.  DFT-only resume machinery is refused by the caller.
+    """
+    try:
+        chosen = resolve(process, scl=scl)
+        slug = _flow_slug("vexriscv", chosen.process)
+        design_dir = ROOT / "flow" / slug / "vexriscv"
+        out = (ROOT / "build" / slug / "vexriscv").resolve()
+        env = os.environ.copy()
+        env["PDK_ROOT"] = str(chosen.root)
+        env["LITEX_TAPEOUT_PDK"] = chosen.process
+        env["LITEX_TAPEOUT_VEXRISCV_DIR"] = str(out)
+        subprocess.check_call(
+            [sys.executable, str(ROOT / "examples/gen_vexriscv_soc.py")],
+            cwd=ROOT, env=env)
+        tag = f"vexriscv-plain-{time.time_ns()}"
+        results = ROOT / "results" / slug / "vexriscv"
+        command = _vexriscv_command(
+            chosen, design_dir, tag, design_dir / "config.yaml", results)
+        # Magic streamout is off for this flow (the OpenRAM macro internals
+        # escape as orphan top cells); the antenna-properties check consumes
+        # the Magic LEF, which therefore never exists.
+        command += ["--skip", "Odb.CheckDesignAntennaProperties"]
+        if to:
+            command += ["--to", to]
+        print(f"design inputs: {out}\nrun tag: {tag}\nresults: {results / tag}")
+        subprocess.check_call(
+            ["nix-shell", "deps/librelane", "--run", shlex.join(command)],
+            cwd=ROOT, env=env)
+        return out
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f"VexRiscv run failed: {error}") from error
+
+
 def _run_librelane(command, env):
     if shutil.which("nix-shell") is None or not LIBRELANE_SHELL.is_dir():
         raise ValueError("nix-shell and /opt/librelane are required; provide the approved shell first")
@@ -517,13 +624,16 @@ def _write_chip_fragments(core_netlist, *, out=None):
 
 
 def _run_core(process=None, scl=None, run_tag=None):
-    chosen = resolve(DEFAULT_PROCESS if process is None else process, scl=scl)
+    process = DEFAULT_PROCESS if process is None else process
+    _flow_slug("core", process)
+    chosen = resolve(process, scl=scl)
     env = os.environ.copy()
     env["PDK_ROOT"] = str(chosen.root)
+    env["LITEX_TAPEOUT_PDK"] = chosen.process
     analog = chosen.process == DEFAULT_PROCESS
     if analog:
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT), env.get("PYTHONPATH"))))
-        env["LITEX_TAPEOUT_IHP_DIR"] = str(_core_output_dir())
+    env["LITEX_TAPEOUT_IHP_DIR"] = str(_core_output_dir(chosen.process))
     run_tag = run_tag or _new_core_run_tag(chosen.process)
     generator = [sys.executable, "examples/gen_ihp_csr.py"]
     if analog:

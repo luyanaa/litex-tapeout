@@ -1,0 +1,25 @@
+# Minimal core flow for sky130A, mirroring the IHP min_soc config.  PDK and
+# STD_CELL_LIBRARY are supplied on the LibreLane command line, not here.
+DESIGN_NAME: min_soc
+VERILOG_FILES:
+  - dir::../../build/sky130/min_soc/min_soc.v
+CLOCK_PORT: sys_clk
+CLOCK_PERIOD: 20
+PNR_SDC_FILE: dir::../../build/sky130/min_soc/min_soc.sdc
+SIGNOFF_SDC_FILE: dir::../../build/sky130/min_soc/min_soc.sdc
+FP_SIZING: absolute
+DIE_AREA: [0, 0, 300, 300]
+FP_CORE_UTIL: 30
+PL_TARGET_DENSITY_PCT: 40
+RUN_CTS: true
+RUN_HEURISTIC_DIODE_INSERTION: false
+MAX_FANOUT_CONSTRAINT: 10
+# sky130_fd_sc_hd's own LibreLane config sets 0.75 ns; the IHP config uses
+# 0.5 ns.  The sky130 delay tables index slews from 0.01 to 1.5 ns, so 0.75 ns
+# sits inside the characterised range (and matches the PDK's own ceiling).
+MAX_TRANSITION_CONSTRAINT: 0.75
+# Digital standard-cell domains only; the mixed core adds isolated AVDD/AVSS.
+VDD_NETS:
+  - VDD
+GND_NETS:
+  - VSS

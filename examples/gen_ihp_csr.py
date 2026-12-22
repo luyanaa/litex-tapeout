@@ -14,6 +14,7 @@ from migen import ClockDomain, Module
 from litex.build.generic_platform import Pins
 from litex.soc.interconnect import csr, csr_bus
 from litex_tapeout.build import ASICPlatform
+from litex_tapeout.pdk import DEFAULT_PROCESS
 from litex_tapeout.flow.views import prepare_views
 from litex_tapeout.ip.macro import load_instances
 from litex_tapeout.ip.steps import emit_librelane
@@ -62,6 +63,15 @@ def main():
     )
     args = parser.parse_args()
 
+    # The flow selects the process through the environment, never argv: the
+    # runner's subprocess call shape is pinned by tests/test_harden_flow.py.
+    process = os.environ.get("LITEX_TAPEOUT_PDK", DEFAULT_PROCESS)
+    if args.analog and process != DEFAULT_PROCESS:
+        raise SystemExit(
+            f"the analog overlay is the IHP bandgap integration; --analog with "
+            f"LITEX_TAPEOUT_PDK={process} would produce a mixed top for a "
+            f"process it was never verified on")
+
     io = [
         ("sys_clk", 0, Pins(1)),
         ("sys_rst", 0, Pins(1)),
@@ -70,8 +80,13 @@ def main():
         ("csr_dat_w", 0, Pins(32)),
         ("csr_dat_r", 0, Pins(32)),
     ]
-    platform = ASICPlatform(io=io, name="csr_periph")
-    default_output = "build/ihp130/core_analog" if args.analog else "build/ihp130/min_soc"
+    platform = ASICPlatform(io=io, name="csr_periph", process=process)
+    if args.analog:
+        default_output = "build/ihp130/core_analog"
+    elif process == "sky130A":
+        default_output = "build/sky130/min_soc"
+    else:
+        default_output = "build/ihp130/min_soc"
     output = Path(os.environ.get("LITEX_TAPEOUT_IHP_DIR", default_output)).resolve()
     output.mkdir(parents=True, exist_ok=True)
     platform.build(CSRPeripheral(platform), build_dir=str(output), build_name="min_soc", run=False)

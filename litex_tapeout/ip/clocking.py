@@ -8,6 +8,8 @@ from migen.fhdl.specials import Special, SPECIAL_INPUT, SPECIAL_OUTPUT
 from migen.fhdl.structure import wrap
 from migen.fhdl.tools import list_targets, rename_clock_domain
 
+from litex_tapeout import pdk as _pdk
+
 
 class ScanProtected(ModuleTransformer):
     def __init__(self, reason, domains=None, remap=None):
@@ -91,25 +93,132 @@ def uart_wake_window(bits, clk_freq, baudrate):
     return window, required
 
 
-#: Library cells instantiated below, with their logical (non-power) ports.
-#: Kept here so ``blackbox_verilog`` and the RTL cannot drift apart.
-_LIBRARY_CELLS = (
-    ("sg13cmos5l_slgcp_1", (("input", "CLK"), ("input", "GATE"),
-                            ("input", "SCE"), ("output", "GCLK"))),
-    ("sg13cmos5l_inv_1", (("input", "A"), ("output", "Y"))),
-)
+#: Processes whose clocking declaration does not live in ``pdk.PROVIDERS`` yet.
+#: When the provider declares a process it is the single source of truth; this
+#: table only covers a process the provider does not know yet, so the RTL does
+#: not hard-code IHP cell names while the port is being staged.
+_UNDECLARED_CLOCKING = {
+    "sky130A": {
+        "gate": {
+            "cell": "sky130_fd_sc_hd__sdlclkp_2",
+            "pins": {"clk": "CLK", "gate": "GATE",
+                     "sce": "SCE", "gclk": "GCLK"},
+        },
+        "inverter": {
+            "cell": "sky130_fd_sc_hd__inv_1",
+            "pins": {"a": "A", "y": "Y"},
+        },
+    },
+}
+
+#: DFT clock-switch cells the PDK provider does not carry.  A process without
+#: an entry declares no equivalent and the classes below fail loudly rather
+#: than mapping a cell name from another library.
+_DFT_SWITCH_CELLS = {
+    "ihp-sg13cmos5l": {
+        "latch": {
+            "cell": "sg13cmos5l_dllrq_1",
+            "pins": {"d": "D", "gate_n": "GATE_N",
+                     "reset_b": "RESET_B", "q": "Q"},
+        },
+        "and": {
+            "cell": "sg13cmos5l_and2_1",
+            "pins": {"a": "A", "b": "B", "x": "X"},
+        },
+        "or": {
+            "cell": "sg13cmos5l_or2_1",
+            "pins": {"a": "A", "b": "B", "x": "X"},
+        },
+    },
+}
+
+_GATE_LOGICAL_PORTS = {"clk": "CLK", "gate": "GATE",
+                       "sce": "SCE", "gclk": "GCLK"}
 
 
-def blackbox_verilog():
+def _copy_cell(cell):
+    return {"cell": cell["cell"], "pins": dict(cell["pins"])}
+
+
+def clocking_cells(process=_pdk.DEFAULT_PROCESS):
+    """Return the clocking library cells ``process`` declares.
+
+    The gate cell, its port map and the inverter come from the PDK provider
+    (:mod:`litex_tapeout.pdk`) whenever it declares the process; the table in
+    this module only carries what the provider does not -- the DFT switch
+    cells -- and a staging entry for a process not yet in ``pdk.PROVIDERS``.
+    A process with no clock gate raises :class:`ValueError` instead of falling
+    back to another library's cell.
+    """
+    try:
+        chosen = _pdk.provider(process)
+    except ValueError:
+        fallback = _UNDECLARED_CLOCKING.get(process)
+        if fallback is None:
+            raise
+        gate = _copy_cell(fallback["gate"])
+        inverter = _copy_cell(fallback["inverter"])
+    else:
+        gate_cell = chosen.clocking.require_clock_gate(f"clocking on {process}")
+        ports = set(chosen.clocking.clock_gate_ports)
+        missing = sorted(set(_GATE_LOGICAL_PORTS.values()) - ports)
+        if missing:
+            raise ValueError(
+                f"{process} clock gate {gate_cell} lacks port(s) "
+                f"{', '.join(missing)}; clock gating here needs "
+                f"{', '.join(_GATE_LOGICAL_PORTS.values())}")
+        gate = {"cell": gate_cell, "pins": dict(_GATE_LOGICAL_PORTS)}
+        inv_cell, inv_in, inv_out = chosen.stdcell.inverter
+        inverter = {"cell": inv_cell, "pins": {"a": inv_in, "y": inv_out}}
+    switches = _DFT_SWITCH_CELLS.get(process)
+    dft_switch = None if switches is None else {
+        name: _copy_cell(cell) for name, cell in switches.items()}
+    return {
+        "process": process,
+        "gate": gate,
+        "inverter": inverter,
+        "dft_switch": dft_switch,
+    }
+
+
+def _require_switches(klass, process, capability, cells, needed):
+    switches = cells["dft_switch"]
+    missing = [name for name in needed
+               if not switches or name not in switches]
+    if missing:
+        raise ValueError(
+            f"{klass}: process {process!r} declares no DFT {capability} "
+            f"(missing {', '.join(missing)}); it is not available on this PDK")
+    return switches
+
+
+def blackbox_verilog(process=_pdk.DEFAULT_PROCESS):
     """Synthesis stubs for the library cells this module instantiates.
 
-    A flow that reads the generated RTL without the sg13cmos5l cell library
-    (Yosys unit tests, lint) otherwise fails in ``hierarchy`` with "module ...
+    A flow that reads the generated RTL without the stdcell library (Yosys
+    unit tests, lint) otherwise fails in ``hierarchy`` with "module ...
     referenced ... is not part of the design".  Power pins are LEF-only and
     stay implicit, as in :func:`litex_tapeout.ip.ihp_sram.blackbox_verilog`.
+    Only the gate and inverter are emitted; the DFT switch cells are not part
+    of the M1 clock-gating interface.
     """
+    cells = clocking_cells(process)
+    gate = cells["gate"]
+    inverter = cells["inverter"]
+    library_cells = (
+        (gate["cell"], (
+            ("input", gate["pins"]["clk"]),
+            ("input", gate["pins"]["gate"]),
+            ("input", gate["pins"]["sce"]),
+            ("output", gate["pins"]["gclk"]),
+        )),
+        (inverter["cell"], (
+            ("input", inverter["pins"]["a"]),
+            ("output", inverter["pins"]["y"]),
+        )),
+    )
     blocks = []
-    for cell, ports in _LIBRARY_CELLS:
+    for cell, ports in library_cells:
         names = ", ".join(port for _, port in ports)
         body = ";\n".join(f"    {direction} wire {port}"
                           for direction, port in ports)
@@ -136,26 +245,43 @@ class IntegratedClockGate(Module):
     """
 
     def __init__(self, source, gated, enable, test_enable,
-                 cell="sg13cmos5l_slgcp_1", name="icg"):
+                 cell=None, name="icg", process=_pdk.DEFAULT_PROCESS):
+        gate = clocking_cells(process)["gate"]
+        pins = gate["pins"]
         self.gclk = Signal(name=name + "_gclk")
-        self.specials += Instance(cell,
-            i_CLK=source.clk, i_GATE=enable, i_SCE=test_enable, o_GCLK=self.gclk,
+        self.specials += Instance(cell or gate["cell"],
+            **{f"i_{pins['clk']}": source.clk,
+               f"i_{pins['gate']}": enable,
+               f"i_{pins['sce']}": test_enable,
+               f"o_{pins['gclk']}": self.gclk},
             attr={"no_scan"})
         self.comb += gated.clk.eq(self.gclk)
 
 
 class AcknowledgedClockGate(Module):
-    def __init__(self, clk, request, output):
+    def __init__(self, clk, request, output, process=_pdk.DEFAULT_PROCESS):
+        cells = clocking_cells(process)
+        switches = _require_switches(
+            "AcknowledgedClockGate", process, "clock-gating cells",
+            cells, ("latch", "and"))
+        latch = switches["latch"]
+        and_cell = switches["and"]
         self.enabled = Signal(name="clock_gate_enabled")
         self.enabled.attr.update({"keep", "no_scan",
                                   ("dft_exclude_reason", "clock_gate")})
         # Expose the actual low-phase latch, not a delayed copy of its request.
         self.specials += [
-            Instance("sg13cmos5l_dllrq_1", i_D=request, i_GATE_N=clk,
-                     i_RESET_B=Constant(1), o_Q=self.enabled,
+            Instance(latch["cell"],
+                     **{f"i_{latch['pins']['d']}": request,
+                        f"i_{latch['pins']['gate_n']}": clk,
+                        f"i_{latch['pins']['reset_b']}": Constant(1),
+                        f"o_{latch['pins']['q']}": self.enabled},
                      attr={"dont_touch", "no_scan"}),
-            Instance("sg13cmos5l_and2_1", i_A=clk, i_B=self.enabled,
-                     o_X=output, attr={"dont_touch"}),
+            Instance(and_cell["cell"],
+                     **{f"i_{and_cell['pins']['a']}": clk,
+                        f"i_{and_cell['pins']['b']}": self.enabled,
+                        f"o_{and_cell['pins']['x']}": output},
+                     attr={"dont_touch"}),
         ]
 
 
@@ -163,7 +289,12 @@ class ScanClockSwitch(Module):
     RUN, STOP, SCAN, STOP_SCAN, RESET, RELEASE = range(6)
 
     def __init__(self, sys_clk, bist_clk, scan_clk, scan_gate_active,
-                 sys_reset, bist_reset):
+                 sys_reset, bist_reset, process=_pdk.DEFAULT_PROCESS):
+        cells = clocking_cells(process)
+        switches = _require_switches(
+            "ScanClockSwitch", process, "clock-switch cells",
+            cells, ("latch", "and", "or"))
+        or_cell = switches["or"]
         self.request = Signal()
         self.ready = Signal()
         self.restored = Signal()
@@ -185,7 +316,7 @@ class ScanClockSwitch(Module):
             sync = getattr(self.sync, name)
             sync += [meta.eq(functional), enable.eq(meta)]
             gated = Signal(name=f"{name}_functional_clk")
-            gate = AcknowledgedClockGate(clk, enable, gated)
+            gate = AcknowledgedClockGate(clk, enable, gated, process=process)
             setattr(self.submodules, name + "_gate", gate)
             gate_meta = Signal(name=f"{name}_clock_on_meta")
             gate_sync = Signal(name=f"{name}_clock_on_sync")
@@ -196,8 +327,11 @@ class ScanClockSwitch(Module):
             gate_states.append(gate_sync)
             output = self.sys_clk if name == "control" else self.bist_clk
             self.specials += Instance(
-                "sg13cmos5l_or2_1", name=name + "_scan_clock_join",
-                i_A=gated, i_B=scan_clk, o_X=output, attr={"dont_touch"})
+                or_cell["cell"], name=name + "_scan_clock_join",
+                **{f"i_{or_cell['pins']['a']}": gated,
+                   f"i_{or_cell['pins']['b']}": scan_clk,
+                   f"o_{or_cell['pins']['x']}": output},
+                attr={"dont_touch"})
         scan_meta = Signal(reset=1)
         scan_on = Signal(reset=1)
         reset_meta = Signal(reset=1)
