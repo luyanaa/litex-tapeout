@@ -1,0 +1,29 @@
+--- /home/yanlu/.litex-tapeout-pdks/ics55/libs.tech/klayout/tech/ics55.map	2026-11-25 14:37:37.713149882 +0800
++++ /home/yanlu/litex-tapeout/patches/ics55-klayout-def-layer.map	2026-12-22 21:36:02.238206465 +0800
+@@ -188,3 +188,26 @@
+ 314 12 RESCKTLVS
+ 329 12 RES3TPOLY
+ 385 12 HRPBLK
++
++# LEF/DEF pin+label purpose mapping (missing upstream): without these NAME
++# lines KLayout streamout never emits DEF pin/net labels as GDS texts, so no
++# top-level port text exists and LVS PORT DEPTH 0 finds zero layout pins.
++MET1    NET,SPNET,PIN,VIA,LEFPIN   81 1
++MET2    NET,SPNET,PIN,VIA,LEFPIN   82 1
++MET3    NET,SPNET,PIN,VIA,LEFPIN   83 1
++MET4    NET,SPNET,PIN,VIA,LEFPIN   84 1
++MET5    NET,SPNET,PIN,VIA,LEFPIN   85 1
++NAME    MET1/LABEL,MET1/LEFPIN     81 6
++NAME    MET2/LABEL,MET2/LEFPIN     82 6
++NAME    MET3/LABEL,MET3/LEFPIN     83 6
++NAME    MET4/LABEL,MET4/LEFPIN     84 6
++NAME    MET5/LABEL,MET5/LEFPIN     85 6
++
++# Via cut layers need the VIA purpose too: without these the LEF/DEF import
++# emits only the metal enclosures and silently drops the cut shape, leaving
++# every stacked connection physically open (measured: via cells with M2+M3
++# but no V-shape, extraction fragments into per-net islands).
++VIA1    VIA,LEFPIN,PIN   91 1
++VIA2    VIA,LEFPIN,PIN   92 1
++VIA3    VIA,LEFPIN,PIN   93 1
++VIA4    VIA,LEFPIN,PIN   94 1

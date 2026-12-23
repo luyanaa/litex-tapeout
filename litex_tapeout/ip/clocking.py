@@ -140,6 +140,29 @@ def _copy_cell(cell):
     return {"cell": cell["cell"], "pins": dict(cell["pins"])}
 
 
+def _gate_pin_map(process, clocking, gate_cell):
+    """Map the four logical gate roles to this process's physical pins."""
+    roles = getattr(clocking, "clock_gate_roles", ())
+    if roles:
+        if len(roles) != len(_GATE_LOGICAL_PORTS):
+            raise ValueError(
+                f"{process} clock gate {gate_cell} declares "
+                f"{len(roles)} pin role(s) {tuple(roles)}, but the clock "
+                f"gating interface has {len(_GATE_LOGICAL_PORTS)} logical "
+                f"roles {', '.join(_GATE_LOGICAL_PORTS)}")
+        pins = dict(zip(_GATE_LOGICAL_PORTS, roles))
+    else:
+        pins = dict(_GATE_LOGICAL_PORTS)
+    ports = set(clocking.clock_gate_ports)
+    missing = sorted(set(pins.values()) - ports)
+    if missing:
+        raise ValueError(
+            f"{process} clock gate {gate_cell} lacks port(s) "
+            f"{', '.join(missing)}; clock gating here needs "
+            f"{', '.join(pins.values())}")
+    return pins
+
+
 def clocking_cells(process=_pdk.DEFAULT_PROCESS):
     """Return the clocking library cells ``process`` declares.
 
@@ -160,14 +183,8 @@ def clocking_cells(process=_pdk.DEFAULT_PROCESS):
         inverter = _copy_cell(fallback["inverter"])
     else:
         gate_cell = chosen.clocking.require_clock_gate(f"clocking on {process}")
-        ports = set(chosen.clocking.clock_gate_ports)
-        missing = sorted(set(_GATE_LOGICAL_PORTS.values()) - ports)
-        if missing:
-            raise ValueError(
-                f"{process} clock gate {gate_cell} lacks port(s) "
-                f"{', '.join(missing)}; clock gating here needs "
-                f"{', '.join(_GATE_LOGICAL_PORTS.values())}")
-        gate = {"cell": gate_cell, "pins": dict(_GATE_LOGICAL_PORTS)}
+        gate = {"cell": gate_cell,
+                "pins": _gate_pin_map(process, chosen.clocking, gate_cell)}
         inv_cell, inv_in, inv_out = chosen.stdcell.inverter
         inverter = {"cell": inv_cell, "pins": {"a": inv_in, "y": inv_out}}
     switches = _DFT_SWITCH_CELLS.get(process)
@@ -228,20 +245,22 @@ def blackbox_verilog(process=_pdk.DEFAULT_PROCESS):
 
 
 class IntegratedClockGate(Module):
-    """sg13cmos5l_slgcp_1 driving a gated clock domain, with a test bypass.
+    """The process clock gate driving a gated clock domain, with a test bypass.
 
-    ``SCE`` is the scan/test bypass of the cell: while it is high the gate is
-    transparent, so scan shift, capture and every test mode see the ungated
-    source clock and the gated flops stay usable on the scan chain.  ``GATE``
-    is the functional enable and has to include the reset, because a gated
-    domain cannot release a synchronous reset without a clock edge.
+    The gate pins are resolved by logical role, not by hard-coded names:
+    ``sce`` (``SCE`` on IHP/sky130, ``TE`` on gf180mcuD) is the scan/test
+    bypass of the cell: while it is high the gate is transparent, so scan
+    shift, capture and every test mode see the ungated source clock and the
+    gated flops stay usable on the scan chain.  ``gate`` is the functional
+    enable and has to include the reset, because a gated domain cannot release
+    a synchronous reset without a clock edge.
 
     The instance carries ``no_scan`` only.  A ``dont_touch`` attribute in the
     Verilog is not usable in this flow: this OpenROAD build (dcf36133) throws
     ``std::stoi`` from ``link_design`` on any instance that has one, which
-    aborted the ICG floorplan.  The cell does not need it -- the sg13cmos5l
-    liberty marks ``sg13cmos5l_slgcp_1`` ``dont_touch`` and ``dont_use``
-    already, so placement, CTS and resizing leave the gate alone.
+    aborted the ICG floorplan.  On IHP the cell does not need it -- the
+    sg13cmos5l liberty marks ``sg13cmos5l_slgcp_1`` ``dont_touch`` and
+    ``dont_use`` already, so placement, CTS and resizing leave the gate alone.
     """
 
     def __init__(self, source, gated, enable, test_enable,

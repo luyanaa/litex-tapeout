@@ -1,0 +1,26 @@
+# Minimal core flow for gf180mcuD, mirroring the sky130 min_soc config.  PDK
+# and STD_CELL_LIBRARY are supplied on the LibreLane command line, not here.
+DESIGN_NAME: min_soc
+VERILOG_FILES:
+  - dir::../../build/gf180/min_soc/min_soc.v
+CLOCK_PORT: sys_clk
+CLOCK_PERIOD: 20
+PNR_SDC_FILE: dir::../../build/gf180/min_soc/min_soc.sdc
+SIGNOFF_SDC_FILE: dir::../../build/gf180/min_soc/min_soc.sdc
+FP_SIZING: absolute
+# gf180mcu mcu7 cells are coarse (180nm): the 300x300 sky130 smoke die would
+# pack the same logic far tighter than intended.  500x500 at 30 % keeps the
+# smoke test in the same utilization regime.
+DIE_AREA: [0, 0, 500, 500]
+FP_CORE_UTIL: 30
+PL_TARGET_DENSITY_PCT: 40
+RUN_CTS: true
+RUN_HEURISTIC_DIODE_INSERTION: false
+# gf180mcu_fd_sc_mcu7t5v0's own LibreLane config caps fanout at 10 and
+# transition at 3 ns (the library tables index slews 0.02-4.0 ns); both values
+# come from the PDK config and are not repeated here.  The sky130/IHP numbers
+# (0.75/0.5 ns) do not apply to a 5 V 180 nm library.
+VDD_NETS:
+  - VDD
+GND_NETS:
+  - VSS

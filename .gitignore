@@ -11,4 +11,11 @@ __pycache__/
 /flow/ihp130/runs/
 /flow/sky130/*/runs/
 /flow/sky130/runs/
+/flow/gf180/*/runs/
+/flow/gf180/runs/
+/flow/ics55/*/runs/
+/flow/ics55/runs/
 /.history_sta
+# ECO working copies are fully regenerable from patch_net12.py + the signoff
+# run's 45-DRT outputs; keep only the scripts.
+/flow/gf180/vexriscv/eco/*/45-openroad-detailedrouting/

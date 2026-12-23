@@ -108,18 +108,20 @@ def test_sky130_runner_passes_sky130_output_dir_to_generator(tmp_path, monkeypat
 
 
 def test_process_without_flow_config_is_refused(monkeypatch):
-    with pytest.raises(ValueError, match="no core flow config for gf180mcuD"):
-        harden._flow_slug("core", "gf180mcuD")
+    # Every real process now carries a core flow config, so the refusal is
+    # exercised with a name no provider or slug table knows.
+    with pytest.raises(ValueError, match="no core flow config for bogus130X"):
+        harden._flow_slug("core", "bogus130X")
     chosen = SimpleNamespace(
-        process="gf180mcuD", scl="gf180mcuD_stdcell", root=Path("/pdk"),
+        process="bogus130X", scl="bogus_stdcell", root=Path("/pdk"),
     )
-    with pytest.raises(ValueError, match="no core flow config for gf180mcuD"):
+    with pytest.raises(ValueError, match="no core flow config for bogus130X"):
         harden._core_librelane_command(chosen, "t", False)
     monkeypatch.setattr(harden, "resolve", lambda *args, **kwargs: chosen)
-    with pytest.raises(ValueError, match="no core flow config for gf180mcuD"):
-        harden.plan_for("core", process="gf180mcuD")
-    with pytest.raises(ValueError, match="no core flow config for gf180mcuD"):
-        harden._run_core(process="gf180mcuD")
+    with pytest.raises(ValueError, match="no core flow config for bogus130X"):
+        harden.plan_for("core", process="bogus130X")
+    with pytest.raises(ValueError, match="no core flow config for bogus130X"):
+        harden._run_core(process="bogus130X")
 
 
 def test_sky130_config_parses_and_matches_generator_layout(monkeypatch):
@@ -217,15 +219,17 @@ def test_plain_vexriscv_command_targets_sky130_flow_config(monkeypatch):
 
 
 def test_plain_vexriscv_refuses_process_without_flow_config(monkeypatch):
+    # ics55 is deliberately smoke-only this milestone (no SRAM physical
+    # views), so it is the real process without a vexriscv flow config.
     chosen = SimpleNamespace(
-        process="gf180mcuD", scl="gf180mcu_fd_sc_mcu7t5v0", root=Path("/pdk"),
-        hbt=False, label="GF180",
+        process="ics55", scl="ics55_LLSC_H7CR", root=Path("/pdk"),
+        hbt=False, label="ICsprout55",
     )
     monkeypatch.setattr(harden, "resolve", lambda *args, **kwargs: chosen)
     monkeypatch.setattr(harden.subprocess, "check_call",
                         lambda *args, **kwargs: pytest.fail("no subprocess may run"))
-    with pytest.raises(SystemExit, match="no vexriscv flow config for gf180mcuD"):
-        harden._run_vexriscv_plain("gf180mcuD", None)
+    with pytest.raises(SystemExit, match="no vexriscv flow config for ics55"):
+        harden._run_vexriscv_plain("ics55", None)
 
 
 def test_sky130_vexriscv_config_yaml_shape():
@@ -276,3 +280,88 @@ def test_min_soc_smoke_config_matches_the_pdk_rules():
     assert config["MAX_TRANSITION_CONSTRAINT"] == 0.75
     assert "PDK" not in config and "STD_CELL_LIBRARY" not in config
     assert not any("dft" in str(key).lower() for key in config)
+
+def test_gf180_vexriscv_config_yaml_shape():
+    config = yaml.safe_load((ROOT / "flow/gf180/vexriscv/config.yaml").read_text())
+    assert config["DESIGN_NAME"] == "vexriscv"
+    assert "PDK" not in config and "STD_CELL_LIBRARY" not in config
+    assert not any("dft" in str(key).lower() for key in config)
+    macros = config["MACROS"]["gf180mcu_fd_ip_sram__sram256x8m8wm1"]
+    instances = sorted(macros["instances"])
+    assert len(instances) == 16
+    for window in ("rom", "ram"):
+        for bank in range(2):
+            for lane in range(4):
+                assert f"u_{window}_bank{bank}_lane{lane}" in instances
+    # Unlike sky130's single TT liberty, gf180 ships per-corner macro libs
+    # keyed by the STA corner process corner in the filename.
+    libs = macros["lib"]
+    assert set(libs) == {"*tt*", "*ss*", "*ff*"}
+    for key, corner in (("*tt*", "tt_025C_5v00"), ("*ss*", "ss_125C_4v50"),
+                        ("*ff*", "ff_n40C_5v50")):
+        paths = libs[key]
+        assert len(paths) == 1
+        assert corner in paths[0]
+    connections = config["PDN_MACRO_CONNECTIONS"]
+    assert len(connections) == 16
+    for line in connections:
+        instance = line.split()[0]
+        assert instance in macros["instances"]
+        # gf180 macro power pins are plain VDD/VSS, no array supplies.
+        assert line.endswith("VDD VSS")
+    # The floorplan grid is load-bearing: lane pitch x = 431.86 + 100 channel,
+    # y = 340.88 + 50 gap, and the die must enclose the grid with the margins
+    # the comment in the config documents.
+    xs, ys = set(), set()
+    for spec in macros["instances"].values():
+        xs.add(spec["location"][0])
+        ys.add(spec["location"][1])
+        assert spec["orientation"] == "N"
+    assert xs == {150, 681.86, 1213.72, 1745.58}
+    assert ys == {150, 540.88, 931.76, 1322.64}
+    assert config["DIE_AREA"] == [0, 0, 2330, 1815]
+    assert config["MAX_FANOUT_CONSTRAINT"] == 10
+    assert config["MAX_TRANSITION_CONSTRAINT"] == 3
+    assert config["RUN_MAGIC_STREAMOUT"] is False
+    assert config["RUN_MAGIC_WRITE_LEF"] is False
+    assert config["RUN_KLAYOUT_XOR"] is False
+    assert config["PRIMARY_GDSII_STREAMOUT_TOOL"] == "klayout"
+    for entry in config["VERILOG_FILES"]:
+        assert entry.startswith("dir::../../../build/gf180/vexriscv/")
+
+
+def test_gf180_min_soc_config_shape():
+    config = yaml.safe_load((ROOT / "flow/gf180/config.yaml").read_text())
+    assert config["DESIGN_NAME"] == "min_soc"
+    assert "PDK" not in config and "STD_CELL_LIBRARY" not in config
+    # gf180mcu mcu7's own LibreLane config carries fanout/transition caps, so
+    # the smoke config must not override them with sky130/IHP numbers.
+    assert "MAX_TRANSITION_CONSTRAINT" not in config
+    assert "MAX_FANOUT_CONSTRAINT" not in config
+
+
+def test_ics55_min_soc_config_shape():
+    config = yaml.safe_load((ROOT / "flow/ics55/config.yaml").read_text())
+    assert config["DESIGN_NAME"] == "min_soc"
+    assert "PDK" not in config and "STD_CELL_LIBRARY" not in config
+    # Magic is extraction-only in this PDK: every Magic step, both checkers,
+    # the XOR pair and the overlap check must be nulled, and LVS must be
+    # routed through the ICS55 KLayout plugin exactly as the PDK's own
+    # validated counter example does.
+    steps = config["meta"]["substituting_steps"]
+    for null_step in ("Magic.DRC", "Checker.MagicDRC", "Magic.SpiceExtraction",
+                      "Magic.StreamOut", "Magic.WriteLEF",
+                      "Odb.CheckDesignAntennaProperties",
+                      "Checker.IllegalOverlap", "KLayout.XOR", "Checker.XOR"):
+        assert null_step in steps, null_step
+        assert steps[null_step] is None
+    assert steps["-Netgen.LVS"] == "OpenROAD.WriteCDL"
+    assert steps["Netgen.LVS"] == "ICS55.KLayoutLVS"
+    assert config["KLAYOUT_DRC_OPTIONS"]["densityRules"] == 0
+    assert config["KLAYOUT_LVS_OPTIONS"]["run_mode"] == "deep"
+    assert config["RUN_HEURISTIC_DIODE_INSERTION"] is False
+    # RC numbers are the signoff substrate for STA in this PDK; they must be
+    # the values copied from the PDK's own counter example.
+    assert "MET5" in config["LAYERS_RC"]["nom_*"]
+    assert "T4M2" in config["LAYERS_RC"]["nom_*"]
+

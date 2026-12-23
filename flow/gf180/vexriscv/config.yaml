@@ -1,0 +1,188 @@
+# VexRiscv core flow for gf180mcuD: the non-DFT counterpart of
+# flow/ihp130/vexriscv/config.yaml, same milestone shape as the sky130
+# experiment.  No scan insertion, no MBIST, no pad ring.  The memory windows
+# are 2 KiB each (half the sky130 windows): gf180mcu_fd_ip_sram lanes are
+# enormous for their capacity and the sky130-sized windows would need a
+# floorplan roughly twice this die.  Each window is two 1 KiB banks, each
+# bank four parallel 256x8 single-port lane macros — 16 lanes total.
+# PDK and STD_CELL_LIBRARY come from the command line.
+DESIGN_NAME: vexriscv
+VERILOG_FILES:
+  - dir::../../../build/gf180/vexriscv/vexriscv.v
+  - dir::../../../build/gf180/vexriscv/VexRiscv_Min.v
+CLOCK_PORT: sys_clk
+CLOCK_PERIOD: 20
+PNR_SDC_FILE: dir::../../../build/gf180/vexriscv/vexriscv.sdc
+SIGNOFF_SDC_FILE: dir::../../../build/gf180/vexriscv/vexriscv.sdc
+FP_SIZING: absolute
+# Floorplan rationale, measured on the macro LEF (256x8 lane: 431.86 x
+# 340.88 um):
+# - ALL 35 signal pins (CLK/CEN/GWEN/A/WEN/D/Q) sit on the SOUTH edge,
+#   on Metal2 (vertical, pitch 0.56 um); only VDD/VSS power strips are on M3.
+# - Lanes are grouped in vertical columns, one column per bank: the shared
+#   control bus runs up the column's east-side channel and taps every lane,
+#   while each lane's private data nets escape straight into that channel.
+# - All lanes stay in orientation N.  The sky130 experiment proved mirrored
+#   macros fragile in this OpenROAD build (RePlAce divergence + PDN shape
+#   failures); nothing about gf180 changes that physics, so mirroring is not
+#   attempted here either.
+# - Vertical channels are 100 um wide (56 lane nets + standard-cell traffic
+#   in ~178 tracks of Metal2) and horizontal gaps 50 um (control-net taps
+#   only).  Standard cells fill the remaining core area.
+# Grid: lane pitch x = 431.86+100 = 531.86, y = 340.88+50 = 390.88;
+# columns west to east are u_rom_bank0, u_rom_bank1, u_ram_bank0,
+# u_ram_bank1; rows south to north are lane0..lane3.
+DIE_AREA: [0, 0, 2330, 1815]
+FP_CORE_UTIL: 25
+PL_TARGET_DENSITY_PCT: 40
+RUN_CTS: true
+RUN_HEURISTIC_DIODE_INSERTION: false
+# mcu7t5v0's own LibreLane config caps fanout at 10 and transition at 3 ns
+# (library tables index slews 0.02-4.0 ns).  As in the sky130 config, the
+# transition value must live here too because this design ships its own SDC.
+MAX_FANOUT_CONSTRAINT: 10
+MAX_TRANSITION_CONSTRAINT: 3
+# Same policy as sky130/IHP, same physics.
+RUN_POST_GRT_DESIGN_REPAIR: true
+RUN_POST_GRT_RESIZER_TIMING: false
+VDD_NETS:
+  - VDD
+GND_NETS:
+  - VSS
+MACROS:
+  gf180mcu_fd_ip_sram__sram256x8m8wm1:
+    gds:
+      - pdk_dir::libs.ref/gf180mcu_fd_ip_sram/gds/gf180mcu_fd_ip_sram__sram256x8m8wm1.gds
+    lef:
+      # Patched copy: the upstream LEF pin shapes DO cover the boundary power
+      # mesh, but the detail router applies only the generic 0.28um spacing
+      # to them — the wide-metal rule (0.3um) is inexpressible at the router
+      # level because the >10um-wide mesh lives inside the macro, invisible.
+      # Wires therefore land 0.28+1LSB=0.29um off the mesh -> M3.2b (run3:
+      # 3 residual violations).  The patch extends the M3-layer OBS 0.32um
+      # BEYOND the boundary as a routing halo (net spacing 0.28+0.32=0.6um).
+      # M1/M2 OBS stay upstream-inset: extending them breaks pin access
+      # (obsfix3: DRT-0073 on the bottom-edge M2 pins).  Safe here because
+      # all 35 signal pins are south-edge M2 and macro spacing is 100/50um;
+      # NOT a general-purpose patch — see docs/gf180_migration.md.
+      - dir::../pdk-patches/gf180mcu_fd_ip_sram__sram256x8m8wm1.lef
+    vh:
+      - dir::../../../build/gf180/vexriscv/sram_bb.v
+    spice:
+      - pdk_dir::libs.ref/gf180mcu_fd_ip_sram/spice/gf180mcu_fd_ip_sram__sram256x8m8wm1.spice
+    lib:
+      # Unlike the sky130 OpenRAM macros (one TT liberty for every corner),
+      # gf180 ships per-corner macro libs whose filenames match the STA
+      # corner suffixes exactly — real multi-corner macro timing at the
+      # interface.
+      "*tt*":
+        - pdk_dir::libs.ref/gf180mcu_fd_ip_sram/lib/gf180mcu_fd_ip_sram__sram256x8m8wm1__tt_025C_5v00.lib
+      "*ss*":
+        - pdk_dir::libs.ref/gf180mcu_fd_ip_sram/lib/gf180mcu_fd_ip_sram__sram256x8m8wm1__ss_125C_4v50.lib
+      "*ff*":
+        - pdk_dir::libs.ref/gf180mcu_fd_ip_sram/lib/gf180mcu_fd_ip_sram__sram256x8m8wm1__ff_n40C_5v50.lib
+    instances:
+      # u_rom_bank0 — column 0 (x = 150)
+      u_rom_bank0_lane0:
+        location: [150, 150]
+        orientation: N
+      u_rom_bank0_lane1:
+        location: [150, 540.88]
+        orientation: N
+      u_rom_bank0_lane2:
+        location: [150, 931.76]
+        orientation: N
+      u_rom_bank0_lane3:
+        location: [150, 1322.64]
+        orientation: N
+      # u_rom_bank1 — column 1 (x = 681.86)
+      u_rom_bank1_lane0:
+        location: [681.86, 150]
+        orientation: N
+      u_rom_bank1_lane1:
+        location: [681.86, 540.88]
+        orientation: N
+      u_rom_bank1_lane2:
+        location: [681.86, 931.76]
+        orientation: N
+      u_rom_bank1_lane3:
+        location: [681.86, 1322.64]
+        orientation: N
+      # u_ram_bank0 — column 2 (x = 1213.72)
+      u_ram_bank0_lane0:
+        location: [1213.72, 150]
+        orientation: N
+      u_ram_bank0_lane1:
+        location: [1213.72, 540.88]
+        orientation: N
+      u_ram_bank0_lane2:
+        location: [1213.72, 931.76]
+        orientation: N
+      u_ram_bank0_lane3:
+        location: [1213.72, 1322.64]
+        orientation: N
+      # u_ram_bank1 — column 3 (x = 1745.58)
+      u_ram_bank1_lane0:
+        location: [1745.58, 150]
+        orientation: N
+      u_ram_bank1_lane1:
+        location: [1745.58, 540.88]
+        orientation: N
+      u_ram_bank1_lane2:
+        location: [1745.58, 931.76]
+        orientation: N
+      u_ram_bank1_lane3:
+        location: [1745.58, 1322.64]
+        orientation: N
+# Unlike the sky130 lanes whose power fingers live on met4 (the core strap
+# layer), these lanes expose VDD/VSS only on Metal2/Metal3 (measured in the
+# LEF).  The default pdngen macro grid only bridges Metal4-Metal5, so the run
+# came out with 504k unconnected power shapes and every macro instance
+# floating (PSM-0039).  pdn_cfg.tcl copies the stock script and adds the two
+# missing via bridges for the macro grid; sandbox verification on the same
+# ODB: "All shapes on net VDD/VSS are connected" (12 PDN-0110 no-via spots
+# remain but are redundant connection points, not island pins).
+PDN_CFG: dir::pdn_cfg.tcl
+# Macro power pins are plain VDD/VSS (verified in the LEF: PIN VDD USE POWER,
+# no VNW/VPW or array supplies).  Same per-macro PDN grid mechanism as the
+# sky130 macros.
+PDN_MACRO_CONNECTIONS:
+  - "u_rom_bank0_lane0 VDD VSS VDD VSS"
+  - "u_rom_bank0_lane1 VDD VSS VDD VSS"
+  - "u_rom_bank0_lane2 VDD VSS VDD VSS"
+  - "u_rom_bank0_lane3 VDD VSS VDD VSS"
+  - "u_rom_bank1_lane0 VDD VSS VDD VSS"
+  - "u_rom_bank1_lane1 VDD VSS VDD VSS"
+  - "u_rom_bank1_lane2 VDD VSS VDD VSS"
+  - "u_rom_bank1_lane3 VDD VSS VDD VSS"
+  - "u_ram_bank0_lane0 VDD VSS VDD VSS"
+  - "u_ram_bank0_lane1 VDD VSS VDD VSS"
+  - "u_ram_bank0_lane2 VDD VSS VDD VSS"
+  - "u_ram_bank0_lane3 VDD VSS VDD VSS"
+  - "u_ram_bank1_lane0 VDD VSS VDD VSS"
+  - "u_ram_bank1_lane1 VDD VSS VDD VSS"
+  - "u_ram_bank1_lane2 VDD VSS VDD VSS"
+  - "u_ram_bank1_lane3 VDD VSS VDD VSS"
+# Streamout policy, copied from the sky130 signoff evidence: Magic's ingestion
+# of arrayed hard-macro GDS is unreliable in this flow (sky130: 13 orphan TOP
+# cells and fabricated sliver contacts), so KLayout owns the GDS and Magic is
+# limited to DRC on its own database.
+RUN_MAGIC_STREAMOUT: false
+RUN_MAGIC_WRITE_LEF: false
+PRIMARY_GDSII_STREAMOUT_TOOL: klayout
+RUN_KLAYOUT_XOR: false
+# RUN_MAGIC_DRC was left ON for the first runs as a comparative experiment.
+# Verdict (run3/obsfix4, coordinate-checked): ALL 55,270-55,276 Magic items
+# sit inside the SRAM macro rectangles — zero in standard-cell rows — and are
+# macro-internal FEOL/contact rules (DF.3a, DF.8, DV.9...), i.e. artifacts of
+# Magic misreading the foundry macro GDS.  KLayout runs the sram_5p0 deck
+# (incl. S.DF.*) on the same GDS with zero violations.  Magic DRC is OFF;
+# KLayout DRC (decks all,-antenna,-density) is THE signoff DRC.  Caveat:
+# Magic did independently catch run3's M3.2b, so one cross-check layer is
+# traded away here.
+RUN_MAGIC_DRC: false
+# obsfix4 showed one marginal antenna violation (PAR 1.51x over the 400
+# gate-area ratio on a DFF D pin) where run3 had none — the repairer's 10%
+# over-fix margin is too thin once routing is pushed off the macro edges by
+# the OBS halo.  30% is the usual production margin.
+GRT_ANTENNA_REPAIR_MARGIN: 30

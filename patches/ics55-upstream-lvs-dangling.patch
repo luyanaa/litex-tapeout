@@ -1,0 +1,61 @@
+--- a/libs.tech/lvs/ics55.lvs
++++ b/libs.tech/lvs/ics55.lvs
+@@ -597,20 +597,14 @@
+   puts "FILLER FILTER reference: removed #{removed} instances"
+ end
+ 
+-# Spare-cell outputs in the CDL are tied to dummy _unconnected_* nets.  The
+-# layout leaves those pins open, so disconnect them before the compare.
+-unless NET_ONLY
+-  schematic.each_circuit do |c|
+-    c.each_subcircuit do |sub|
+-      sub.circuit_ref.each_pin do |pin|
+-        net = sub.net_for_pin(pin.id)
+-        next unless net
+-        sub.disconnect_pin(pin.id) if net.name.to_s =~ /_unconnected_/i
+-      end
+-    end
+-  end
+-  schematic.purge
+-end
++# Spare/clock-load cells in the CDL tie open outputs to dummy _unconnected_*
++# nets.  Do NOT disconnect them: KLayout's flatten dissolves a cell-internal
++# net once its only boundary connection is removed, while layout extraction
++# always keeps the physical pin-net fragment (with the output-stage devices).
++# That asymmetry reports the fragment as an unmatched layout net (e.g. a CTS
++# clock-load buffer output) and cascades into power-net mismatch noise.
++# Keeping the dummy net preserves the reference fragment so both sides pair
++# naturally; topology equality then decides, not fragment bookkeeping.
+ 
+ # The schematic is flattened in the default strict mode. The opt-in hierarchy
+ # path leaves it intact and is allowed only after exact module/boundary mapping.
+@@ -818,24 +812,11 @@
+   netlist.purge
+ end
+ 
+-# Dangling layout boundary nets (exactly one subcircuit pin, no device, no
+-# top-level pin) correspond to the CDL's open _unconnected_* pins.  Disconnect
+-# them so both sides describe the same open boundary.
+-unless NET_ONLY
+-  netlist.each_circuit do |c|
+-    c.each_subcircuit.to_a.each do |sub|
+-      sub.circuit_ref.each_pin.to_a.each do |pin|
+-        net = sub.net_for_pin(pin.id)
+-        next unless net
+-        next unless net.pin_count.to_i.zero?
+-        next unless net.terminal_count.to_i.zero?
+-        next unless net.subcircuit_pin_count.to_i == 1
+-        sub.disconnect_pin(pin.id)
+-      end
+-    end
+-  end
+-  netlist.purge
+-end
++# NOTE: no layout-side dangling-pin disconnect either (see the reference-side
++# comment above).  Deep extraction leaves truly open pins without a parent
++# net, so the historical pass was dead code for genuine opens, and for stub
++# wires it would have re-created the same fragment-drop asymmetry.  Open
++# output pins pair through their fragment nets on both sides.
+ 
+ # Full-chip LVS with vendor std cells as pre-qualified black boxes: keep the
+ # cell pins and boundary nets, drop the internal devices so the compare covers

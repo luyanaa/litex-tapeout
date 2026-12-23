@@ -85,6 +85,10 @@ def main():
         default_output = "build/ihp130/core_analog"
     elif process == "sky130A":
         default_output = "build/sky130/min_soc"
+    elif process == "gf180mcuD":
+        default_output = "build/gf180/min_soc"
+    elif process == "ics55":
+        default_output = "build/ics55/min_soc"
     else:
         default_output = "build/ihp130/min_soc"
     output = Path(os.environ.get("LITEX_TAPEOUT_IHP_DIR", default_output)).resolve()

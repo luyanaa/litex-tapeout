@@ -38,6 +38,8 @@ COMBINED_REVISION = "89d42ee6d2fd9b50b86a1aada6fee6673c3e6008"
 # Older ciel pin used by the first SG13G2-only harden. It has no CMOS5L tree.
 G2_ONLY_REVISION = "c4b8b4e5e7a05f375cca3815d51b3a37721fbf5c"
 SKY130_REVISION = "792ef67037d74c8c51811eab3ce23cf793491296"
+# The gf180mcu ciel revision happens to share sky130's commit hash.
+GF180_REVISION = "792ef67037d74c8c51811eab3ce23cf793491296"
 DEFAULT_PROCESS = "ihp-sg13cmos5l"
 HBT_DEVICES = ("npn13g2", "hbt")
 
@@ -60,8 +62,10 @@ class SramMacroSpec:
     #: library directory under ``libs.ref``; views are derived from it
     library: str = ""
     lef: str = ""
-    #: pattern, ``{corner}`` substituted when present; some vendors ship a
-    #: single literal corner file (as sky130's OpenRAM macros do)
+    #: liberty filename pattern; when ``{corner}`` is present it is substituted
+    #: with the STA corner suffix (gf180 ships one lib per corner, e.g.
+    #: ``<name>__tt_025C_5v00.lib``); vendors that ship a single literal corner
+    #: file (sky130's OpenRAM macros) store the complete filename instead
     liberty: str = ""
     verilog: str = ""
     #: power/ground pins in the macro LEF; IHP uses ``VDD!``/``VSS!`` while
@@ -109,6 +113,11 @@ class ClockingProvider:
 
     clock_gate: Optional[str]
     clock_gate_ports: tuple = ()
+    #: optional role map in the fixed logical order (clk, gate, test-bypass,
+    #: gated-clock); when empty the legacy ``clock_gate_ports`` order applies.
+    #: GF180 names the test bypass ``TE`` rather than ``SCE`` and the enable
+    #: ``E`` rather than ``GATE``.
+    clock_gate_roles: tuple = ()
     test_bypass: bool = False
     clock_mux: Optional[str] = None
     reset_synchronizer: Optional[str] = None
@@ -212,6 +221,11 @@ class InstallLayout:
             return home / ".ciel/ciel" / self.library / "versions" / revision
         if self.family == "volare":
             return home / ".volare" / self.library / revision
+        if self.family == "local":
+            # A symlink farm such as ~/.litex-tapeout-pdks whose entries are
+            # the process directories themselves (PDK_ROOT=<farm>, so that
+            # $PDK_ROOT/ics55/libs.tech/... resolves through the symlink).
+            return home / ".litex-tapeout-pdks"
         raise ValueError(f"unknown install family {self.family}")
 
     def pdk_dir(self, process, root=None):
@@ -285,9 +299,13 @@ class ProcessProvider:
 # IHP SG13CMOS5L / SG13G2
 
 
-# Matches both IHP keys (``*_typ_1p20V_25C``) and sky130 keys
+# Matches both IHP keys (``*_typ_1p20V_25C``) and sky130/gf180 keys
 # (``*_tt_025C_1v80``): the key is whatever follows ``*_`` up to the quote.
-_CELL_LIB = re.compile(r'dict set ::env\(CELL_LIBS\) "(\*_[^"]+)"\s+"(.*?)"', re.S)
+# sky130 quotes the key in ``dict set ::env(CELL_LIBS) "*_tt..." "..."`` while
+# gf180 leaves it unquoted (``dict set ::env(CELL_LIBS) *_tt_025C_5v00 "..."``),
+# so both quotes are optional here.
+_CELL_LIB = re.compile(
+    r'dict set ::env\(CELL_LIBS\)\s+["\']?(\*_[^\s"\']+)["\']?\s+"(.*?)"', re.S)
 
 
 def _ensure_timing_libs(config):
@@ -319,6 +337,21 @@ def _sky130_timing_libs(config):
     carries no CELL_LIBS; the table lives one directory up at
     ``libs.tech/librelane/config.tcl`` next to the process corner list, so the
     generated LIB table belongs there too.
+    """
+    process_config = Path(config).resolve().parent.parent / "config.tcl"
+    if not process_config.is_file():
+        raise ValueError(
+            f"{config} has no process-level librelane config at {process_config}")
+    _ensure_timing_libs(process_config)
+
+
+def _gf180_timing_libs(config):
+    """gf180mcu publishes CELL_LIBS in the process-level librelane config.
+
+    Like sky130, the SCL config (``libs.tech/librelane/<scl>/config.tcl``)
+    carries no CELL_LIBS; the table lives one directory up at
+    ``libs.tech/librelane/config.tcl``.  Unlike sky130 the keys there are
+    unquoted, which _CELL_LIB accepts.
     """
     process_config = Path(config).resolve().parent.parent / "config.tcl"
     if not process_config.is_file():
@@ -417,6 +450,44 @@ _SKY130_SRAM = (
         verilog="sky130_sram_2kbyte_1rw1r_32x512_8.v",
         power_pins=("vccd1",), ground_pins=("vssd1",),
     ),
+)
+
+
+def _gf180_install(revision=GF180_REVISION):
+    return InstallLayout(
+        family="ciel", library="gf180mcu", revision=revision,
+        config_fixups=(_gf180_timing_libs,),
+    )
+
+
+# GF180's SRAM compiler ships one liberty per corner, named
+# ``<macro>__<corner>.lib`` where ``<corner>`` matches the STA corner suffixes
+# (tt_025C_5v00, ss_125C_4v50, ff_n40C_5v50, ...).  The provider therefore
+# stores the liberty filename as a ``{corner}`` template rather than a literal.
+_GF180_SRAM_COMMON = {
+    "ports": "1rw", "mask": True, "bist": False, "latency": 1,
+    "library": "gf180mcu_fd_ip_sram",
+    "power_pins": ("VDD",), "ground_pins": ("VSS",),
+}
+
+
+def _gf180_sram_macro(depth):
+    name = f"gf180mcu_fd_ip_sram__sram{depth}x8m8wm1"
+    return SramMacroSpec(
+        name=name, depth=depth, width=8,
+        lef=f"{name}.lef",
+        liberty=f"{name}__{{corner}}.lib",
+        verilog=f"{name}.v",
+        **_GF180_SRAM_COMMON,
+    )
+
+
+# Default macro is the workhorse 512x8 single-port SRAM; smallest last.
+_GF180_SRAM = (
+    _gf180_sram_macro(512),
+    _gf180_sram_macro(256),
+    _gf180_sram_macro(128),
+    _gf180_sram_macro(64),
 )
 
 
@@ -527,30 +598,161 @@ PROVIDERS = {
         hbt=False,
         installed=True,
     ),
-    # Declared so the abstraction is exercised by more than one vendor, and so
-    # a port has a name to fill in.  ``installed=False``: the framework refuses
-    # to build rather than guessing cell names.
+    # GlobalFoundries GF180MCU-D as installed by ciel under the ``gf180mcu``
+    # library (process directory ``gf180mcuD``).  Only the foundry standard
+    # cell libraries are complete in this checkout; the as_* and osu_* trees
+    # are dangling symlinks, so they are deliberately not listed in ``scls``.
     "gf180mcuD": ProcessProvider(
         name="gf180mcuD",
-        label="GlobalFoundries GF180MCU (declared, not installed)",
-        scls=("gf180mcuD_stdcell",),
-        default_scl="gf180mcuD_stdcell",
-        install=InstallLayout(family="volare", library="gf180mcu",
-                              revision="", config_fixups=()),
+        label="GlobalFoundries GF180MCU-D (gf180mcu_fd_sc_mcu7t5v0, 5V)",
+        scls=("gf180mcu_fd_sc_mcu7t5v0", "gf180mcu_fd_sc_mcu9t5v0"),
+        default_scl="gf180mcu_fd_sc_mcu7t5v0",
+        install=_gf180_install(),
         stdcell=StdCellProvider(
-            library="gf180mcuD_stdcell",
-            inverter=("gf180mcuD__inv_2", "I", "ZN"),
-            buffer="gf180mcuD__buf_4", buffer_pin=("I", "ZN"),
-            tie_high="gf180mcuD__tieh", tie_low="gf180mcuD__tiel",
+            library="gf180mcu_fd_sc_mcu7t5v0",
+            inverter=("gf180mcu_fd_sc_mcu7t5v0__inv_1", "I", "ZN"),
+            buffer="gf180mcu_fd_sc_mcu7t5v0__buf_1",
+            buffer_pin=("I", "Z"),
+            tie_high="gf180mcu_fd_sc_mcu7t5v0__tieh",
+            tie_low="gf180mcu_fd_sc_mcu7t5v0__tiel",
+            tie_high_pin="Z",
+            tie_low_pin="ZN",
+            antenna_diode="gf180mcu_fd_sc_mcu7t5v0__antenna",
+            antenna_diode_pin="I",
+            fill=("gf180mcu_fd_sc_mcu7t5v0__fill_1",
+                  "gf180mcu_fd_sc_mcu7t5v0__fill_2",
+                  "gf180mcu_fd_sc_mcu7t5v0__fill_4",
+                  "gf180mcu_fd_sc_mcu7t5v0__fill_8"),
+            decap=("gf180mcu_fd_sc_mcu7t5v0__fillcap_4",
+                   "gf180mcu_fd_sc_mcu7t5v0__fillcap_8",
+                   "gf180mcu_fd_sc_mcu7t5v0__fillcap_16",
+                   "gf180mcu_fd_sc_mcu7t5v0__fillcap_32",
+                   "gf180mcu_fd_sc_mcu7t5v0__fillcap_64"),
+            # Delay-table input-transition index_1 of typical cells (buf_1,
+            # buf_2, inv_1) in gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib runs
+            # 0.02 ... 4.0 ns.  The SCL config notes the library limit is
+            # 8.9 ns and sets MAX_TRANSITION_CONSTRAINT 3 ns.
+            transition_range=(0.02, 4.0),
+            max_fanout=10,
         ),
         clocking=ClockingProvider(
-            clock_gate=None,
-            notes=("no integrated clock gate carries a test bypass in this "
-                   "library; a latch-based gate plus a test mux has to be "
-                   "implemented and verified before clock gating can be used"),
+            # icgtp_1 pins: CLK, E (enable), TE (test bypass), Q.  TE forces the
+            # gate open; the SCL config ties TE low for functional use.
+            clock_gate="gf180mcu_fd_sc_mcu7t5v0__icgtp_1",
+            clock_gate_ports=("CLK", "E", "TE", "Q"),
+            clock_gate_roles=("CLK", "E", "TE", "Q"),
+            test_bypass=True,
+            reset_synchronizer=None,
+            notes="gf180mcu_fd_sc_mcu7t5v0__icgtp_1 has a TE test bypass",
         ),
+        sram=_GF180_SRAM,
+        # M1 has no pad ring; gf180mcu_fd_io pads are out of scope for now.
+        io=IoProvider(),
+        dft=DftProvider(
+            scan_flops={
+                "gf180mcu_fd_sc_mcu7t5v0__dffq_1":
+                    "gf180mcu_fd_sc_mcu7t5v0__sdffq_1",
+                "gf180mcu_fd_sc_mcu7t5v0__dffq_2":
+                    "gf180mcu_fd_sc_mcu7t5v0__sdffq_2",
+                "gf180mcu_fd_sc_mcu7t5v0__dffrnq_1":
+                    "gf180mcu_fd_sc_mcu7t5v0__sdffrnq_1",
+                "gf180mcu_fd_sc_mcu7t5v0__dffrsnq_1":
+                    "gf180mcu_fd_sc_mcu7t5v0__sdffrsnq_1",
+                "gf180mcu_fd_sc_mcu7t5v0__dffsnq_1":
+                    "gf180mcu_fd_sc_mcu7t5v0__sdffsnq_1",
+            },
+            test_clock_ports=("CLK",),
+        ),
+        physical=PhysicalProvider(
+            # libs.tech/librelane/config.tcl: METAL_LAYER_NAMES Metal1..Metal5,
+            # RT_MIN_LAYER Metal2, RT_MAX_LAYER Metal5.
+            routing_layers=("Metal1", "Metal2", "Metal3", "Metal4", "Metal5"),
+            # CLOCK_WIRE_RC_LAYERS "Metal2 Metal3 Metal4".
+            clock_layers=("Metal2", "Metal3", "Metal4"),
+            die_default=(1000, 1000),
+        ),
+        timing=TimingProvider(
+            # gf180mcuD's LibreLane integration is characterised/validated at
+            # the 5V corner set by upstream (pdk_compat hardcodes these).
+            # 1.8V/3.3V corners exist on disk but are out of scope here.
+            corners=("tt_025C_5v00", "ss_125C_4v50", "ff_n40C_5v50"),
+            voltages=("5v00",),
+            default_corner="tt_025C_5v00",
+        ),
+        analog=None,
+        hbt=False,
+        installed=True,
+    ),
+    # ICsprout 55LLULP 55nm.  Not a ciel install: the PDK lives in a local
+    # checkout (~/icsprout55-pdk, an open_pdks-style install root) and is
+    # exposed to LibreLane through a symlink farm under
+    # ~/.litex-tapeout-pdks/ics55.  The provider's ``install`` uses the
+    # ``local`` family: the root is the farm directory itself and the process
+    # name is the symlink name inside it.
+    "ics55": ProcessProvider(
+        name="ics55",
+        label="ICsprout 55LLULP 55nm (ics55_LLSC_H7CR, core 1.2V)",
+        scls=("ics55_LLSC_H7CR", "ics55_LLSC_H7CL", "ics55_LLSC_H7CH"),
+        default_scl="ics55_LLSC_H7CR",
+        install=InstallLayout(
+            family="local", library="ics55", revision="",
+            # LibreLane 3-native LIB dict already in the PDK config — no
+            # timing fixups needed.
+            config_fixups=(),
+        ),
+        stdcell=StdCellProvider(
+            library="ics55_LLSC_H7CR",
+            inverter=("INVX1H7R", "A", "Y"),
+            buffer="BUFX2H7R",
+            buffer_pin=("A", "Y"),
+            tie_high="TIEHIH7R",
+            tie_low="TIELOH7R",
+            tie_high_pin="Z",
+            tie_low_pin="Z",
+            # The H7 libraries carry NO antenna diode cell; the SCL config
+            # leaves DIODE_CELL unset and antenna insertion is skipped.  Flow
+            # configs must not enable diode insertion for this process.
+            antenna_diode="",
+            antenna_diode_pin="",
+            fill=("FILLERX1H7R",),
+            decap=("FILLCAPX1H7R",),
+            # Delay tables in ics55_LLSC_H7CR_typ_tt_1p2_25_nldm.lib index
+            # input slews 0..1 ns (index_1 0, 0.01567, ..., 1).  The SCL
+            # config sets NO MAX_TRANSITION_CONSTRAINT at all, so the flow
+            # config must pin one inside the characterised range.
+            transition_range=(0.015, 1.0),
+            max_fanout=10,
+        ),
+        clocking=ClockingProvider(
+            # ICGX1H7R: posedge latch-postcontrol gate, pins CK/E/ECK.
+            # NO test-bypass pin exists on the H7 ICG (unlike gf180/sky130):
+            # usable for functional clock gating, but scan through a gated
+            # domain is impossible — which M1 does not need anyway.
+            clock_gate="ICGX1H7R",
+            clock_gate_ports=("CK", "E", "ECK"),
+            clock_gate_roles=("CK", "E", "ECK"),
+            test_bypass=False,
+        ),
+        # No SRAM: the only ECOS SRAM macro ships LEF/Liberty/Verilog without
+        # GDS or CDL, so it cannot enter a physical flow.  The user fetches
+        # physical deliverables from ECOS Factory separately; until then this
+        # process is smoke-only (min_soc, register-based memory).
         sram=(),
-        installed=False,
+        io=IoProvider(),
+        dft=DftProvider(),
+        physical=PhysicalProvider(
+            routing_layers=("MET1", "MET2", "MET3", "MET4"),
+            clock_layers=("MET3", "MET4"),
+            die_default=(300, 300),
+        ),
+        timing=TimingProvider(
+            corners=("tt_025C_1v20", "ss_125C_1v08", "ff_n40C_1v32"),
+            voltages=("1v20",),
+            default_corner="tt_025C_1v20",
+        ),
+        analog=None,
+        hbt=False,
+        installed=True,
     ),
 }
 

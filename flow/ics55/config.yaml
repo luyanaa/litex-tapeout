@@ -1,0 +1,86 @@
+# Minimal core flow for ics55 (ICsprout 55LLULP).  Shape follows the PDK's own
+# validated example, libs.tech/librelane/examples/counter/config.yaml: Magic is
+# extraction-only in this PDK (no DRC, no stream-out), so the flow is
+# KLayout-only for both DRC and GDS, and LVS runs through the ICS55.KLayoutLVS
+# plugin instead of Magic/Netgen.  The plugin lives in
+# libs.tech/librelane/librelane_plugin_ics55 and is reachable because the
+# runner prepends that directory to PYTHONPATH for this process.
+# PDK and STD_CELL_LIBRARY are supplied on the LibreLane command line.
+DESIGN_NAME: min_soc
+VERILOG_FILES:
+  - dir::../../build/ics55/min_soc/min_soc.v
+CLOCK_PORT: sys_clk
+CLOCK_PERIOD: 20
+PNR_SDC_FILE: dir::../../build/ics55/min_soc/min_soc.sdc
+SIGNOFF_SDC_FILE: dir::../../build/ics55/min_soc/min_soc.sdc
+FP_SIZING: absolute
+DIE_AREA: [0, 0, 200, 200]
+FP_CORE_UTIL: 30
+PL_TARGET_DENSITY_PCT: 40
+RUN_CTS: true
+# The H7 libraries carry no antenna diode cell and the SCL config leaves
+# DIODE_CELL unset, so every diode-insertion step must stay off.
+RUN_HEURISTIC_DIODE_INSERTION: false
+VDD_NETS:
+  - VDD
+GND_NETS:
+  - VSS
+# The upstream layer map libs.tech/klayout/tech/ics55.map carries no LEF/DEF
+# purpose mappings at all.  Consequences measured on this design (and on the
+# PDK's own counter example, which fails identically):
+#   1. No PIN/NAME purposes -> KLayout streamout never writes DEF pin or net
+#      labels -> the LVS deck's PORT DEPTH 0 logic finds zero top-level ports.
+#   2. No VIA purposes on the cut layers -> via cells stream out with only
+#      their metal enclosures, no cut shape -> every cross-layer connection
+#      is physically open -> extraction fragments into per-instance islands
+#      and LVS can never match (even VDD/VSS mismatch).
+# patches/ics55-klayout-def-layer.map is the upstream map plus the missing
+# purpose rows for MET1-5 (NET/PIN/LEFPIN) and VIA1-4 (VIA).  With it, the
+# counter example's own PnR artifacts pass LVS AND ERC clean
+# ("CONGRATULATIONS! Netlists match.", zero ERC violations), verified by
+# replaying the deck standalone against the fixed GDS.
+# This should go upstream to the PDK once confirmed.
+KLAYOUT_DEF_LAYER_MAP: dir::../../patches/ics55-klayout-def-layer.map
+# Density rules are not implementable with the preview decks (per the PDK's
+# own example).
+KLAYOUT_DRC_OPTIONS:
+  densityRules: 0
+# flow_mode=true activates the deck's filler/tap stripping on both sides;
+# without it the FILLCAP decap devices (real MOS caps in the reference CDL)
+# unbalance the comparison.  Verified standalone on the counter artifacts.
+KLAYOUT_LVS_OPTIONS:
+  run_mode: deep
+  flow_mode: true
+meta:
+  flow: Classic
+  substituting_steps:
+    Magic.DRC: null
+    Checker.MagicDRC: null
+    Magic.SpiceExtraction: null
+    Magic.StreamOut: null
+    Magic.WriteLEF: null
+    Odb.CheckDesignAntennaProperties: null
+    Checker.IllegalOverlap: null
+    KLayout.XOR: null
+    Checker.XOR: null
+    "-Netgen.LVS": OpenROAD.WriteCDL
+    Netgen.LVS: ICS55.KLayoutLVS
+# RC values: released LEF (clean-room), copied from the PDK counter example —
+# the process config.tcl itself admits LAYERS_RC/VIAS_R are not defined there.
+LAYERS_RC:
+  "nom_*":
+    MET1: {res: 0.1122, cap: 0.0007630}
+    MET2: {res: 0.0914, cap: 0.0011069}
+    MET3: {res: 0.0914, cap: 0.0011069}
+    MET4: {res: 0.0914, cap: 0.0011069}
+    MET5: {res: 0.0914, cap: 0.0006259}
+    T4M2: {res: 0.0239, cap: 0.0001299}
+VIAS_R:
+  "nom_*":
+    VIA1: {res: 2.5}
+    VIA2: {res: 2.5}
+    VIA3: {res: 2.5}
+    VIA4: {res: 2.5}
+    T4V2: {res: 2.5}
+pdk::ics55*:
+  PAD_CELL_LIBRARY: ICsprout_55LLULP1233_IO_251013

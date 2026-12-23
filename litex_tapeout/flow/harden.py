@@ -36,12 +36,15 @@ FLOW_SLUGS = {
         "ihp-sg13cmos5l": "ihp130",
         "ihp-sg13g2": "ihp130",
         "sky130A": "sky130",
+        "gf180mcuD": "gf180",
+        "ics55": "ics55",
     },
     # The plain (non-DFT) VexRiscv Classic flow exists per process; on
     # ihp-sg13cmos5l the vexriscv profile means the DFT pipeline instead, so
     # no IHP entry lives here.
     "vexriscv": {
         "sky130A": "sky130",
+        "gf180mcuD": "gf180",
     },
 }
 
@@ -631,8 +634,17 @@ def _run_core(process=None, scl=None, run_tag=None):
     env["PDK_ROOT"] = str(chosen.root)
     env["LITEX_TAPEOUT_PDK"] = chosen.process
     analog = chosen.process == DEFAULT_PROCESS
+    pythonpath = []
     if analog:
-        env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT), env.get("PYTHONPATH"))))
+        pythonpath.append(str(ROOT))
+    if chosen.process == "ics55":
+        # The ICS55.KLayoutLVS step is a LibreLane plugin shipped inside the
+        # PDK checkout (libs.tech/librelane/librelane_plugin_ics55); the PDK's
+        # own counter example documents that this directory must be on
+        # PYTHONPATH.  $PDK_ROOT/ics55 resolves through the symlink farm.
+        pythonpath.append(str(chosen.root / "ics55" / "libs.tech" / "librelane"))
+    if pythonpath:
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (*pythonpath, env.get("PYTHONPATH"))))
     env["LITEX_TAPEOUT_IHP_DIR"] = str(_core_output_dir(chosen.process))
     run_tag = run_tag or _new_core_run_tag(chosen.process)
     generator = [sys.executable, "examples/gen_ihp_csr.py"]

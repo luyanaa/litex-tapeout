@@ -47,6 +47,9 @@ from litex_tapeout.ip.ihp_sram import WishboneSRAM, blackbox_verilog
 from litex_tapeout.ip.sky130_sram import (
     Sky130WishboneSRAM,
     blackbox_verilog as sky130_sram_blackbox_verilog)
+from litex_tapeout.ip.gf180_sram import (
+    Gf180WishboneSRAM,
+    blackbox_verilog as gf180_sram_blackbox_verilog)
 from litex_tapeout.ip.mbist import MbistCSR
 from litex_tapeout.pdk import DEFAULT_PROCESS
 
@@ -110,6 +113,10 @@ TRANSITION_POLICY = {
     "ihp-sg13cmos5l": (0.5, 0.0186, 2.5074),
     "ihp-sg13g2": (0.5, 0.0186, 2.5074),
     "sky130A": (0.75, 0.01, 1.5),
+    # gf180mcu fd_sc_mcu7t5v0 delay tables index slews 0.02-4.0 ns (measured
+    # on the tt_025C_5v00 lib); the PDK's own LibreLane config pins
+    # MAX_TRANSITION_CONSTRAINT at 3 ns.
+    "gf180mcuD": (3.0, 0.02, 4.0),
 }
 
 
@@ -535,7 +542,28 @@ class VexRiscvSoC(SoCCore):
             self.submodules.mbist_ram = MbistCSR(
                 bist_clock_domain=self.mbist_bist_clock_domain)
 
-        if process == "sky130A":
+        if process == "gf180mcuD":
+            # The gf180 macros are single-port 8-bit lanes, four per 32-bit
+            # word.  Unlike the sky130 experiment the windows are 2 KiB: the
+            # gf180 macros are enormous (the 512x8 lane alone is
+            # 432x485 um for 4 Kbit), so the 4 KiB sky130 windows would cost a
+            # 16-lane floorplan roughly double the area.  Two 1 KiB banks of
+            # sram256x8m8wm1 per window still exercise the multi-bank decode
+            # and read mux the same way.  Same deferred-content contract as
+            # sky130: the ROM window is uninitialized read-only hardware and
+            # software boot is out of scope for this milestone entirely.
+            # There is no BIST port on these macros; scan/MBIST is refused
+            # above rather than mapped.
+            macro = "gf180mcu_fd_ip_sram__sram256x8m8wm1"
+            self.submodules.rom = Gf180WishboneSRAM(
+                instance="u_rom", size=2048, macro=macro, read_only=True, rst=rst)
+            self.bus.add_slave("rom", self.rom.bus,
+                region=SoCRegion(origin=self.cpu.mem_map["rom"], size=2048, mode="rx"))
+            self.submodules.ram = Gf180WishboneSRAM(
+                instance="u_ram", size=2048, macro=macro, read_only=False, rst=rst)
+            self.bus.add_slave("sram", self.ram.bus,
+                region=SoCRegion(origin=self.cpu.mem_map["sram"], size=2048, mode="rwx"))
+        elif process == "sky130A":
             # sky130's hard macros top out at 2 KiB, so the 4 KiB windows are
             # two-bank composites.  Both are uninitialized hardware: the ROM
             # window is a read-only SRAM whose image binding is a physical
@@ -894,6 +922,8 @@ def main():
     ]
     if process == "sky130A":
         default_dir = "build/sky130/vexriscv"
+    elif process == "gf180mcuD":
+        default_dir = "build/gf180/vexriscv"
     else:
         default_dir = "build/ihp130/vexriscv"
     build_dir = Path(os.environ.get(
@@ -1025,6 +1055,9 @@ def main():
     if process == "sky130A":
         (build_dir / "sram_bb.v").write_text(
             sky130_sram_blackbox_verilog(), encoding="utf-8")
+    elif process == "gf180mcuD":
+        (build_dir / "sram_bb.v").write_text(
+            gf180_sram_blackbox_verilog(), encoding="utf-8")
     else:
         (build_dir / "sram_bb.v").write_text(blackbox_verilog(), encoding="utf-8")
     # The SoC instantiates real library cells (clock gate, TCK inverter),
